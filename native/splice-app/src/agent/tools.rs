@@ -769,6 +769,7 @@ mod tests {
                 "a progress bar's button; Stop in the chat ends what a call waits for, and switching it off what runs on after its call",
                 "asks how large the folder is first; then deletes every proxy of every project",
                 "opens a dialog of the program's; what it does has a tool of its own",
+                "puts away a notice that the user has read",
                 "says how large they are first; then deletes the depth and subjects of every project",
                 "the chat ends with the program",
                 "throws away unsaved work of another session, which only the program's own question may",
