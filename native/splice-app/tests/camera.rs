@@ -240,6 +240,18 @@ fn floor(h: &mut App, film: &ClipId) {
     click(h, "Make floor");
 }
 
+/// The title's scene is chosen in the inspector: the next click says where it stands.
+fn choose_scene(h: &mut App, title: &ClipId) {
+    show(h, title, Tab::Inspector);
+    h.get_all_by_label("Scene").last().unwrap().scroll_to_me();
+    (0..4).for_each(|_| h.step());
+    h.get_by_role_and_label(Role::ComboBox, "Scene").click();
+    (0..3).for_each(|_| h.step());
+    // (The bins have the file's name too.)
+    h.get_all_by_label("film.mp4").find(|n| n.rect().min.x > 1290.0).expect("in the list").click();
+    settle(h);
+}
+
 #[test]
 fn a_title_is_put_on_the_floor_and_stays_there() {
     let _one = serial();
@@ -275,14 +287,7 @@ fn a_title_is_put_on_the_floor_and_stays_there() {
     (0..3).for_each(|_| run(&mut h, Command::Action(Action::Undo)));
 
     // The title: its scene, then a click where it is to stand.
-    show(&mut h, &title, Tab::Inspector);
-    h.get_all_by_label("Scene").last().unwrap().scroll_to_me();
-    (0..4).for_each(|_| h.step());
-    h.get_by_role_and_label(Role::ComboBox, "Scene").click();
-    (0..3).for_each(|_| h.step());
-    // (The bins have the file's name too.)
-    h.get_all_by_label("film.mp4").find(|n| n.rect().min.x > 1290.0).expect("in the list").click();
-    settle(&mut h);
+    choose_scene(&mut h, &title);
     let r = h.state().program_rect.unwrap();
     let to = r.min + vec2(0.4 * r.width(), 0.72 * r.height());
     point(&mut h, to, None);
@@ -667,6 +672,44 @@ fn the_assistant_puts_a_title_in_the_scene() {
     assert_eq!(marks(&h, &title), [GONE]);
     tool(&mut h, "place_in_scene", json!({ "clip": title, "out": true })).unwrap();
     assert!(clip(&h, &title).placed.is_none());
+}
+
+/// On footage that is stabilised the points are where the steadied picture shows them, and what is put in the
+/// scene stands where the click was.
+#[test]
+fn on_steadied_footage_a_click_is_where_it_is_seen() {
+    use splice_engine::stabilize::{FileIdentity, Motion, Store, VERSION};
+    let _one = serial();
+    let Some((mut h, dir, [film, title])) = opened("camera-steadied", dark, true) else { return };
+    let step = |i: usize| if i.is_multiple_of(5) { [60.0, -30.0, 0.06] } else { [-15.0, 7.5, -0.015] };
+    let motion = Motion {
+        version: VERSION,
+        file: FileIdentity::of(&dir.join("film.mp4")).unwrap(),
+        width: 640,
+        height: 360,
+        first: 0,
+        source: [0.0, 2.0],
+        offset: 0.0,
+        steps: (0..48).map(step).collect(),
+        tripod: vec![[0.0; 3]; 48],
+        shake: 5.0,
+    };
+    let id = "0123456789abcdef0123456789abcdef";
+    Store::new(h.state().stabilize_store()).save(id, &motion).unwrap();
+    show(&mut h, &film, Tab::Effects);
+    h.get_by_label_contains("3D camera").click();
+    run(&mut h, Command::Seek(time(6)));
+    let as_taken = h.state().camera_points()[0].1;
+    let how = json!({ "stabilize": { "analysis": id, "source": [0.0, 2.0], "smoothing": 12, "maxShift": -1 } });
+    change(&mut h, |p| of(p, &film).effects = serde_json::from_value(how.clone()).unwrap());
+    let steadied = h.state().camera_points()[0].1;
+    assert!((as_taken - steadied).length() > 10.0, "{as_taken:?} {steadied:?}");
+    choose_scene(&mut h, &title);
+    let r = h.state().program_rect.unwrap();
+    let to = r.min + vec2(0.4 * r.width(), 0.6 * r.height());
+    press(&mut h, to);
+    let is = middle(&h, &title);
+    assert!((is - to).length() < 1.0, "{is:?}, not {to:?}");
 }
 
 /// The handles of a mask are where the mask is, on a clip that stands in a scene.

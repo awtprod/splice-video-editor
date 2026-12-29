@@ -935,6 +935,12 @@ fn what_was_lost_and_what_lost_its_place_are_one_question() {
     assert!(why.contains("press Analyze") && why.contains(LOST) && left(&why) == 3, "{why}");
     assert!(why.matches("When that is there").count() == 1 && !why.contains(LIKE_THIS), "{why}");
     assert!(h.query_by_label("Export like this").is_none(), "a yes would not be enough");
+    // (Also where no other mask asks anything.)
+    change(&mut h, &clip, json!({ "effects": { "masks": [{ "shape": "depth" }] } }));
+    click(&mut h, "Export");
+    let why = said(&h);
+    assert!(why.contains("press Analyze") && !why.contains(LOST) && left(&why) == 3, "{why}");
+    assert!(why.matches("When that is there").count() == 1 && !why.contains(LIKE_THIS), "{why}");
     change(&mut h, &clip, hides(true));
     click(&mut h, "Export");
     assert!(both(&said(&h)), "{}", said(&h));
