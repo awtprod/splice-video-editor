@@ -1,0 +1,380 @@
+//! The magic mask in scripted interface sessions on the software GPU: from the clip's menu to a click in
+//! the monitor, its outline there at once, following, taking back, the background blurred, a window in
+//! the Color panel, and a title behind the thing. What finds is the test's own (it knows orange from the
+//! rest), so that no model is needed.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use common::gui::{gpu_app, harness, press, shoot, step_until};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
+use splice_app::app::SpliceApp;
+use splice_app::commands::{Command, SelectMode};
+use splice_app::program::Drawn;
+use splice_app::subject::{Background, SubjectEdit};
+use splice_engine::maps::{Made, Map};
+use splice_engine::subject::{Asked, Finder, Outlined, about};
+use splice_model::edit::ops::PlaceMode;
+use splice_model::schema::{Clip, ClipKind, Mask};
+use splice_model::track::Target;
+use splice_model::{ClipId, FrameRate, Time};
+use splice_testmedia::{Moving, moving};
+
+type App<'a> = Harness<'a, SpliceApp>;
+
+const MASK: Target = Target::Mask(0);
+const FRAMES: usize = 48;
+
+/// How often a picture was looked at, and frames followed, in this session.
+static LOOKS: AtomicUsize = AtomicUsize::new(0);
+static MADE: AtomicUsize = AtomicUsize::new(0);
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    (LOOKS.store(0, Ordering::SeqCst), MADE.store(0, Ordering::SeqCst));
+    g
+}
+
+/// Takes everything that is as orange, or not, as where the last thing to keep was clicked on; a click
+/// that leaves out takes the left half of the picture away.
+struct ByColour;
+
+impl ByColour {
+    fn map(&self, a: &Asked, frames: &mut splice_engine::maps::Frames, n: usize) -> Result<Map, String> {
+        let rgb = frames.read(n, 160, 90)?;
+        let orange: Vec<bool> = rgb.data.chunks(3).map(|p| f32::from(p[0]) > 1.3 * f32::from(p[2])).collect();
+        let kept = a.clicks.iter().rfind(|c| c.keep).expect("checked");
+        let first = frames.at(kept.time);
+        let there = frames.read(first, 160, 90)?;
+        let at = 3 * ((kept.y * 0.9) as usize * 160 + (kept.x * 1.6) as usize);
+        let wanted = f32::from(there.data[at]) > 1.3 * f32::from(there.data[at + 2]);
+        let half = a.clicks.iter().any(|c| !c.keep);
+        let of = |(i, o): (usize, &bool)| if *o == wanted && !(half && i % 160 < 80) { 255 } else { 0 };
+        let data = splice_engine::maps::Data::Subject(orange.iter().enumerate().map(of).collect());
+        Ok(Map { width: 160, height: 90, data })
+    }
+}
+
+impl Finder for ByColour {
+    fn look(&self, _: &Asked, _: i64) -> Result<(), String> {
+        LOOKS.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn outline(&self, a: &Asked, time: i64) -> Result<Outlined, String> {
+        let mut frames = splice_engine::maps::Frames::open(&a.path, 160)?;
+        let n = frames.at(time);
+        let map = self.map(a, &mut frames, n)?;
+        a.maps.write(&about(&a.clicks, &a.file))?.put(n as u64, frames.span(n), &map)?;
+        Ok(Outlined { frame: n as u64, map, kept: true })
+    }
+
+    fn follow(&self, a: &Asked, _: &splice_engine::maps::Control) -> Result<Made, String> {
+        let mut frames = splice_engine::maps::Frames::open(&a.path, 160)?;
+        let about = about(&a.clicks, &a.file);
+        let (first, last) = frames.shown(&a.shows);
+        let have = a.maps.frames(&about.id());
+        let mut w = a.maps.write(&about)?;
+        for n in (first..=last).filter(|n| !have.contains(&(*n as u64))) {
+            let map = self.map(a, &mut frames, n)?;
+            w.put(n as u64, frames.span(n), &map)?;
+            MADE.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(Made { id: about.id(), source: a.shows.range(), frames: w.written(), stopped: false })
+    }
+}
+
+fn rate() -> FrameRate {
+    FrameRate::new(24, 1).unwrap()
+}
+
+/// An orange disc that goes to the right before a blue background.
+fn film(dir: &Path) -> PathBuf {
+    let path = dir.join("walk.mov");
+    let at = |t: f64| [160.0 + 6.0 * t, 180.0, 1.0, 0.0];
+    let scene = Moving { thing: &at, frames: FRAMES, contrast: 0.6, ..Default::default() };
+    moving(&path, &scene, &["-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p"]);
+    path
+}
+
+fn opened<'a>(name: &str, stand_in: bool) -> Option<(App<'a>, ClipId)> {
+    let dir = common::scratch(name);
+    let path = film(&dir);
+    let (mut app, rs) = gpu_app(&dir)?;
+    if stand_in {
+        app.subject.find = |_| Arc::new(ByColour);
+    }
+    app.run(Command::NewProject { name: "Magic".into(), width: 640, height: 360, rate: rate() }).unwrap();
+    app.run(Command::Import(vec![path.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    app.run(Command::OpenSource(common::media_id(&app, &path))).unwrap();
+    app.run(Command::Place(PlaceMode::Append)).unwrap();
+    let clip = app.doc.project().clips.iter().find(|c| c.kind == ClipKind::Video).unwrap().id.clone();
+    app.run(Command::Seek(Time::ZERO)).unwrap();
+    app.run(Command::Select(vec![clip.clone()], SelectMode::Replace)).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
+    settle(&mut h);
+    Some((h, clip))
+}
+
+/// Waits until the paused monitor shows the playhead's frame of the current project, and no outline is
+/// looked for.
+fn settle(h: &mut App<'_>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut still = 0;
+    while still < 3 {
+        h.step();
+        let a = h.state();
+        let there = a.program.last != Drawn::Waiting && a.program.renderer.shown() == Some((a.doc.editor.time, false));
+        still = if there && !a.subject.busy() { still + 1 } else { 0 };
+        assert!(Instant::now() < deadline, "the program monitor did not settle");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn run(h: &mut App<'_>, c: SubjectEdit) {
+    h.state_mut().run(Command::Subject(c)).unwrap();
+    settle(h);
+}
+
+/// Clicks in the monitor, at a share of the picture.
+fn click_in(h: &mut App<'_>, (x, y): (f32, f32), modifiers: Modifiers) {
+    let rect = h.state().program_rect.unwrap();
+    let pos = Pos2::new(rect.min.x + x * rect.width(), rect.min.y + y * rect.height());
+    h.event(Event::PointerMoved(pos));
+    h.step();
+    for pressed in [true, false] {
+        h.event_modifiers(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }, modifiers);
+        h.step();
+    }
+    settle(h);
+}
+
+fn follow(h: &mut App<'_>, label: &str) {
+    h.get_by_label(label).click();
+    (0..3).for_each(|_| h.step());
+    step_until(h, "the thing to be followed", |a| a.map_progress().is_none());
+    settle(h);
+}
+
+/// How many pixels of the program picture are the disc's and the background's.
+fn seen(h: &App<'_>) -> (usize, usize) {
+    let (_, _, px) = h.state().program.view.read_display(&h.state().gpu.clone().unwrap()).unwrap();
+    let codes = |p: &[u8]| [0, 1, 2].map(|c| f32::from(p[c]));
+    let many = |of: &dyn Fn([f32; 3]) -> bool| px.chunks(4).filter(|p| of(codes(p))).count();
+    (many(&|[r, _, b]| r > 1.3 * b && r > 40.0), many(&|[r, _, b]| b > 1.3 * r && b > 40.0))
+}
+
+/// The colour on the screen at a share of the monitor's picture.
+fn on_screen(h: &mut App<'_>, (x, y): (f32, f32)) -> [u8; 3] {
+    let rect = h.state().program_rect.unwrap();
+    let image = h.render().unwrap();
+    let by = image.width() as f32 / h.ctx.content_rect().width();
+    let p =
+        image.get_pixel(((rect.min.x + x * rect.width()) * by) as u32, ((rect.min.y + y * rect.height()) * by) as u32);
+    [p.0[0], p.0[1], p.0[2]]
+}
+
+fn clip_of(h: &App<'_>, clip: &ClipId) -> Clip {
+    (**h.state().doc.project().clip(clip).unwrap()).clone()
+}
+
+fn mask(h: &App<'_>, clip: &ClipId) -> Mask {
+    MASK.of(&clip_of(h, clip)).unwrap().clone()
+}
+
+fn steps(h: &App<'_>) -> usize {
+    h.state().doc.editor.undo_depth()
+}
+
+#[test]
+fn a_thing_is_clicked_on_outlined_followed_and_corrected() {
+    let _serial = serial();
+    let Some((mut h, clip)) = opened("subject-click", true) else { return };
+    let whole = seen(&h);
+    assert!(whole.0 > 3000 && whole.1 > 20_000, "{whole:?}");
+    run(&mut h, SubjectEdit::Mask(clip.clone()));
+    assert_eq!((steps(&h), mask(&h, &clip).shape.as_str()), (3, "subject"));
+    h.get_by_label("Mask 1 · magic mask");
+    assert!(h.query_by_label("Follow through the clip for mask 1").is_none(), "there is nothing to follow yet");
+    // With the tool in hand all of the picture is there to click on, and it is looked at ahead.
+    assert_eq!(seen(&h), whole);
+    step_until(&mut h, "the picture to be looked at ahead", |_| LOOKS.load(Ordering::SeqCst) == 1);
+    let (disc, beside) = ((0.25, 0.5), (0.75, 0.3));
+    let (before, plain) = (on_screen(&mut h, disc), on_screen(&mut h, beside));
+    shoot(&mut h, "subject-01-tool");
+
+    click_in(&mut h, (0.27, 0.5), Modifiers::NONE);
+    let m = mask(&h, &clip);
+    let clicks = m.clicks.clone().unwrap();
+    assert_eq!((clicks.len(), clicks[0].keep, clicks[0].time, clicks[0].object, steps(&h)), (1, true, 0, 0, 4));
+    assert!((clicks[0].x - 27.0).abs() < 0.3 && (clicks[0].y - 50.0).abs() < 0.3, "{clicks:?}");
+    // It is laid over the disc in colour, and over nothing else.
+    let after = on_screen(&mut h, disc);
+    assert!(after[1] + 10 < before[1] && after != before, "{before:?} {after:?}");
+    assert_eq!(on_screen(&mut h, beside), plain);
+    assert_eq!(seen(&h), whole, "the picture under it is as it was");
+    shoot(&mut h, "subject-02-outlined");
+
+    follow(&mut h, "Follow through the clip for mask 1");
+    assert_eq!(MADE.load(Ordering::SeqCst), FRAMES - 1, "the clicked frame was there");
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    settle(&mut h);
+    let cut = seen(&h);
+    assert!(cut.0 > whole.0 * 8 / 10 && cut.1 < whole.1 / 50, "the disc alone: {cut:?} of {whole:?}");
+    h.state_mut().run(Command::Seek(rate().frames(40))).unwrap();
+    settle(&mut h);
+    assert!(seen(&h).0 > whole.0 * 8 / 10 && seen(&h).1 < whole.1 / 50, "and in a later frame");
+    shoot(&mut h, "subject-03-followed");
+
+    // Alt leaves out: here all to the left. That is another outline, which has to be followed anew.
+    h.get_by_label("Click in the picture").click();
+    settle(&mut h);
+    click_in(&mut h, (0.1, 0.1), Modifiers::ALT);
+    let corrected = mask(&h, &clip);
+    let clicks = corrected.clicks.clone().unwrap();
+    assert_eq!((clicks.len(), clicks[1].keep), (2, false));
+    assert!((clicks[1].time - 1_666_667).abs() < 10, "frame 40: {}", clicks[1].time);
+    assert_ne!(corrected.map, m.map);
+    h.get_by_label("Follow the rest for mask 1");
+    shoot(&mut h, "subject-04-corrected");
+    // Taken back it is what it was, with all that was followed.
+    h.get_by_label("Take back").click();
+    settle(&mut h);
+    assert_eq!((mask(&h, &clip).map, mask(&h, &clip).clicks), (m.map, m.clicks));
+    assert!(h.query_by_label("Follow the rest for mask 1").is_none());
+    h.get_by_label("Start over").click();
+    settle(&mut h);
+    assert_eq!((mask(&h, &clip).map, mask(&h, &clip).clicks), (None, None));
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    settle(&mut h);
+    assert!(mask(&h, &clip).map.is_some());
+    assert_eq!(MADE.load(Ordering::SeqCst), FRAMES - 1, "nothing was followed twice");
+    // Another clip is chosen: the tool is put away.
+    assert!(h.state().subject.in_hand().is_some());
+    h.state_mut().run(Command::Select(vec![], SelectMode::Replace)).unwrap();
+    settle(&mut h);
+    assert!(h.state().subject.in_hand().is_none());
+}
+
+#[test]
+fn what_is_round_it_is_blurred_hidden_or_graded() {
+    let _serial = serial();
+    let Some((mut h, clip)) = opened("subject-background", true) else { return };
+    let whole = seen(&h);
+    run(&mut h, SubjectEdit::Mask(clip.clone()));
+    click_in(&mut h, (0.27, 0.5), Modifiers::NONE);
+    follow(&mut h, "Follow through the clip for mask 1");
+    let map = mask(&h, &clip).map;
+    let before = steps(&h);
+    for (label, blur, mosaic) in
+        [("Blur background", Some(2.0), None), ("Hide background", None, Some(6.0)), ("Grade background", None, None)]
+    {
+        h.get_by_label(label).click();
+        settle(&mut h);
+        assert_eq!(steps(&h), before + 1, "{label}");
+        let c = clip_of(&h, &clip);
+        assert!(c.effects.as_ref().is_none_or(|e| e.masks.is_none()), "the mask became the window");
+        let s = &splice_model::secondary::list(&c)[0];
+        let w = s.window.as_ref().unwrap();
+        assert_eq!((&w.map, w.invert, w.clicks.as_ref().map(Vec::len)), (&map, Some(true), Some(1)));
+        let own = s.correction.clone().unwrap();
+        assert_eq!((own.blur, own.mosaic), (blur, mosaic));
+        assert!(h.state().secondaries.open == Some(s.id) && h.state().subject.in_hand().is_none());
+        // The clip is whole again; the disc is as it was.
+        let now = seen(&h);
+        assert!(now.0 > whole.0 * 8 / 10 && now.1 > whole.1 * 8 / 10, "{label}: {now:?} of {whole:?}");
+        shoot(&mut h, &format!("subject-05-{}", label.split(' ').next().unwrap().to_lowercase()));
+        press(&mut h, Modifiers::COMMAND, Key::Z);
+        h.state_mut().run(Command::Subject(SubjectEdit::Mask(clip.clone()))).unwrap();
+        settle(&mut h);
+    }
+}
+
+#[test]
+fn a_correction_s_window_is_a_magic_mask_as_well() {
+    let _serial = serial();
+    let Some((mut h, clip)) = opened("subject-window", true) else { return };
+    h.state_mut().show_tab(splice_app::app::Tab::Colour);
+    settle(&mut h);
+    for group in ["Basic", "Wheels", "Curves", "Look LUT"] {
+        h.get_by_label(group).click();
+        settle(&mut h);
+    }
+    h.get_by_label("+ Correction").click();
+    settle(&mut h);
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Window").click();
+    settle(&mut h);
+    h.get_by_label("Magic mask").click();
+    settle(&mut h);
+    assert_eq!(h.state().subject.in_hand(), Some((&clip, Target::Window(1))));
+    click_in(&mut h, (0.27, 0.5), Modifiers::NONE);
+    follow(&mut h, "Follow through the clip for Correction 1 window");
+    let c = clip_of(&h, &clip);
+    let w = Target::Window(1).of(&c).unwrap();
+    assert!(w.map.is_some() && w.clicks.as_ref().unwrap().len() == 1);
+    assert!(h.query_by_label("Blur background").is_none(), "it is a correction already");
+    shoot(&mut h, "subject-06-window");
+}
+
+#[test]
+fn a_title_goes_behind_it_in_one_step() {
+    let _serial = serial();
+    let Some((mut h, clip)) = opened("subject-behind", true) else { return };
+    let (whole, before) = (seen(&h), steps(&h));
+    let behind = SubjectEdit::TextBehind(clip.clone(), "HELLO WORLD".into());
+    run(&mut h, behind.clone());
+    assert_eq!(steps(&h), before + 1);
+    let p = h.state().doc.project().clone();
+    let title = p.clips.iter().find(|c| c.kind == ClipKind::Title).unwrap().clone();
+    let copy = p.clips.iter().find(|c| c.kind == ClipKind::Video && c.id != clip).unwrap().clone();
+    assert!(title.track.index() < copy.track.index() && clip_of(&h, &clip).track.index() < title.track.index());
+    // Nothing was clicked on yet: the tool is there for the copy.
+    assert_eq!(h.state().subject.in_hand(), Some((&copy.id, MASK)));
+    shoot(&mut h, "subject-07-behind-click");
+    click_in(&mut h, (0.27, 0.5), Modifiers::NONE);
+    follow(&mut h, "Follow through the clip for mask 1");
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    settle(&mut h);
+    let now = seen(&h);
+    assert!(now.0 > whole.0 * 95 / 100, "the disc is before the title: {now:?} of {whole:?}");
+    assert!(now.1 < whole.1 - 500, "and the title before the background");
+    shoot(&mut h, "subject-08-behind");
+    // Undone it is one clip again; a clip with a mask gives that to the copy, and the title is chosen.
+    while h.state().doc.project().clips.iter().count() > before.min(1) + 0 && steps(&h) > before {
+        press(&mut h, Modifiers::COMMAND, Key::Z);
+        settle(&mut h);
+    }
+    run(&mut h, SubjectEdit::Mask(clip.clone()));
+    click_in(&mut h, (0.27, 0.5), Modifiers::NONE);
+    let map = mask(&h, &clip).map;
+    run(&mut h, behind);
+    let p = h.state().doc.project().clone();
+    let copy = p.clips.iter().find(|c| c.kind == ClipKind::Video && c.id != clip).unwrap();
+    assert_eq!(MASK.of(copy).unwrap().map, map);
+    let title = p.clips.iter().find(|c| c.kind == ClipKind::Title).unwrap();
+    assert_eq!(h.state().doc.editor.selected.as_ref(), Some(&title.id));
+}
+
+#[test]
+fn without_the_model_its_window_opens_and_the_mask_waits_for_it() {
+    let _serial = serial();
+    let Some((mut h, clip)) = opened("subject-no-model", false) else { return };
+    let before = steps(&h);
+    h.state_mut().run(Command::Subject(SubjectEdit::Mask(clip.clone()))).unwrap();
+    settle(&mut h);
+    assert_eq!(steps(&h), before, "nothing is made");
+    assert!(h.state().subject.in_hand().is_none());
+    h.get_by_label_contains("Magic mask");
+    shoot(&mut h, "subject-09-no-model");
+    // What another program asks for is refused in words, and a map cannot be made either.
+    let e = h.state_mut().run(Command::Subject(SubjectEdit::Background(clip, 0, Background::Blur))).unwrap_err();
+    assert!(e.contains("That mask is gone"), "{e}");
+}
