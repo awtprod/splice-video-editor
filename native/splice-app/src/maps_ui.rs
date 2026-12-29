@@ -55,7 +55,7 @@ pub type Maker = fn(&mut SpliceApp, Asked) -> Result<(About, Work), String>;
 fn maker(kind: Kind) -> Maker {
     match kind {
         Kind::Depth => |_, _| Err("This version of Splice cannot work out a picture's depth yet.".into()),
-        Kind::Subject => |_, _| Err("This version of Splice cannot find a subject in the picture yet.".into()),
+        Kind::Subject => crate::subject::maker,
     }
 }
 
@@ -179,25 +179,31 @@ impl SpliceApp {
         self.program_force = true;
     }
 
-    fn map_start(&mut self, id: ClipId, target: Target) -> Result<(), String> {
-        if self.maps.running.is_some() {
-            return Err("Another analysis is running: stop it first.".into());
-        }
+    /// What a maker is asked for, for a mask of a clip; and which file the clip shows.
+    pub(crate) fn map_asked(&mut self, id: &ClipId, target: Target) -> Result<(Asked, [Option<String>; 3]), String> {
         let p = self.doc.project().clone();
-        let clip = p.clip(&id).cloned().ok_or("That clip is gone.")?;
+        let clip = p.clip(id).cloned().ok_or("That clip is gone.")?;
         if p.track_locked(&clip.kind, clip.track) {
             return Err(format!("Unlock {} track {} before editing.", clip.kind.as_str(), clip.track.index()));
         }
         let mask = target.of(&clip).cloned().ok_or("This mask or window is not there any more.")?;
-        let kind = Kind::of(&mask.shape).ok_or("This mask is not made from the picture.")?;
-        let (shows, media) = Shows::of(&p, &id)?;
+        let (shows, media) = Shows::of(&p, id)?;
         let file = self.resolve_media(media);
         let path = file.and_then(|f| f.original().map(std::path::Path::to_path_buf));
         let path = path.ok_or_else(|| format!("The original of {} is not here: relink it first.", media.name))?;
         let content = Content::of(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let maps = self.shared_maps();
-        let source = shows.range();
-        let asked = Asked { path, file: content, shows, mask: mask.clone(), maps };
+        Ok((Asked { path, file: content, shows, mask, maps }, names_of(media)))
+    }
+
+    fn map_start(&mut self, id: ClipId, target: Target) -> Result<(), String> {
+        if self.maps.running.is_some() {
+            return Err("Another analysis is running: stop it first.".into());
+        }
+        let (asked, media) = self.map_asked(&id, target)?;
+        let (mask, source) = (asked.mask.clone(), asked.shows.range());
+        let kind = Kind::of(&mask.shape).ok_or("This mask is not made from the picture.")?;
+        let clip = self.doc.project().clip(&id).cloned().ok_or("That clip is gone.")?;
         let (about, work) = (self.maps.maker)(kind)(self, asked)?;
         let map = Some(MapRef { id: about.id(), source, extra: Default::default() });
         if mask.map != map {
@@ -210,7 +216,7 @@ impl SpliceApp {
         self.maps.running = Some(Running {
             job: Making::start(work)?,
             name: name_of(&clip, target),
-            media: names_of(media),
+            media,
             of: depends(&mask),
             seen: self.doc.project().clone(),
             drawn: Instant::now(),
@@ -313,6 +319,9 @@ impl SpliceApp {
         let Some(clip) = p.clip(id).cloned() else { return };
         let Some(mask) = target.of(&clip) else { return };
         let Some(kind) = Kind::of(&mask.shape) else { return };
+        if kind == Kind::Subject && !self.subject_ui(ui, id, target, mask) {
+            return;
+        }
         self.map_look(&p, &clip, target);
         let name = name_of(&clip, target);
         let small = |t: String| egui::Label::new(RichText::new(t).small().color(theme::MUTED)).wrap();
@@ -361,11 +370,23 @@ impl SpliceApp {
                 ui.add(warn(text));
             }
             if let Some(label) = label {
+                let label = match (kind, label) {
+                    (Kind::Subject, "Analyze the rest") => "Follow the rest",
+                    (Kind::Subject, _) => "Follow through the clip",
+                    (Kind::Depth, l) => l,
+                };
                 let b = ui.button(label);
                 b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label} for {name}")));
                 let tip = "Works on the processor, beside your other work. It can be stopped and goes on later.";
                 if b.on_hover_text(tip).clicked() {
-                    edits.push(MapEdit::Make(id.clone(), target));
+                    match kind {
+                        // (This asks for the model first.)
+                        Kind::Subject => {
+                            let follow = crate::subject::SubjectEdit::Follow(id.clone(), target);
+                            self.pending.push(Command::Subject(follow));
+                        }
+                        Kind::Depth => edits.push(MapEdit::Make(id.clone(), target)),
+                    }
                 }
             }
         }

@@ -33,6 +33,7 @@ pub mod schema;
 pub mod service;
 pub mod shelf;
 pub mod speech;
+mod subject;
 pub mod tools;
 pub mod window;
 pub mod wire;

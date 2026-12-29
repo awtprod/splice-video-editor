@@ -110,7 +110,7 @@ pub fn name_of(s: &Secondary) -> String {
 
 /// `name`, or where the clip has a correction of that name already, the next free number after it
 /// ("Skin", "Skin 2", "Skin 3").
-fn free_name(c: &Clip, name: &str) -> String {
+pub(crate) fn free_name(c: &Clip, name: &str) -> String {
     let taken = |n: &str| secondary::list(c).iter().any(|s| name_of(s) == n);
     if !taken(name) {
         return name.to_string();
@@ -778,7 +778,7 @@ impl SpliceApp {
 
     /// The window: its shape, whether it is on and inverted, and its values.
     fn window_ui(&mut self, ui: &mut Ui, clip0: &Clip, clip: &Clip, s: &Secondary, name: &str) {
-        let shapes = [("", "None"), ("rectangle", "Rectangle"), ("ellipse", "Ellipse"), ("polygon", "Polygon")];
+        let shapes = [("", "None"), ("rectangle", "Rectangle"), ("ellipse", "Ellipse"), ("polygon", "Polygon"), ("subject", "Magic mask")];
         let shape = s.window.as_ref().map_or("", |w| w.shape.as_str());
         ui.horizontal_wrapped(|ui| {
             let mut to = None;
@@ -794,6 +794,10 @@ impl SpliceApp {
             });
             if let Some(to) = to {
                 self.change_one(clip, s.id, true, |s| s.window = reshape(s.window.take(), to));
+                if to == splice_model::maps::SUBJECT {
+                    let tool = Some((clip0.id.clone(), Target::Window(s.id)));
+                    self.pending.push(Command::Subject(crate::subject::SubjectEdit::Tool(tool)));
+                }
             }
             let Some(w) = &s.window else { return };
             let set = |app: &mut Self, f: &dyn Fn(&mut Mask)| {

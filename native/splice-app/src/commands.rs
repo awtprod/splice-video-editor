@@ -249,6 +249,8 @@ pub enum Command {
     Track(crate::tracking::TrackEdit),
     /// Work out what a mask made from the picture reads, stop that, or delete all of it.
     Map(crate::maps_ui::MapEdit),
+    /// The magic mask: its clicks, and what is made of it.
+    Subject(crate::subject::SubjectEdit),
     CopyGrade(ClipId),
     /// One of the pastes of copied clips, and which clips another window copied since.
     Paste(Action, Option<u64>),
@@ -882,6 +884,7 @@ impl SpliceApp {
             Command::CancelAnalysis(id) => self.cancel_analysis(&id)?,
             Command::Track(e) => self.track_edit(e)?,
             Command::Map(e) => self.map_edit(e)?,
+            Command::Subject(e) => self.subject_edit(e)?,
             Command::AutoColour(id) => self.auto_colour(&id)?,
             Command::MatchColour { clip, to } => self.match_colour(&clip, &to)?,
             Command::StopBalance => self.stop_balance(),

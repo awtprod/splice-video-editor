@@ -445,6 +445,7 @@ pub struct SpliceApp {
     pub hidden: crate::finish_ui::Hidden,
     pub tracking: crate::tracking::TrackingPanel,
     pub maps: crate::maps_ui::MapsPanel,
+    pub subject: crate::subject::SubjectPanel,
     /// The settings of camera RAW clips.
     pub raw: crate::raw_ui::RawPanel,
     /// Cameras' own proxies of RAW clips.
@@ -656,6 +657,7 @@ impl SpliceApp {
             hidden: Default::default(),
             tracking: Default::default(),
             maps: Default::default(),
+            subject: Default::default(),
             joins: Default::default(),
             automation: Default::default(),
             sound_fx: Default::default(),
@@ -874,6 +876,7 @@ impl SpliceApp {
         self.raw.let_go();
         self.tracking.forget();
         self.maps.forget();
+        self.subject.forget();
         self.effects.preview = None;
         self.effects.denoise.forget();
         self.colour.balance = Default::default();
@@ -1585,6 +1588,7 @@ impl SpliceApp {
         self.run_pending();
         self.take_tracking(&ctx);
         self.take_map(&ctx);
+        self.take_subject(&ctx);
         self.denoise_housekeeping(&ctx);
         self.balance_housekeeping(&ctx);
         self.hold_effects();

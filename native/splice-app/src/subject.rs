@@ -1,0 +1,712 @@
+//! Magic mask: click a person or a thing in the monitor, and a mask of it is followed through the clip.
+//!
+//! While the click tool is in hand the monitor shows the clip without that mask or correction, with
+//! what it takes laid over it in colour; a click adds to it and Alt with a click leaves out. A click is an
+//! edit (the clicks are in the project, and name the map), and the outline in its frame is found at once
+//! by a thread of its own ([`splice_engine::subject::Finder`]): the picture is looked at ahead, as soon as
+//! the playhead rests on it. Following is an analysis as every other ([`crate::maps_ui`]).
+//!
+//! From the mask: the background blurred, hidden or graded, as a correction with the mask turned round;
+//! and a title behind the thing ([`splice_model::edit::behind`]).
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use egui::{Color32, ColorImage, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Ui, vec2};
+use splice_engine::maps::{About, Data, Map};
+use splice_engine::subject::{self as engine, Finder, Finding, Outlined};
+use splice_model::edit::behind;
+use splice_model::maps::{Click, MapRef, SUBJECT};
+use splice_model::schema::{ClipKind, Mask};
+use splice_model::secondary::{self, Correction, Secondary};
+use splice_model::track::{Target, micros};
+use splice_model::{ClipId, Time, ValidProject};
+use splice_models::subject::Subject;
+use splice_models::subject::shot::OBJECTS;
+
+use crate::app::{SpliceApp, Tab};
+use crate::clip_menu::MenuTarget;
+use crate::commands::{Command, SelectMode};
+use crate::effects::PictureMap;
+use crate::maps_ui::{Asked, MapEdit, Work};
+use crate::theme;
+
+/// The model pack.
+pub const PACK: &str = "subject";
+
+/// What the magic mask's controls do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SubjectEdit {
+    /// Takes the click tool for a clip's magic mask, and makes the mask if it has none.
+    Mask(ClipId),
+    /// Takes the click tool for this mask or window, or puts it away.
+    Tool(Option<(ClipId, Target)>),
+    /// What was clicked on at a time of the file (µs): percent of its picture.
+    Click(ClipId, Target, Vec<Click>),
+    /// Forgets the last click, or all of them.
+    TakeBack(ClipId, Target),
+    StartOver(ClipId, Target),
+    /// Follows it through the clip.
+    Follow(ClipId, Target),
+    /// The mask becomes a correction of what is round it.
+    Background(ClipId, usize, Background),
+    /// A title behind the thing, with this text.
+    TextBehind(ClipId, String),
+}
+
+/// What is done with what is round a thing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Background {
+    Blur,
+    Hide,
+    /// Nothing yet: its controls are opened.
+    Grade,
+}
+
+impl Background {
+    pub const ALL: [(Background, &'static str, &'static str); 3] = [
+        (Background::Blur, "Blur background", "The clip is whole again, and what is round the mask is blurred"),
+        (Background::Hide, "Hide background", "The clip is whole again, and what is round the mask is a mosaic"),
+        (Background::Grade, "Grade background", "A correction in the Color panel for what is round the mask"),
+    ];
+
+    fn correction(self) -> (&'static str, Correction) {
+        match self {
+            Background::Blur => ("Background blur", Correction { blur: Some(2.0), ..Default::default() }),
+            Background::Hide => ("Background hidden", Correction { mosaic: Some(6.0), ..Default::default() }),
+            Background::Grade => ("Background", Correction::default()),
+        }
+    }
+}
+
+/// The colour a selection is shown in, and how strongly.
+const TINT: [u8; 3] = [255, 64, 64];
+const STRENGTH: u16 = 120;
+/// The most samples across the selection is shown with.
+const SHOWN: usize = 960;
+/// The playhead has to rest so long on a frame before it is looked at ahead of a click.
+const RESTS: Duration = Duration::from_millis(250);
+/// A new title's text behind something.
+pub const TEXT: &str = "YOUR TITLE";
+
+/// Opens what finds.
+pub type Find = fn(&SpliceApp) -> Arc<dyn Finder>;
+
+fn find(app: &SpliceApp) -> Arc<dyn Finder> {
+    let folder = app.models.folder().to_path_buf();
+    Arc::new(Finding::new(move || {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        Subject::open(&folder, cores, &AtomicBool::new(false)).map_err(|e| e.to_string())
+    }))
+}
+
+/// The panel's state.
+pub struct SubjectPanel {
+    tool: Option<Tool>,
+    finder: Option<Arc<dyn Finder>>,
+    #[doc(hidden)]
+    pub find: Find,
+    /// One is looked for at a time, and only what was asked last.
+    turn: Arc<Mutex<()>>,
+    newest: Arc<AtomicU64>,
+    looking: Option<Looking>,
+    /// Since when the playhead has been where it is, and the clip and frame that were looked at ahead.
+    rests: (Time, Instant),
+    ahead: Option<(ClipId, i64)>,
+    /// The outline of a frame that not all things were clicked in: its map's id, and the frame.
+    part: Option<(String, u64, Map)>,
+    tint: Option<Tint>,
+    shown: Option<(ValidProject, ClipId, Target, ValidProject)>,
+}
+
+/// The click tool.
+#[derive(Clone, Debug, PartialEq)]
+struct Tool {
+    clip: ClipId,
+    target: Target,
+    /// Which thing a click means.
+    object: u8,
+}
+
+struct Looking {
+    found: Receiver<Result<Outlined, String>>,
+    id: String,
+}
+
+struct Tint {
+    of: (String, u64),
+    texture: TextureHandle,
+}
+
+impl Default for SubjectPanel {
+    fn default() -> Self {
+        SubjectPanel {
+            tool: None,
+            finder: None,
+            find,
+            turn: Default::default(),
+            newest: Default::default(),
+            looking: None,
+            rests: (Time::ZERO, Instant::now()),
+            ahead: None,
+            part: None,
+            tint: None,
+            shown: None,
+        }
+    }
+}
+
+impl SubjectPanel {
+    /// Nothing of the document that was open.
+    pub fn forget(&mut self) {
+        self.newest.fetch_add(1, Ordering::SeqCst);
+        (self.tool, self.looking, self.ahead) = (None, None, None);
+        (self.part, self.tint, self.shown) = (None, None, None);
+    }
+
+    /// An outline is being looked for.
+    pub fn busy(&self) -> bool {
+        self.looking.is_some()
+    }
+
+    /// The mask or window the monitor's clicks go to.
+    pub fn in_hand(&self) -> Option<(&ClipId, Target)> {
+        self.tool.as_ref().map(|t| (&t.clip, t.target))
+    }
+}
+
+fn clicks_of(m: &Mask) -> &[Click] {
+    m.clicks.as_deref().unwrap_or_default()
+}
+
+/// Sets a mask's clicks, and which map they make (of what the clip shows: `source`).
+fn set_clicks(m: &mut Mask, clicks: Vec<Click>, about: Option<(About, [f64; 2])>) {
+    m.map = about.map(|(a, source)| MapRef { id: a.id(), source, extra: Default::default() });
+    m.clicks = (!clicks.is_empty()).then_some(clicks);
+}
+
+/// What makes the map of a magic mask ([`crate::maps_ui::Maker`]).
+pub(crate) fn maker(app: &mut SpliceApp, asked: Asked) -> Result<(About, Work), String> {
+    let asked = given(asked);
+    engine::check(&asked.clicks)?;
+    app.needs_subject()?;
+    let (about, finder) = (engine::about(&asked.clicks, &asked.file), app.finder());
+    Ok((about, Box::new(move |c| finder.follow(&asked, c))))
+}
+
+fn given(a: Asked) -> engine::Asked {
+    let clicks = clicks_of(&a.mask).to_vec();
+    engine::Asked { path: a.path, file: a.file, shows: a.shows, clicks, maps: a.maps }
+}
+
+impl SpliceApp {
+    fn finder(&mut self) -> Arc<dyn Finder> {
+        if self.subject.finder.is_none() {
+            self.subject.finder = Some((self.subject.find)(self));
+        }
+        self.subject.finder.clone().expect("just made")
+    }
+
+    /// Why nothing can be found without the model.
+    pub(crate) fn needs_subject(&self) -> Result<(), String> {
+        // (A test's finder needs none.)
+        if self.subject.find as usize != find as Find as usize { Ok(()) } else { self.needs_pack(PACK) }
+    }
+
+    /// Whether the model is there; if not, its window opens, and `then` is run when it has come.
+    fn has_subject(&mut self, then: SubjectEdit) -> bool {
+        self.needs_subject().is_ok() || self.has_pack(PACK, Command::Subject(then))
+    }
+
+    /// Runs one of the controls' commands.
+    pub(crate) fn subject_edit(&mut self, e: SubjectEdit) -> Result<(), String> {
+        match e {
+            SubjectEdit::Mask(clip) => {
+                if self.has_subject(SubjectEdit::Mask(clip.clone())) {
+                    return self.magic_mask(clip);
+                }
+            }
+            SubjectEdit::Tool(None) => self.put_away(),
+            SubjectEdit::Tool(Some((clip, target))) => {
+                if self.has_subject(SubjectEdit::Tool(Some((clip.clone(), target)))) {
+                    return self.take_tool(clip, target);
+                }
+            }
+            SubjectEdit::Click(clip, target, new) => {
+                let time = new.last().map(|c| c.time);
+                self.set_subject(&clip, target, |clicks| clicks.extend(new))?;
+                if let Some(time) = time {
+                    self.outline(&clip, target, time)?;
+                }
+            }
+            SubjectEdit::TakeBack(clip, target) => {
+                self.set_subject(&clip, target, |clicks| drop(clicks.pop()))?;
+                let last = self.mask_at(&clip, target).and_then(|m| Some(clicks_of(&m).last()?.time));
+                if let Some(time) = last {
+                    self.outline(&clip, target, time)?;
+                }
+            }
+            SubjectEdit::StartOver(clip, target) => self.set_subject(&clip, target, Vec::clear)?,
+            SubjectEdit::Follow(clip, target) => {
+                if self.has_subject(SubjectEdit::Follow(clip.clone(), target)) {
+                    return self.map_edit(MapEdit::Make(clip, target));
+                }
+            }
+            SubjectEdit::Background(clip, n, how) => self.background(&clip, n, how)?,
+            SubjectEdit::TextBehind(clip, text) => self.text_behind(&clip, &text)?,
+        }
+        Ok(())
+    }
+
+    fn mask_at(&self, clip: &ClipId, target: Target) -> Option<Mask> {
+        self.doc.project().clip(clip).and_then(|c| target.of(c)).filter(|m| m.shape == SUBJECT).cloned()
+    }
+
+    /// The clip's magic mask in the effect controls, with the click tool in hand.
+    fn magic_mask(&mut self, id: ClipId) -> Result<(), String> {
+        let clip = self.doc.project().clip(&id).cloned().ok_or("That clip is gone.")?;
+        splice_engine::maps::Shows::of(self.doc.project(), &id)?;
+        let own = clip.effects.as_ref().and_then(|e| e.masks.as_deref()).unwrap_or_default();
+        let n = match own.iter().position(|m| m.shape == SUBJECT) {
+            Some(n) => n,
+            None if own.len() >= crate::grade::MAX_MASKS => {
+                return Err(format!("A clip has at most {} masks: remove one first.", crate::grade::MAX_MASKS));
+            }
+            None => {
+                self.edit(|p, ctx, _| {
+                    crate::grade::edit_clip(p, &id, ctx, |c| {
+                        let effects = c.effects.get_or_insert_with(Default::default);
+                        effects.masks.get_or_insert_with(Vec::new).push(crate::effects::new_mask(SUBJECT));
+                    })
+                })?;
+                own.len()
+            }
+        };
+        self.take_tool(id, Target::Mask(n))
+    }
+
+    fn take_tool(&mut self, clip: ClipId, target: Target) -> Result<(), String> {
+        self.mask_at(&clip, target).ok_or("That mask is gone.")?;
+        if !self.selection.contains(&clip) || self.doc.editor.selected.as_ref() != Some(&clip) {
+            self.run(Command::Select(vec![clip.clone()], SelectMode::Replace))?;
+        }
+        match target {
+            Target::Mask(n) => {
+                (self.effects.mask, self.effects.open_masks, self.effects.picking) = (Some(n), true, false);
+                self.show_tab(Tab::Effects);
+            }
+            Target::Window(id) => {
+                (self.secondaries.open, self.secondaries.picking) = (Some(id), None);
+                self.show_tab(Tab::Colour);
+            }
+        }
+        // The playhead on the clip, or there is nothing to click on.
+        let c = self.doc.project().clip(&clip).cloned().ok_or("That clip is gone.")?;
+        let t = self.doc.editor.time;
+        if t < c.start || t >= c.end() {
+            self.run(Command::Seek(c.start))?;
+        }
+        self.subject.tool = Some(Tool { clip, target, object: 0 });
+        self.redraw();
+        Ok(())
+    }
+
+    fn put_away(&mut self) {
+        if self.subject.tool.take().is_some() {
+            (self.subject.shown, self.subject.tint, self.subject.part) = (None, None, None);
+            self.redraw();
+        }
+    }
+
+    fn redraw(&mut self) {
+        self.program.renderer.redraw();
+        self.program_force = true;
+    }
+
+    /// Changes a mask's clicks: one edit. The map they make is named with them.
+    fn set_subject(&mut self, id: &ClipId, target: Target, f: impl FnOnce(&mut Vec<Click>)) -> Result<(), String> {
+        let mask = self.mask_at(id, target).ok_or("That mask is gone.")?;
+        let mut clicks = clicks_of(&mask).to_vec();
+        f(&mut clicks);
+        if !clicks.is_empty() {
+            engine::check(&clicks)?;
+        }
+        let about = match clicks.is_empty() {
+            true => None,
+            false => {
+                let (asked, _) = self.map_asked(id, target)?;
+                Some((engine::about(&clicks, &asked.file), asked.shows.range()))
+            }
+        };
+        self.edit(|p, ctx, _| {
+            crate::grade::edit_clip(p, id, ctx, |c| {
+                if let Some(m) = target.of_mut(c) {
+                    set_clicks(m, clicks, about);
+                }
+            })
+        })?;
+        self.subject.part = None;
+        Ok(())
+    }
+
+    /// Finds the outline in the frame at `time` of the file, on a thread of its own.
+    fn outline(&mut self, clip: &ClipId, target: Target, time: i64) -> Result<(), String> {
+        if self.needs_subject().is_err() {
+            return Ok(());
+        }
+        let asked = given(self.map_asked(clip, target)?.0);
+        let id = engine::about(&asked.clicks, &asked.file).id();
+        let (tell, found) = channel();
+        self.ask(move |finder| drop(tell.send(finder.outline(&asked, time))))?;
+        self.subject.looking = Some(Looking { found, id });
+        Ok(())
+    }
+
+    /// Has the finder do something, if nothing else was asked of it since.
+    fn ask(&mut self, what: impl FnOnce(&dyn Finder) + Send + 'static) -> Result<(), String> {
+        let (finder, turn, newest) = (self.finder(), self.subject.turn.clone(), self.subject.newest.clone());
+        let own = newest.fetch_add(1, Ordering::SeqCst) + 1;
+        let work = move || {
+            let _one = turn.lock().unwrap_or_else(|e| e.into_inner());
+            if newest.load(Ordering::SeqCst) == own {
+                what(&*finder);
+            }
+        };
+        let spawned = std::thread::Builder::new().name("splice-subject".into()).spawn(work);
+        spawned.map(drop).map_err(|e| format!("The outline could not be looked for: {e}"))
+    }
+
+    /// The file's time the clip shows at the playhead, and whether the frame before it is meant.
+    fn subject_time(&self, clip: &ClipId) -> Option<(Time, bool)> {
+        let p = self.doc.project();
+        let c = p.clip(clip).filter(|c| self.doc.editor.time >= c.start && self.doc.editor.time < c.end())?;
+        let frame = p.frame_rate.frame_floor(self.doc.editor.time);
+        splice_engine::maps::Shows::of(p, &c.id).ok()?.0.times(Some((frame, frame + 1))).next()
+    }
+
+    /// A click as it is kept: at the playhead, percent of the clip's picture.
+    pub(crate) fn click_at(&self, clip: &ClipId, (x, y): (f64, f64), keep: bool, object: u8) -> Result<Click, String> {
+        let (t, back) = self.subject_time(clip).ok_or("Put the playhead on the clip first.")?;
+        let time = if back { micros(t) - 2 } else { micros(t) }.max(0);
+        Ok(Click { time, x, y, keep, object, ..Default::default() })
+    }
+
+    /// Each frame: takes in an outline that was found, and looks at the picture ahead of a click.
+    pub(crate) fn take_subject(&mut self, ctx: &egui::Context) {
+        if let Some(l) = &self.subject.looking {
+            ctx.request_repaint_after(Duration::from_millis(30));
+            let found = match l.found.try_recv() {
+                Ok(r) => Some(r),
+                Err(TryRecvError::Disconnected) => Some(Err("The outline could not be found.".into())),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(found) = found {
+                let id = self.subject.looking.take().map(|l| l.id).unwrap_or_default();
+                match found {
+                    Ok(one) => self.subject.part = (!one.kept).then_some((id, one.frame, one.map)),
+                    Err(e) => self.notify_failure(e),
+                }
+                self.subject.tint = None;
+                self.redraw();
+            }
+        }
+        let Some(tool) = self.subject.tool.clone() else { return };
+        let chosen = self.doc.editor.selected.as_ref() == Some(&tool.clip);
+        if !chosen || self.mask_at(&tool.clip, tool.target).is_none() {
+            return self.put_away();
+        }
+        let now = self.doc.editor.time;
+        if self.subject.rests.0 != now {
+            self.subject.rests = (now, Instant::now());
+        }
+        let Some((t, _)) = self.subject_time(&tool.clip) else { return };
+        let one = Some((tool.clip.clone(), micros(t)));
+        if self.subject.ahead == one || self.transport.rate != 0.0 || self.subject.looking.is_some() {
+            return;
+        }
+        if let Some(left) = RESTS.checked_sub(self.subject.rests.1.elapsed()) {
+            return ctx.request_repaint_after(left);
+        }
+        self.subject.ahead = one;
+        if self.needs_subject().is_ok()
+            && let Ok((asked, _)) = self.map_asked(&tool.clip, tool.target)
+        {
+            let asked = given(asked);
+            // (Why it cannot be looked at is said when it is clicked on.)
+            let _ = self.ask(move |finder| drop(finder.look(&asked, micros(t))));
+        }
+    }
+
+    /// The project the monitor shows while the tool is in hand: without the mask or the correction, so
+    /// that everything can be clicked on.
+    pub(crate) fn subject_shown(&mut self, p: ValidProject) -> ValidProject {
+        let Some(tool) = &self.subject.tool else { return p };
+        let (clip, target) = (tool.clip.clone(), tool.target);
+        if let Some((base, c, t, made)) = &self.subject.shown
+            && ValidProject::ptr_eq(base, &p)
+            && (c, *t) == (&clip, target)
+        {
+            return made.clone();
+        }
+        let mut next = p.to_project();
+        if let Some(i) = next.clip_index(&clip) {
+            let mut c = next.clips.make_mut(i);
+            match target {
+                Target::Mask(_) => target.of_mut(&mut c).into_iter().for_each(|m| m.enabled = Some(false)),
+                Target::Window(id) => {
+                    secondary::find_mut(&mut c, id).into_iter().for_each(|s| s.enabled = Some(false));
+                }
+            }
+        }
+        // (Not an edit: a locked track is no reason to show it otherwise.)
+        let made = ValidProject::try_from(next).unwrap_or_else(|_| p.clone());
+        self.subject.shown = Some((p, clip, target, made.clone()));
+        made
+    }
+
+    /// The monitor while the click tool is in hand: what is selected in colour, the clicks of this frame,
+    /// and a click. `rect` is where the program picture is. Whether the monitor is this tool's now.
+    pub(crate) fn subject_overlay(&mut self, ui: &mut Ui, rect: Rect) -> bool {
+        let Some(tool) = self.subject.tool.clone() else { return false };
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.put_away();
+            return true;
+        }
+        let resp = ui.interact(rect, egui::Id::unique("subject-overlay"), Sense::click());
+        let Some(mask) = self.mask_at(&tool.clip, tool.target) else { return true };
+        let (Some(now), Some(map)) = (self.subject_time(&tool.clip), self.picture_map(&tool.clip, rect)) else {
+            return true;
+        };
+        let painter = ui.painter_at(rect);
+        if let Some(texture) = self.subject_tint(ui.ctx(), &mask, now) {
+            painter.add(over(&map, &texture));
+        }
+        let near = self.doc.project().frame_rate.frame().ticks().abs() as f64 * 0.5;
+        let here = |c: &&Click| ((splice_model::track::time_of(c.time) - now.0).ticks() as f64).abs() < near;
+        let several = clicks_of(&mask).iter().any(|c| c.object > 0);
+        for c in clicks_of(&mask).iter().filter(here) {
+            let at = map.screen(c.x / 100.0, c.y / 100.0);
+            let fill = if c.keep { Color32::from_rgb(0x2e, 0xa0, 0x43) } else { Color32::from_rgb(0xd0, 0x30, 0x30) };
+            painter.circle(at, 7.0, fill, Stroke::new(1.5, Color32::WHITE));
+            let line = Stroke::new(1.8, Color32::WHITE);
+            painter.line_segment([at - vec2(3.5, 0.0), at + vec2(3.5, 0.0)], line);
+            if c.keep {
+                painter.line_segment([at - vec2(0.0, 3.5), at + vec2(0.0, 3.5)], line);
+            }
+            if several {
+                let font = egui::FontId::proportional(11.0);
+                painter.text(at + vec2(9.0, -9.0), egui::Align2::LEFT_BOTTOM, c.object + 1, font, Color32::WHITE);
+            }
+        }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if resp.clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            let (u, v) = map.picture(p);
+            let keep = !ui.input(|i| i.modifiers.alt);
+            if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                let tenth = |v: f64| (v * 100_000.0).round() / 1000.0;
+                match self.click_at(&tool.clip, (tenth(u), tenth(v)), keep, tool.object) {
+                    Ok(c) => {
+                        let e = SubjectEdit::Click(tool.clip, tool.target, vec![c]);
+                        self.pending.push(Command::Subject(e));
+                    }
+                    Err(e) => self.notify_error(e),
+                }
+            }
+        }
+        true
+    }
+
+    /// What `mask` takes at a time of its file, as a picture to lay over the clip's.
+    fn subject_tint(&mut self, ctx: &egui::Context, mask: &Mask, now: (Time, bool)) -> Option<TextureHandle> {
+        let id = mask.map.as_ref()?.id.clone();
+        let maps = self.shared_maps();
+        let n = maps.at(&id, now);
+        let part = self.subject.part.as_ref().filter(|p| p.0 == id && n.is_none());
+        let of = (id, n.or(part.map(|p| p.1))?);
+        if let Some(t) = self.subject.tint.as_ref().filter(|t| t.of == of) {
+            return Some(t.texture.clone());
+        }
+        let map = match part {
+            Some((.., map)) => map.clone(),
+            None => maps.frame(&of.0, of.1)?,
+        };
+        let texture = ctx.load_texture("subject", tinted(&map)?, egui::TextureOptions::LINEAR);
+        self.subject.tint = Some(Tint { of, texture: texture.clone() });
+        Some(texture)
+    }
+
+    /// The mask turned round, as a correction of what is round it; the mask is gone.
+    fn background(&mut self, id: &ClipId, n: usize, how: Background) -> Result<(), String> {
+        let clip = self.doc.project().clip(id).cloned().ok_or("That clip is gone.")?;
+        let mask = self.mask_at(id, Target::Mask(n)).ok_or("That mask is gone.")?;
+        let mut c = (*clip).clone();
+        let (name, correction) = how.correction();
+        let window = Mask { invert: (mask.invert != Some(true)).then_some(true), enabled: None, ..mask };
+        let s = Secondary {
+            name: Some(crate::secondaries::free_name(&clip, name)),
+            window: Some(window),
+            correction: Some(correction),
+            ..Default::default()
+        };
+        let new = secondary::add(&mut c, s)?;
+        // (Its edge may be keyframed.)
+        let own = format!("mask.{n}.");
+        let keys: Vec<_> = clip.keyframes.iter().flatten().filter(|(k, _)| k.starts_with(&own)).collect();
+        for (k, list) in keys {
+            let field = format!("window.{}", &k[own.len()..]);
+            c.keyframes.get_or_insert_with(Default::default).insert(secondary::key(new, &field), list.clone());
+        }
+        behind::take_mask(&mut c, n);
+        self.edit(|p, ctx, _| crate::grade::edit_clip(p, id, ctx, |to| *to = c))?;
+        self.put_away();
+        (self.effects.mask, self.secondaries.open) = (None, Some(new));
+        self.show_tab(Tab::Colour);
+        Ok(())
+    }
+
+    /// A title between the clip and a copy of it that shows only the thing. Where nothing was clicked on
+    /// yet, the click tool is taken for that copy.
+    fn text_behind(&mut self, id: &ClipId, text: &str) -> Result<(), String> {
+        splice_engine::maps::Shows::of(self.doc.project(), id)?;
+        let mut made = None;
+        self.edit(|p, ctx, ids| {
+            let is = |m: &Mask| m.shape == SUBJECT;
+            let done = behind::title_behind(p, id, text, is, crate::effects::new_mask(SUBJECT), ctx, ids)?;
+            Ok(done.map(|(p, b)| {
+                made = Some(b);
+                p
+            }))
+        })?;
+        let Some(made) = made else { return Ok(()) };
+        let target = Target::Mask(made.mask);
+        if self.mask_at(&made.copy, target).is_some_and(|m| m.clicks.is_none()) {
+            self.notify("Click on the person or thing the text goes behind.");
+            return self.subject_edit(SubjectEdit::Tool(Some((made.copy, target))));
+        }
+        self.put_away();
+        self.run(Command::Select(vec![made.title], SelectMode::Replace))
+    }
+
+    /// The rows of a magic mask (`id`'s, as the project has it), above the analysis': the click tool, the
+    /// clicks, and what can be made of it. Whether there is anything to follow.
+    pub(crate) fn subject_ui(&mut self, ui: &mut Ui, id: &ClipId, target: Target, mask: &Mask) -> bool {
+        let tool = self.subject.tool.clone().filter(|t| (&t.clip, t.target) == (id, target));
+        let clicks = clicks_of(mask);
+        let mut edits = Vec::new();
+        ui.horizontal_wrapped(|ui| {
+            let tip = "Click on the person or thing in the monitor to keep it, Alt-click to leave something out";
+            if ui.selectable_label(tool.is_some(), "Click in the picture").on_hover_text(tip).clicked() {
+                edits.push(SubjectEdit::Tool(tool.is_none().then(|| (id.clone(), target))));
+            }
+            if !clicks.is_empty() {
+                if ui.button("Take back").on_hover_text("Forget the last click").clicked() {
+                    edits.push(SubjectEdit::TakeBack(id.clone(), target));
+                }
+                if ui.button("Start over").on_hover_text("Forget all clicks").clicked() {
+                    edits.push(SubjectEdit::StartOver(id.clone(), target));
+                }
+            }
+            if self.subject.busy() {
+                ui.spinner();
+            }
+        });
+        let small = |t: String| egui::Label::new(RichText::new(t).small().color(theme::MUTED)).wrap();
+        if tool.is_some() {
+            ui.add(small("Click what to keep, Alt-click what to leave out. Esc when done.".into()));
+        }
+        if let Some(tool) = tool.filter(|_| !clicks.is_empty()) {
+            let used = clicks.iter().map(|c| usize::from(c.object) + 1).max().unwrap_or(1);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Clicks are for");
+                for n in 0..(used + 1).min(OBJECTS) {
+                    let label = if n < used { format!("Thing {}", n + 1) } else { "+ Another thing".into() };
+                    let on = usize::from(tool.object) == n;
+                    let r = ui.selectable_label(on, label);
+                    if r.on_hover_text("One mask can take several things").clicked() {
+                        self.subject.tool = Some(Tool { object: n as u8, ..tool.clone() });
+                    }
+                }
+            });
+        }
+        if let (Target::Mask(n), false) = (target, clicks.is_empty()) {
+            ui.horizontal_wrapped(|ui| {
+                for (how, label, tip) in Background::ALL {
+                    if ui.button(label).on_hover_text(tip).clicked() {
+                        edits.push(SubjectEdit::Background(id.clone(), n, how));
+                    }
+                }
+                let tip = "A title between this clip and a copy of it that shows only the mask";
+                if ui.button("Text behind").on_hover_text(tip).clicked() {
+                    edits.push(SubjectEdit::TextBehind(id.clone(), TEXT.into()));
+                }
+            });
+        }
+        self.pending.extend(edits.into_iter().map(Command::Subject));
+        !clicks.is_empty()
+    }
+
+    /// The clip menu's items.
+    pub(crate) fn subject_section(&mut self, ui: &mut Ui, target: &MenuTarget) {
+        let clip = target.clip.as_ref().and_then(|id| self.doc.project().clip(id).cloned());
+        let Some(clip) = clip.filter(|c| c.kind == ClipKind::Video) else { return };
+        let why = splice_engine::maps::Shows::of(self.doc.project(), &clip.id).err();
+        ui.separator();
+        for (label, e) in [
+            ("Magic mask…", SubjectEdit::Mask(clip.id.clone())),
+            ("Text behind a person or thing…", SubjectEdit::TextBehind(clip.id.clone(), TEXT.into())),
+        ] {
+            let r = ui.add_enabled(why.is_none(), egui::Button::new(label));
+            if r.clicked() {
+                self.pending.push(Command::Subject(e));
+                ui.close();
+            } else if let Some(why) = &why {
+                r.on_disabled_hover_text(why);
+            }
+        }
+    }
+}
+
+/// A map as a picture in the selection's colour, each sample the mean of what it covers.
+fn tinted(map: &Map) -> Option<ColorImage> {
+    let Data::Subject(d) = &map.data else { return None };
+    let (w, h) = (map.width as usize, map.height as usize);
+    let by = w.max(h).div_ceil(SHOWN);
+    let (across, down) = (w.div_ceil(by), h.div_ceil(by));
+    let mut pixels = Vec::with_capacity(across * down);
+    for y in 0..down {
+        for x in 0..across {
+            let (right, below) = (((x + 1) * by).min(w), ((y + 1) * by).min(h));
+            let lines = (y * by..below).map(|l| &d[l * w + x * by..l * w + right]);
+            let sum: u32 = lines.flatten().map(|v| u32::from(*v)).sum();
+            let share = sum / ((right - x * by) * (below - y * by)) as u32;
+            let [r, g, b] = TINT;
+            pixels.push(Color32::from_rgba_unmultiplied(r, g, b, (share as u16 * STRENGTH / 255) as u8));
+        }
+    }
+    Some(ColorImage::new([across, down], pixels))
+}
+
+/// A picture laid over the clip's, wherever that is.
+fn over(map: &PictureMap, texture: &TextureHandle) -> egui::Shape {
+    // (So many squares each way: a lens bends the picture.)
+    const N: u32 = 16;
+    let mut mesh = egui::Mesh::with_texture(texture.id());
+    for i in 0..=N {
+        for j in 0..=N {
+            let (u, v) = (f64::from(j) / f64::from(N), f64::from(i) / f64::from(N));
+            let pos: Pos2 = map.screen(u, v);
+            mesh.vertices.push(egui::epaint::Vertex { pos, uv: Pos2::new(u as f32, v as f32), color: Color32::WHITE });
+            if i < N && j < N {
+                let a = i * (N + 1) + j;
+                mesh.indices.extend([a, a + 1, a + N + 1, a + 1, a + N + 1, a + N + 2]);
+            }
+        }
+    }
+    egui::Shape::mesh(mesh)
+}

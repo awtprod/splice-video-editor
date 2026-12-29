@@ -599,6 +599,7 @@ pub fn offered(c: &Command) -> Offer {
         Command::Map(MapEdit::DeleteAll) => {
             Offer::No("says how large they are first; then deletes the depth and subjects of every project")
         }
+        Command::Subject(e) => super::subject::offered(e),
         Command::AutoColour(_) | Command::MatchColour { .. } => Tool("balance_color"),
         Command::StopBalance => ENDS,
         Command::SaveLook { .. } => Tool("save_look"),
