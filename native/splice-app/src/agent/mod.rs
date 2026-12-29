@@ -18,6 +18,7 @@ pub mod camera;
 pub mod change;
 pub mod craft;
 pub mod deliver;
+mod depth;
 pub mod eyes;
 pub mod fields;
 pub mod files;
@@ -276,6 +277,8 @@ pub struct Agent {
     pub(crate) coming: Coming,
     /// Why nothing is changed just now.
     held: Option<&'static str>,
+    /// How far what it waits for is, where that can be said.
+    pub(crate) far: Option<String>,
     /// Files of a request that was stopped are still coming in.
     pub(crate) arriving: bool,
     /// Why what the user was asked about for it did not come about.
@@ -364,7 +367,7 @@ impl Agent {
                 None => Some("Thinking…"),
             },
             Phase::Round(r) if r.asks => None,
-            Phase::Round(_) => Some(self.held.unwrap_or("Working…")),
+            Phase::Round(_) => Some(self.held.or(self.far.as_deref()).unwrap_or("Working…")),
         }
     }
 
@@ -716,6 +719,7 @@ impl SpliceApp {
             Measure::Track,
             Measure::Camera,
             Measure::Pin,
+            Measure::Depth,
             Measure::Subject,
         ] {
             if self.agent.chat_measures(what) {
@@ -1371,6 +1375,7 @@ impl SpliceApp {
                             (made.map(|r| r.map(said)), app.multicam_listening.is_some())
                         }
                         Measure::Speech => (app.take_speech(), app.speech.busy_for_tool()),
+                        Measure::Depth => depth::found(app),
                         Measure::Subject => subject::found(app),
                     };
                     app.doc.editor.join(false);
@@ -1389,6 +1394,9 @@ impl SpliceApp {
                     None if busy => return Err(Later::Measuring(what)),
                     None if what == Measure::Speech => {
                         Err("It was stopped. What was transcribed or fetched until then is kept.".into())
+                    }
+                    None if what == Measure::Depth => {
+                        Err("It was stopped. The mask is there, and what was worked out until then is kept.".into())
                     }
                     None if what == Measure::Subject => {
                         Err("It was stopped. The mask is there, and what was followed until then is kept.".into())
@@ -1443,6 +1451,7 @@ impl SpliceApp {
             Measure::Camera => self.camera.stop(),
             Measure::Pin => self.pin.stop(),
             Measure::Speech => self.speech.stop_tool(),
+            Measure::Depth => self.stop_depth(),
             Measure::Subject => self.stop_subject(),
         }
     }

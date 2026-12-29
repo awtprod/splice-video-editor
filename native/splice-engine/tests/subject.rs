@@ -333,7 +333,9 @@ fn where_a_thing_was_not_found_is_kept_with_the_map() {
     assert!(asks[0].at.ends_with(" to 00:00:01:11") && asks[0].clip.contains("clip.mov"), "{asks:?}");
     assert_eq!(uncovered(&q, &f.maps, (0, 20)), vec![], "that part of it has it everywhere");
     // Every export asks so before it begins, and says it beside what refuses it.
-    let ready = |q: &Project, frames| splice_engine::maps::check(q, Some(&f.maps), &|_| Some(f.path.clone()), frames);
+    let ready = |q: &Project, frames| {
+        splice_engine::maps::check(q, Some(&f.maps), &|_| Some(f.path.clone()), frames, &|| true).map(|_| ())
+    };
     let mut two = q.clone();
     let mut c = (*two.clips[0]).clone();
     let other = serde_json::from_value(json!({"shape": "depth", "far": 50})).unwrap();
@@ -433,7 +435,7 @@ fn where_a_thing_was_not_found_is_kept_with_the_map() {
     let again = Maps::new(f.maps.root());
     // (They were put there from the click on, and behind what is damaged nothing is read.)
     assert_eq!((again.frames(&first, ..), again.lost(&first)), ((10..from).collect(), [].into()));
-    let e = splice_engine::maps::check(&q, Some(&again), &|_| Some(f.path.clone()), all).unwrap_err();
+    let e = splice_engine::maps::check(&q, Some(&again), &|_| Some(f.path.clone()), all, &|| true).unwrap_err();
     assert!(e.contains("press Follow through the clip"), "{e}");
     f.maps.delete(&first).unwrap();
     assert!(!f.maps.root().join(&first).exists() && f.maps.lost(&first).is_empty());

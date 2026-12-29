@@ -8,6 +8,7 @@ The neural nets Splice runs on the user's own computer. None is in the package o
 | `files` | A model's file: fetched beside its place under a lock, gone on with where it was broken off, put there only when what is on the disk is right, and checked again before every use, through the same open file. `splice-speech` uses this for Whisper's models |
 | `fetch` | What is asked of a server, and which answers are taken. The network itself is the application's |
 | `net` | `Net`: runs one, by the names of its inputs and outputs. It is [rten](https://github.com/robertknight/rten) (pure Rust, MIT or Apache-2.0) on the processor, at most eight threads; nothing outside this module knows that. A wrong name, type or shape is an error that says which |
+| `depth` | Depth Anything V2 Small: how far away everything in a picture is; `Steady` holds that still from frame to frame, and `crisp` makes its jumps sharp |
 | `sound` | What the two nets below have in common: a source is cut into blocks on a fixed grid, each worked out from a window with an overlap, so any stretch gives the same samples whenever it is worked out |
 | `voice` | DeepFilterNet3 at 48 kHz: the voice in a sound. The transform, bands and running means around the net are written here after the paper and the published net's own constants |
 | `stems` | HTDemucs at 44.1 kHz: voice, drums and bass. (What is left is everything else: Splice never uses a net's own remainder, so the parts always sum to the source.) |

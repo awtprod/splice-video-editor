@@ -658,7 +658,10 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
                 .with_parts(parts.clone());
         let span = splice_engine::export::export_range(seq, options.range)?;
         // Footage that is missing or too short is said as the picture's, before the sound is mixed.
-        splice_engine::export::check_footage(&mut engine, seq, span.0, span.1)?;
+        match splice_engine::export::check_footage(&mut engine, seq, span, Some(&cancel)) {
+            Err(splice_engine::EngineError::Cancelled) => return Err(cancelled()),
+            other => other?,
+        }
         let sound = splice_audio::deliver::program(seq, span, finishing, Arc::new(provider), &cancel, || {})
             .map_err(|e| if cancel.load(Ordering::SeqCst) { cancelled() } else { Fail(1, format!("sound: {e}")) })?;
         options.audio = Some(sound.source);

@@ -1052,6 +1052,8 @@ fn every_editing_tool_does_its_work() {
     // (tests/subject.rs.)
     used.extend(["magic_mask"]);
     // (And what is cut by its words, in tests/speech.rs.)
+    // (tests/depth.rs.)
+    used.extend(["depth_mask"]);
     used.extend(["cut_words", "remove_fillers", "shorten_pauses", "captions_from_speech", "add_quotes"]);
     // (Sound is taken apart in tests/separate.rs.)
     used.insert("separate_sound");

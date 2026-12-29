@@ -11,6 +11,8 @@
 //! * [`content`]: what tells a media file from others.
 
 pub mod content;
+#[cfg(feature = "net")]
+pub mod depth;
 pub mod fetch;
 pub mod files;
 #[cfg(feature = "net")]

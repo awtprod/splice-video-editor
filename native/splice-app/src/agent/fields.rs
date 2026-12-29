@@ -7,7 +7,7 @@ use splice_audio::dsp::fx::{
     COMPRESSOR, DEESS, DENOISE, ECHO, EQ_GAIN, EQ_Q, GATE, HUM, LIMITER, PITCH, REVERB, Stage,
 };
 use splice_model::edit::titles::{Rule, STYLE};
-use splice_model::maps::SUBJECT;
+use splice_model::maps::{DEPTH, SUBJECT};
 
 use super::schema::{choice, flag, list, number, object, or_null, text, whole};
 use crate::grade::prop_named;
@@ -42,7 +42,10 @@ fn mask() -> Vec<(&'static str, Value)> {
     vec![
         (
             "shape",
-            choice(&["rectangle", "ellipse", "polygon", SUBJECT], "Its shape; subject only for one magic_mask made."),
+            choice(
+                &["rectangle", "ellipse", "polygon", DEPTH, SUBJECT],
+                "Its shape; depth and subject only for one that depth_mask or magic_mask made.",
+            ),
         ),
         ("x", or_null(number(-100.0, 200.0, "Its centre, percent of the frame's width (50 is the middle)."))),
         ("y", or_null(number(-100.0, 200.0, "Its centre, percent of the frame's height."))),

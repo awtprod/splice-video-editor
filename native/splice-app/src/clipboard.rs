@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::{Event, Key, Modifiers};
-use splice_model::edit::attributes::{Attributes, paste_attributes, retime};
+use splice_model::edit::attributes::{Attributes, paste_what_fits, retime};
 use splice_model::edit::clipboard::{ClipSet, PasteMode, Pasted, Target, copy_clips, duplicate_clips, paste_clips};
 use splice_model::edit::ops::{self, ClipPatch, Ctx, Outcome};
 use splice_model::edit::sequence::{Besides, Moved, SequenceSettings, besides, set_sequence};
@@ -80,6 +80,7 @@ struct Made {
     pasted: Pasted,
     held: Option<ClipId>,
     silent: bool,
+    left_out: usize,
     moved: Vec<Moved>,
     besides: Besides,
 }
@@ -90,6 +91,16 @@ struct Surroundings {
     same_document: bool,
     open: Vec<String>,
     source: Option<MediaId>,
+}
+
+/// What is said of masks made from the picture that were not pasted on a clip that has none.
+pub(crate) fn left_out(n: usize) -> String {
+    let what = match n {
+        0 => return String::new(),
+        1 => "A depth or subject mask was".to_string(),
+        n => format!("{n} depth or subject masks were"),
+    };
+    format!(" {what} left out: an adjustment clip or a title has no picture of its own to make one from.")
 }
 
 impl Surroundings {
@@ -113,11 +124,14 @@ impl Surroundings {
             ClipEdit::Paste(mode) => paste_clips(p, self.copied()?, *mode, target, ctx, ids, &mut made.pasted),
             ClipEdit::Duplicate(clips) => duplicate_clips(p, clips, target, ctx, ids, &mut made.pasted),
             ClipEdit::Attributes(clips, what) if self.same_document => {
-                paste_attributes(p, self.copied()?, clips, *what, ctx)
+                paste_what_fits(p, self.copied()?, clips, *what, ctx, &mut made.left_out)
             }
-            ClipEdit::Attributes(clips, what) => paste_attributes(p, &self.copied()?.elsewhere(), clips, *what, ctx),
+            ClipEdit::Attributes(clips, what) => {
+                paste_what_fits(p, &self.copied()?.elsewhere(), clips, *what, ctx, &mut made.left_out)
+            }
             ClipEdit::AttributesOf(from, to, what) => {
-                paste_attributes(p, &copy_clips(p, std::slice::from_ref(from), false)?, to, *what, ctx)
+                let set = copy_clips(p, std::slice::from_ref(from), false)?;
+                paste_what_fits(p, &set, to, *what, ctx, &mut made.left_out)
             }
             ClipEdit::Reverse(id, on) => {
                 ops::update_clip(p, id, &ClipPatch { reverse: Some(*on), ..Default::default() }, ctx)
@@ -298,7 +312,7 @@ impl SpliceApp {
                     what.motion && c.follow.is_some()
                         || what.effects && splice_model::follow::any(c) && c.follow.is_none()
                 });
-                self.notify(if changed {
+                let said = if changed {
                     let gone = gone.map_or(
                         "",
                         |_| " What the copied clip follows is not in this project: nothing follows it here.",
@@ -306,7 +320,8 @@ impl SpliceApp {
                     format!("Pasted attributes on {n}.{gone}")
                 } else {
                     "These clips have those attributes already.".into()
-                });
+                };
+                self.notify(format!("{said}{}", left_out(made.left_out)));
                 self.note_uncovered(&before);
                 self.note_unclicked(&before);
             }

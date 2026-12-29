@@ -495,7 +495,7 @@ pub struct Engine {
     /// Files' names for tracks, by the stamp they had ([`Engine::print_of`]).
     prints: HashMap<PathBuf, (splice_raw::sequence::Stamp, String)>,
     /// What was worked out of files' pictures, and what is kept of it.
-    maps: Option<Arc<crate::maps::Maps>>,
+    pub(crate) maps: Option<Arc<crate::maps::Maps>>,
     mapped: maps::Kept,
     /// The clip whose alpha matte the monitor shows (`effects-ui.js`'s "View alpha matte").
     matte_view: Option<splice_model::ClipId>,

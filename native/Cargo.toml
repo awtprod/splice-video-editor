@@ -41,3 +41,7 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# (Every sample of a picture several times: ten times slower without.)
+[profile.dev.package.splice-models]
+opt-level = 2

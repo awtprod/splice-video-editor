@@ -746,9 +746,10 @@ fn shape_name(shape: &str) -> &str {
 /// The new masks' values (`effects-ui.js` `addMask`): a box half the picture, feather 2.
 pub fn new_mask(shape: &str) -> Mask {
     if splice_model::maps::is_shape(shape) {
-        // (A depth: the nearer half.)
-        let far = (shape == splice_model::maps::DEPTH).then_some(50.0);
-        return Mask { shape: shape.into(), far, ..Default::default() };
+        // (A depth: the nearer half, and a floor that goes away fades out.)
+        let depth = shape == splice_model::maps::DEPTH;
+        let (far, softness) = (depth.then_some(50.0), depth.then_some(5.0));
+        return Mask { shape: shape.into(), far, softness, ..Default::default() };
     }
     let polygon = shape == "polygon";
     Mask {
@@ -780,20 +781,7 @@ pub fn remove_mask(fx: &mut ClipFx, n: usize) {
             e.masks = None;
         }
     }
-    if let Some(k) = fx.keyframes.as_mut() {
-        let old = std::mem::take(k);
-        for (name, list) in old {
-            let mut parts = name.splitn(3, '.');
-            let renamed = match (parts.next(), parts.next().and_then(|i| i.parse::<usize>().ok()), parts.next()) {
-                (Some("mask"), Some(i), Some(_)) if i == n => None,
-                (Some("mask"), Some(i), Some(field)) if i > n => Some(format!("mask.{}.{field}", i - 1)),
-                _ => Some(name),
-            };
-            if let Some(name) = renamed {
-                k.insert(name, list);
-            }
-        }
-    }
+    splice_model::maps::drop_keys(&mut fx.keyframes, n);
 }
 
 /// Every effect gone (the whole effects object, `speedAudio` too) with the effects' keyframes;
@@ -1205,12 +1193,19 @@ impl SpliceApp {
         let masks = clip.effects.as_ref().and_then(|e| e.masks.clone()).unwrap_or_default();
         let badge = (!masks.is_empty()).then(|| masks.len().to_string());
         let open = (self.effects.mask.is_some(), std::mem::take(&mut self.effects.open_masks));
+        let of_picture = splice_model::maps::has_picture(self.doc.project(), clip);
         let shown = Self::group_now(ui, "Masks", badge, open, |ui| {
             if masks.len() < grade::MAX_MASKS {
                 ui.horizontal_wrapped(|ui| {
-                    for (shape, label) in
-                        [("rectangle", "+ Rectangle"), ("ellipse", "+ Ellipse"), ("polygon", "+ Polygon")]
-                    {
+                    for (shape, label) in [
+                        ("rectangle", "+ Rectangle"),
+                        ("ellipse", "+ Ellipse"),
+                        ("polygon", "+ Polygon"),
+                        ("depth", "+ Depth"),
+                    ] {
+                        if !of_picture && splice_model::maps::is_shape(shape) {
+                            continue;
+                        }
                         if ui.button(label).clicked() {
                             let mut f = fx.clone();
                             f.effects
@@ -1223,7 +1218,7 @@ impl SpliceApp {
                         }
                     }
                     let tip = "Click a person or a thing in the monitor: it is outlined and followed through the clip";
-                    if ui.button("+ Magic mask").on_hover_text(tip).clicked() {
+                    if of_picture && ui.button("+ Magic mask").on_hover_text(tip).clicked() {
                         let mask = crate::subject::SubjectEdit::Mask(clip.id.clone());
                         self.pending.push(Command::Subject(mask));
                     }
@@ -1645,6 +1640,22 @@ impl SpliceApp {
         self.effects.stabilise_open = shown;
     }
 
+    /// The clip and the mask of it that is open in the effect controls.
+    pub(crate) fn mask_in_hand(&self) -> Option<(Arc<Clip>, usize)> {
+        let tab = crate::app::Tab::Effects;
+        let seen = self.visible.contains(&tab) || self.visible_before.contains(&tab);
+        let n = self.effects.mask.filter(|_| seen && self.effects.masks_open)?;
+        Some((self.effects_clip()?, n))
+    }
+
+    /// A clip as the panel of its mask or window shows it: with a drag in progress applied.
+    pub(crate) fn masked_clip(&self, c: &Clip, target: Target) -> Clip {
+        match target {
+            Target::Mask(_) => self.fx_clip(c),
+            Target::Window(_) => self.secondaries_clip(c),
+        }
+    }
+
     /// The monitor overlay: the edited mask's outline and handles, the eyedropper's click.
     /// `rect` is where the program picture is.
     pub fn effects_overlay(&mut self, ui: &mut Ui, rect: Rect) {
@@ -1687,7 +1698,10 @@ impl SpliceApp {
             return;
         }
         if MaskAt::of(&clip, n, local).is_none() {
-            self.effects.mask = None;
+            // (One that was added in this frame, by a panel that is drawn before the monitor, comes at its end.)
+            if self.pending.is_empty() {
+                self.effects.mask = None;
+            }
             return;
         }
         let view = MaskView { rect, map, clip0: &clip0, clip: &clip, mask: n, local };

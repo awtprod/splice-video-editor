@@ -9,7 +9,8 @@
 //! `about.json` says what it is, and every run of an analysis has written its frames, one after
 //! the other, into a file of its own. A frame is there once all of it is: one that a crash cut off
 //! or that is damaged is not, for anybody who asks, and is made again (the newest good one of a
-//! frame is read). With it stands what was not found in it. Nothing of it is in the project but the id.
+//! frame is read, and whoever keeps something that was made from it keeps with it which one that was:
+//! [`Record`]). With it stands what was not found in it. Nothing of it is in the project but the id.
 //! Files that end in `.kept` hold what else is known ([`beside`]): what a run needs to go on where it
 //! stopped, and which frames the user has said an export may show though a thing was not found there.
 //!
@@ -31,6 +32,7 @@
 //! over either end, where a thing comes nearer than any was when the shot began ([`depth_value`]).
 
 mod beside;
+mod claim;
 mod coverage;
 mod frames;
 
@@ -42,7 +44,7 @@ use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -53,6 +55,7 @@ use splice_model::{Project, Time};
 pub use splice_models::Content;
 
 pub use beside::Beside;
+pub use claim::{Claim, Other};
 pub use coverage::{Take, coverage};
 pub use frames::{Frames, Rgb, Upright};
 
@@ -60,9 +63,6 @@ use crate::plan::{self, Pick};
 
 /// The format's version. (2: times in ticks.)
 const VERSION: u32 = 2;
-/// What makes maps, and the version each has now: a map it made with another one is out of date. (One that
-/// makes them no more stays here, with a version it never had.)
-const MAKERS: [(&str, u32); 1] = [crate::subject::MAKER];
 /// Where maps are kept beside the stabiliser's store, or under a media root.
 pub const STORE_DIR: &str = ".effects/maps";
 const ABOUT: &str = "about.json";
@@ -80,6 +80,10 @@ const HEAD: usize = 40;
 const NUMBER: u32 = 56;
 /// Files of frames in one map that are read at most.
 const RUNS: usize = 10_000;
+/// So long nobody looks again whether another window of Splice has made a frame again.
+const LOOKED: Duration = Duration::from_secs(1);
+/// Heads that are read between two questions whether to go on.
+const ASK: usize = 256;
 
 /// It can have none.
 pub const NO_PICTURE: &str = "a depth or subject mask works on a clip of a video or picture file only: here it \
@@ -125,6 +129,16 @@ impl Kind {
         match self {
             Kind::Depth => "Analyze",
             Kind::Subject => "Follow through the clip",
+        }
+    }
+
+    /// What makes it, and the version that has now. The version counts up when the same picture gives
+    /// something else: a map of another version, or of another maker, is out of date.
+    pub fn maker(self) -> (&'static str, u32) {
+        match self {
+            // (Of `splice_models::depth`, and of the application's work with it.)
+            Kind::Depth => ("depth-anything-v2-small", 1),
+            Kind::Subject => crate::subject::MAKER,
         }
     }
 
@@ -204,7 +218,13 @@ pub struct About {
 }
 
 impl About {
-    /// The map that `by` makes of `file` for a mask that asks for `of`.
+    /// The map that is made now of `file` for a mask that asks for `of`.
+    pub fn now(of: Of, file: &Content) -> About {
+        let (by, version) = of.kind().maker();
+        About::new(of, by, version, file)
+    }
+
+    /// The one that `by` made.
     pub fn new(of: Of, by: &str, by_version: u32, file: &Content) -> About {
         let (by, settings, file) = (by.into(), of.settings(), file.name());
         About { version: VERSION, kind: of.kind(), by, by_version, settings, file }
@@ -215,9 +235,9 @@ impl About {
         self.kind == of.kind() && self.settings == of.settings()
     }
 
-    /// Whether what made it is another version now.
+    /// Whether something else, or another version of it, makes such maps now.
     fn is_outdated(&self) -> bool {
-        MAKERS.iter().any(|(by, version)| *by == self.by && *version != self.by_version)
+        (self.by.as_str(), self.by_version) != self.kind.maker()
     }
 
     /// The map's name in the store.
@@ -356,6 +376,19 @@ struct Place {
     read: Read,
 }
 
+/// Which of the pictures of a frame was read: another one once the frame was made again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    run: Arc<OsStr>,
+    at: u64,
+}
+
+impl Place {
+    fn record(&self) -> Record {
+        Record { run: self.run.clone(), at: self.at }
+    }
+}
+
 /// Whether a frame's picture was read.
 #[derive(Clone, Copy, PartialEq)]
 enum Read {
@@ -374,6 +407,7 @@ struct Run {
 }
 
 /// What is known of a map on the disk.
+#[derive(Clone)]
 struct Known {
     about: About,
     /// The files of frames. (Their names begin with the time: the last is the newest.)
@@ -382,6 +416,10 @@ struct Known {
     frames: BTreeMap<u64, Vec<Place>>,
     /// Another number whenever a frame came or went.
     state: u64,
+    /// The times of the frames, and the state they are of.
+    spans: Option<(u64, Spans)>,
+    /// When somebody last looked into the folder.
+    looked: Instant,
 }
 
 /// What a look into a map's folder has found.
@@ -399,6 +437,8 @@ struct Found {
 pub struct Maps {
     root: PathBuf,
     known: Mutex<HashMap<String, Known>>,
+    /// The store it was taken from ([`Maps::as_now`]).
+    of: Option<Arc<Maps>>,
 }
 
 /// How many maps are kept, and how many bytes they are.
@@ -414,7 +454,16 @@ fn valid(id: &str) -> bool {
 
 impl Maps {
     pub fn new(root: impl Into<PathBuf>) -> Arc<Maps> {
-        Arc::new(Maps { root: root.into(), known: Mutex::default() })
+        Arc::new(Maps { root: root.into(), known: Mutex::default(), of: None })
+    }
+
+    /// The store as it is now: what is put there later is not seen in it. (Each map is as it is at the first
+    /// look at it; a file that goes is gone.)
+    pub fn as_now(self: &Arc<Maps>) -> Arc<Maps> {
+        if self.of.is_some() {
+            return self.clone();
+        }
+        Arc::new(Maps { root: self.root.clone(), known: Mutex::default(), of: Some(self.clone()) })
     }
 
     pub fn root(&self) -> &Path {
@@ -433,26 +482,39 @@ impl Maps {
     /// `None`: there is no such map.
     fn look<R>(&self, id: &str, fresh: bool, with: impl FnOnce(&mut Known) -> R) -> Option<R> {
         if fresh || !self.lock().contains_key(id) {
-            self.refresh(id)?;
+            self.refresh(id, &|| true)?;
         }
         self.lock().get_mut(id).map(with)
     }
 
     /// Reads what is new in a map's folder. (Not under the lock: whoever draws would wait for it.)
-    fn refresh(&self, id: &str) -> Option<()> {
+    /// `Some(false)`: `go` said no before the end; what was read until then is known.
+    fn refresh(&self, id: &str, go: &dyn Fn() -> bool) -> Option<bool> {
+        if let Some(of) = &self.of {
+            let has = self.lock().contains_key(id);
+            if !has {
+                if !of.refresh(id, go)? {
+                    return Some(false);
+                }
+                let known = of.lock().get(id)?.clone();
+                self.lock().entry(id.into()).or_insert(known);
+            }
+            return Some(true);
+        }
         let folder = self.folder(id)?;
         let Some(about) = read_about(&folder).filter(|a| a.id() == id) else {
             self.lock().remove(id);
             return None;
         };
         let had = self.lock().get(id).map(|k| k.runs.clone()).unwrap_or_default();
-        let (names, found) = scan(&folder, &had);
+        let (names, found, whole) = scan(&folder, &had, go);
         let mut known = self.lock();
         let k = known.entry(id.into()).or_insert_with(|| Known::new(about));
         // (Only those that were known before the look: one may have been written since.)
         had.keys().filter(|n| !names.contains(*n)).for_each(|n| k.drop_run(n));
         found.into_iter().for_each(|f| k.take_in(f));
-        Some(())
+        k.looked = Instant::now();
+        Some(whole)
     }
 
     /// What a map is.
@@ -476,14 +538,27 @@ impl Maps {
 
     /// The map of frame `n` of the file (`None`: it is not there, or damaged).
     pub fn frame(&self, id: &str, n: u64) -> Option<Map> {
-        self.read(id, n, true)?
+        self.recorded(id, n).map(|r| r.1)
+    }
+
+    /// The same, and which one it is.
+    pub fn recorded(&self, id: &str, n: u64) -> Option<(Record, Map)> {
+        let (record, map) = self.read(id, n, true)?;
+        Some((record, map?))
+    }
+
+    /// Which picture of frame `n` would be read now. (Of another window's, a moment ago.)
+    pub fn record(&self, id: &str, n: u64) -> Option<Record> {
+        let old = self.look(id, false, |k| k.looked.elapsed() > LOOKED)?;
+        self.look(id, old, |k| k.newest(n).map(Place::record))?
     }
 
     /// Reads frame `n`: the newest one that is whole. `None`: there is none. Without `unpacked` it is only
-    /// seen to that there is one, which takes no reading if that was done before (`Some(None)`).
-    fn read(&self, id: &str, n: u64, unpacked: bool) -> Option<Option<Map>> {
+    /// seen to that there is one, which takes no reading if that was done before (then without the map).
+    fn read(&self, id: &str, n: u64, unpacked: bool) -> Option<(Record, Option<Map>)> {
         let folder = self.folder(id)?;
         let mut looked = false;
+        let mut bad: Option<Place> = None;
         loop {
             let find = |k: &mut Known| {
                 let p = k.newest(n)?.clone();
@@ -494,11 +569,15 @@ impl Maps {
                 if looked {
                     return None;
                 }
-                (looked, _) = (true, self.refresh(id)?);
+                (looked, _) = (true, self.refresh(id, &|| true)?);
                 continue;
             };
+            // (It was just found to be bad, and is given again: that has no end.)
+            if bad.as_ref().is_some_and(|b| b.run == p.run && b.at == p.at) {
+                return None;
+            }
             if !unpacked && p.read == Read::Good(changed) {
-                return Some(None);
+                return Some((p.record(), None));
             }
             let packed = || -> std::io::Result<Vec<u8>> {
                 let mut f = std::fs::File::open(folder.join(&*p.run))?;
@@ -510,24 +589,31 @@ impl Maps {
             let bytes = packed();
             // It was deleted behind our back?
             if bytes.is_err() && !looked {
-                (looked, _) = (true, self.refresh(id)?);
+                (looked, _) = (true, self.refresh(id, &|| true)?);
                 continue;
+            }
+            // (Not an older one instead: it may be on another scale.)
+            if bytes.is_err() && self.of.is_some() {
+                return None;
             }
             let whole = bytes.ok().filter(|b| crc(b) == p.sum);
             let map = whole.as_ref().filter(|_| unpacked).and_then(|b| Map::unpack(kind, p.size, b));
             let good = if unpacked { map.is_some() } else { whole.is_some() };
-            self.look(id, false, |k| k.mark(n, &p, if good { Read::Good(changed) } else { Read::Bad }));
+            for maps in [Some(self), self.of.as_deref()].into_iter().flatten() {
+                maps.look(id, false, |k| k.mark(n, &p, if good { Read::Good(changed) } else { Read::Bad }));
+            }
             if good {
-                return Some(map);
+                return Some((p.record(), map));
             }
             log::warn!("frame {n} of the map {id} is damaged");
+            bad = Some(p);
         }
     }
 
     /// The numbers of the frames shown at `times` (as [`Shows::times`] says them) that are there, and
     /// how many of the times show one that is not.
     fn at_all(&self, id: &str, times: impl Iterator<Item = (Time, bool)>) -> (BTreeSet<u64>, usize) {
-        let spans = self.look(id, true, |k| k.spans()).unwrap_or_default();
+        let Some(spans) = self.look(id, true, Known::spans) else { return (BTreeSet::new(), times.count()) };
         let (mut there, mut lacking) = (BTreeSet::new(), 0);
         for t in times {
             match at(&spans, t) {
@@ -547,6 +633,22 @@ impl Maps {
     /// The number of the frame that is there for what the file shows at a time.
     pub fn at(&self, id: &str, time: (Time, bool)) -> Option<u64> {
         self.at_all(id, [time].into_iter()).0.pop_first()
+    }
+
+    /// How many frames are there from frame `n` on, one after the other.
+    pub fn row(&self, id: &str, n: u64) -> usize {
+        let row = |k: &mut Known| k.frames.range(n..).zip(n..).take_while(|((there, _), n)| *there == n).count();
+        self.look(id, true, row).unwrap_or(0)
+    }
+
+    /// Whether there is something that does not hang together with what a clip shows (`times`): between them
+    /// is a frame that was not worked out.
+    pub fn others(&self, id: &str, times: impl Iterator<Item = (Time, bool)>) -> bool {
+        let shown = self.at_all(id, times).0;
+        let (Some(first), Some(last)) = (shown.first(), shown.last()) else { return false };
+        let all = self.look(id, true, |k| k.frames.keys().copied().collect::<Vec<_>>()).unwrap_or_default();
+        let mut rows = all.chunk_by(|a, b| a + 1 == *b);
+        rows.any(|r| r[r.len() - 1] < *first || r[0] > *last)
     }
 
     /// The frame that was put there last, and when the file shows it.
@@ -591,7 +693,7 @@ impl Maps {
         let name = format!("{}.{FRAMES}", unique());
         let path = folder.join(name);
         let file = std::fs::File::options().append(true).create_new(true).open(&path).map_err(failed)?;
-        Ok(Writer { maps: self.clone(), about: about.clone(), id, file, path, written: 0 })
+        Ok(Writer { maps: self.clone(), about: about.clone(), id, file, path, written: 0, joined: Vec::new() })
     }
 
     /// What all of them take on the disk.
@@ -614,6 +716,8 @@ impl Maps {
     /// Deletes a map: only what this store has written there.
     pub fn delete(&self, id: &str) -> Result<(), String> {
         let Some(folder) = self.folder(id) else { return Ok(()) };
+        // (Not from under somebody who works on it: they find out, and end.)
+        let claim = self.claim(id);
         self.lock().remove(id);
         for f in files(&folder) {
             let name = f.file_name();
@@ -621,6 +725,9 @@ impl Maps {
             if name == ABOUT || [".part", FRAMES, KEPT].iter().any(|e| name.ends_with(e)) {
                 std::fs::remove_file(f.path()).map_err(|e| format!("{}: {e}", f.path().display()))?;
             }
+        }
+        if claim.is_ok() {
+            let _ = std::fs::remove_file(self.lock_file(id));
         }
         match std::fs::remove_dir(&folder) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", folder.display())),
@@ -703,12 +810,19 @@ fn unhead(b: &[u8; HEAD], run: &Arc<OsStr>, at: u64) -> Option<(u64, Place)> {
 }
 
 /// Looks for frames in `folder`, behind what is known of its files: the files there are, and what is
-/// new in them.
-fn scan(folder: &Path, had: &BTreeMap<Arc<OsStr>, Run>) -> (BTreeSet<Arc<OsStr>>, Vec<Found>) {
+/// new in them, and whether `go` let it come to the end.
+fn scan(
+    folder: &Path,
+    had: &BTreeMap<Arc<OsStr>, Run>,
+    go: &dyn Fn() -> bool,
+) -> (BTreeSet<Arc<OsStr>>, Vec<Found>, bool) {
     let ours = files(folder).map(|f| f.file_name()).filter(|n| is_frames(n)).take(RUNS);
     let names: BTreeSet<Arc<OsStr>> = ours.map(Into::into).collect();
-    let mut all = Vec::new();
+    let (mut all, mut whole) = (Vec::new(), true);
     for run in &names {
+        if !whole {
+            break;
+        }
         let path = folder.join(&**run);
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         let (long, changed) = (meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
@@ -721,6 +835,10 @@ fn scan(folder: &Path, had: &BTreeMap<Arc<OsStr>, Run>) -> (BTreeSet<Arc<OsStr>>
             && let Ok(mut file) = std::fs::File::open(&path)
         {
             while *done + HEAD as u64 <= long {
+                if found.frames.len() % ASK == ASK - 1 && !go() {
+                    whole = false;
+                    break;
+                }
                 let mut b = [0; HEAD];
                 if file.seek(SeekFrom::Start(*done)).and_then(|_| file.read_exact(&mut b)).is_err() {
                     break;
@@ -739,7 +857,7 @@ fn scan(folder: &Path, had: &BTreeMap<Arc<OsStr>, Run>) -> (BTreeSet<Arc<OsStr>>
             all.push(found);
         }
     }
-    (names, all)
+    (names, all, whole)
 }
 
 fn is_frames(name: &OsStr) -> bool {
@@ -753,9 +871,19 @@ fn at(spans: &[(Span, u64)], (time, back): (Time, bool)) -> Option<u64> {
     (t < span.to).then_some(*n)
 }
 
+/// When which frame is shown.
+type Spans = Arc<Vec<(Span, u64)>>;
+
 impl Known {
     fn new(about: About) -> Known {
-        Known { about, runs: BTreeMap::new(), frames: BTreeMap::new(), state: another() }
+        Known {
+            about,
+            runs: BTreeMap::new(),
+            frames: BTreeMap::new(),
+            state: another(),
+            spans: None,
+            looked: Instant::now(),
+        }
     }
 
     /// The one that is read of a frame.
@@ -765,9 +893,14 @@ impl Known {
     }
 
     /// The times of the frames that are there, ascending.
-    fn spans(&self) -> Vec<(Span, u64)> {
+    fn spans(&mut self) -> Spans {
+        if let Some((_, all)) = self.spans.as_ref().filter(|s| s.0 == self.state) {
+            return all.clone();
+        }
         let mut all: Vec<_> = self.frames.keys().filter_map(|n| Some((self.newest(*n)?.span, *n))).collect();
         all.sort_unstable_by_key(|(s, n)| (s.from, *n));
+        let all = Arc::new(all);
+        self.spans = Some((self.state, all.clone()));
         all
     }
 
@@ -824,7 +957,43 @@ pub struct Writer {
     file: std::fs::File,
     path: PathBuf,
     written: usize,
+    /// The files of what was put there at once ([`Writer::join`]).
+    joined: Vec<PathBuf>,
 }
+
+/// Frames that are put into a map all at once, or not at all ([`Writer::apart`]).
+pub struct Apart {
+    file: std::fs::File,
+    path: PathBuf,
+    kind: Kind,
+}
+
+impl Apart {
+    pub fn put(&mut self, n: u64, span: Span, map: &Map) -> Result<(), String> {
+        put(&mut self.file, self.kind, n, span, map, 0)
+    }
+}
+
+impl Drop for Apart {
+    fn drop(&mut self) {
+        // (Nothing is there any more once it was joined.)
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn put(file: &mut std::fs::File, kind: Kind, n: u64, span: Span, map: &Map, lost: u8) -> Result<(), String> {
+    map.check()?;
+    if map.kind() != kind {
+        return Err("a map of another kind".into());
+    }
+    let failed = |e: std::io::Error| format!("What was worked out could not be kept: {e}");
+    let packed = map.pack().map_err(failed)?;
+    let mut record = head(n, span, (map.width, map.height), &packed, lost).to_vec();
+    record.extend_from_slice(&packed);
+    file.write_all(&record).map_err(failed)
+}
+
+const GONE: &str = "The analyses were deleted while this one was made. Start it again.";
 
 impl Writer {
     pub fn id(&self) -> &str {
@@ -843,32 +1012,46 @@ impl Writer {
     /// The same, with what was not found in it (bit n: the clicks' object n): in the frame's own record, so
     /// that nobody has the one without the other.
     pub fn put_found(&mut self, n: u64, span: Span, map: &Map, lost: u8) -> Result<(), String> {
-        map.check()?;
-        if map.kind() != self.about.kind {
-            return Err("a map of another kind".into());
-        }
-        let failed = |e: std::io::Error| format!("What was worked out could not be kept: {e}");
-        let packed = map.pack().map_err(failed)?;
-        let mut record = head(n, span, (map.width, map.height), &packed, lost).to_vec();
-        record.extend_from_slice(&packed);
         // (Whole, or at the end of the file and not read: then nothing may come after it.)
-        self.file.write_all(&record).map_err(failed)?;
+        put(&mut self.file, self.about.kind, n, span, map, lost)?;
         // (By another window: then nobody will ever find this one.)
         if !self.path.exists() || !self.path.with_file_name(ABOUT).exists() {
-            return Err("The analyses were deleted while this one was made. Start it again.".into());
+            return Err(GONE.into());
         }
         self.written += 1;
+        Ok(())
+    }
+
+    /// For frames that are of use together only: nobody sees them before they are joined
+    /// ([`Writer::join`]), and if they never are, they are gone.
+    pub fn apart(&self) -> Result<Apart, String> {
+        // (What is put there later is what counts: its name is the later one.)
+        let path = self.path.with_file_name(format!("{}.{FRAMES}.part", unique()));
+        let file = std::fs::File::options().append(true).create_new(true).open(&path);
+        let file = file.map_err(|e| format!("What was worked out could not be kept: {e}"))?;
+        Ok(Apart { file, path, kind: self.about.kind })
+    }
+
+    /// Puts all of `these` there at once.
+    pub fn join(&mut self, these: Apart) -> Result<(), String> {
+        let to = these.path.with_extension("");
+        std::fs::rename(&these.path, &to).map_err(|_| GONE.to_string())?;
+        self.joined.push(to);
+        // (A frame that was there is another one now: whoever knows the old one must not go on from it.)
+        self.maps.refresh(&self.id, &|| true);
         Ok(())
     }
 
     /// Takes back what this one has put there.
     pub fn forget(self) -> Result<(), String> {
         drop(self.file);
-        match std::fs::remove_file(&self.path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", self.path.display())),
-            _ => {}
+        for path in self.joined.iter().chain([&self.path]) {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", path.display())),
+                _ => {}
+            }
         }
-        self.maps.refresh(&self.id);
+        self.maps.refresh(&self.id, &|| true);
         // (Another window may just have begun with the same one.)
         let folder = self.path.parent().expect("a map's folder");
         if !files(folder).any(|f| is_frames(&f.file_name())) {
@@ -1015,7 +1198,7 @@ pub(crate) fn whose(maps: &Maps, id: Option<&str>, of: Of, file: Option<&Content
 
 /// How `mask` of `clip` stands. `file`: what the clip's file is (`None`: it is not there to ask).
 /// `within`: only these timeline frames are asked for. (It reads no pictures: one that is damaged
-/// lacks once somebody has met it, and [`check`] looks for them.)
+/// lacks once somebody has met it.)
 pub fn state(
     project: &Project,
     clip: &str,
@@ -1024,71 +1207,38 @@ pub fn state(
     file: Option<&Content>,
     within: Option<(i64, i64)>,
 ) -> State {
-    stands(project, clip, mask, maps, file, within, false)
-}
-
-fn stands(
-    project: &Project,
-    clip: &str,
-    mask: &Mask,
-    maps: &Maps,
-    file: Option<&Content>,
-    within: Option<(i64, i64)>,
-    thorough: bool,
-) -> State {
     let (Ok((shows, _)), Some(of)) = (Shows::of(project, clip), Of::asked(mask)) else { return State::Never };
     let id = mask.map.as_ref().map(|m| m.id.as_str());
     if let Err(why) = whose(maps, id, of, file) {
         return why;
     }
     let id = id.expect("it has one");
-    let (there, mut lacking) = maps.at_all(id, shows.times(within));
-    if thorough && lacking == 0 && there.iter().any(|n| maps.read(id, *n, false).is_none()) {
-        lacking = maps.lacking(id, shows.times(within));
-    }
-    match lacking {
+    match maps.lacking(id, shows.times(within)) {
         0 => State::Whole,
         n if n == shows.times(within).count() => State::Missing,
         n => State::Lacking(n),
     }
 }
 
-/// Finds what an export cannot draw: the clips (nested sequences' too) with a mask that needs what
-/// is not there, named, before anything is written; and what a magic mask was to hide and has lost, unless
-/// the user agreed to that ([`crate::subject::uncovered`]). `find` gives an item's own file. Between timeline
-/// frames `first` and `stop` of the sequence. Every picture it needs is read (once while its file
-/// stays as it is): an export does not find out on the way that one is damaged. For a long sequence
-/// that takes a while: the interface's thread asks [`check_known`].
+/// Finds what an export cannot draw: the clips (nested sequences' too, and those a multicam clip shows)
+/// with a mask that needs what is not there, named, before anything is written; and what a magic mask
+/// was to hide and has lost, unless the user agreed to that ([`crate::subject::uncovered`]). `find`
+/// gives an item's own file. Between timeline frames `first` and `stop` of the sequence. No picture is
+/// read for it, but for a map that nobody has looked at yet the heads of its frames are: `Ok(false)` if
+/// `go` says no meanwhile, and the next look goes on from there. (A picture that is damaged stops the
+/// export where it is drawn, and lacks from then on.)
 pub fn check(
     project: &Project,
     maps: Option<&Maps>,
     find: &dyn Fn(&Media) -> Option<PathBuf>,
     frames: (i64, i64),
-) -> Result<(), String> {
-    let why = lacks(project, maps, find, frames);
-    maps.map_or(why.clone(), |maps| crate::subject::asked(why, project, maps, frames))
-}
-
-/// [`check`] without the question about what was lost.
-pub(crate) fn lacks(
-    project: &Project,
-    maps: Option<&Maps>,
-    find: &dyn Fn(&Media) -> Option<PathBuf>,
-    frames: (i64, i64),
-) -> Result<(), String> {
-    check_with(project, maps, find, frames, true)
-}
-
-/// [`check`] by what is known, without reading a picture. (The export itself reads them, before it
-/// writes anything.)
-pub fn check_known(
-    project: &Project,
-    maps: Option<&Maps>,
-    find: &dyn Fn(&Media) -> Option<PathBuf>,
-    frames: (i64, i64),
-) -> Result<(), String> {
-    let why = check_with(project, maps, find, frames, false);
-    maps.map_or(why.clone(), |maps| crate::subject::asked(why, project, maps, frames))
+    go: &dyn Fn() -> bool,
+) -> Result<bool, String> {
+    match (maps, lacks(project, maps, find, frames, go)) {
+        // (What has to be asked is asked by the look that comes to the end.)
+        (None, why) | (_, why @ Ok(false)) => why,
+        (Some(maps), why) => crate::subject::asked(why.map(|_| ()), project, maps, frames).map(|()| true),
+    }
 }
 
 /// Every frame there is: of a nested sequence it is not asked which are seen.
@@ -1151,17 +1301,24 @@ pub(crate) fn spans(project: &Project, c: &Clip) -> (i64, i64) {
     (rate.frame_ceil(c.start - lead), rate.frame_ceil(c.end() + tail))
 }
 
-fn check_with(
+/// [`check`] without the question about what was lost.
+pub(crate) fn lacks(
     project: &Project,
     maps: Option<&Maps>,
     find: &dyn Fn(&Media) -> Option<PathBuf>,
-    (first, stop): (i64, i64),
-    thorough: bool,
-) -> Result<(), String> {
+    frames: (i64, i64),
+    go: &dyn Fn() -> bool,
+) -> Result<bool, String> {
     let planned = planned(project);
-    for Drawn { clip: c, plays, .. } in drawn(&planned, (first, stop)) {
-        if let Plays::Nest(child) = plays {
-            check_with(child, maps, find, ALL, thorough)?;
+    let mut nests: Vec<&Project> = Vec::new();
+    for Drawn { clip: c, plays, .. } in drawn(&planned, frames) {
+        if let Plays::Nest(child) = plays
+            && !nests.iter().any(|n| std::ptr::eq(*n, child))
+        {
+            nests.push(child);
+            if !lacks(child, maps, find, ALL, go)? {
+                return Ok(false);
+            }
         }
         if needed(c).next().is_none() {
             continue;
@@ -1172,14 +1329,18 @@ fn check_with(
         };
         let file = find(item).and_then(|p| Content::of(&p).ok()).ok_or_else(|| format!("{name}: {UNREAD}."))?;
         for m in needed(c) {
-            let within = Some((first, stop));
-            let s = maps.map_or(State::Missing, |maps| stands(project, &c.id, m, maps, Some(&file), within, thorough));
+            let id = m.map.as_ref().map(|m| m.id.as_str());
+            if !go() || maps.zip(id).is_some_and(|(maps, id)| maps.refresh(id, go) == Some(false)) {
+                return Ok(false);
+            }
+            let within = Some(frames);
+            let s = maps.map_or(State::Missing, |maps| state(project, &c.id, m, maps, Some(&file), within));
             if let Some(why) = Kind::of(&m.shape).and_then(|kind| s.says(kind)) {
                 return Err(format!("{name}: {why}."));
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The masks of a clip that something is drawn with and that read a map.
@@ -1206,7 +1367,8 @@ pub(crate) fn inside(plan: &plan::FramePlan, f: &mut dyn FnMut(&str)) {
     }
 }
 
-fn named(project: &Project, c: &Clip) -> String {
+/// A clip as it is called in a sentence: its file, and where it begins.
+pub fn named(project: &Project, c: &Clip) -> String {
     let media = c.media_id.as_deref().and_then(|m| project.media_by_id(m));
     let at = c.start.as_secs_f64();
     let name = media.map_or_else(|| c.id.to_string(), |m| m.name.clone());
@@ -1335,9 +1497,15 @@ pub struct Control {
     /// 0: go on; 1: stop; 2: cancel.
     word: AtomicU8,
     waits: AtomicBool,
+    fitted: Mutex<Vec<Span>>,
 }
 
 impl Control {
+    /// The depths of the frames of these times, which were there, are on another scale now.
+    pub fn fitted(&self, times: Span) {
+        self.fitted.lock().unwrap_or_else(|e| e.into_inner()).push(times);
+    }
+
     /// So many frames of so many are done: whether to go on. While an export runs it does not come
     /// back (unless it is stopped).
     pub fn step(&self, done: usize, of: usize) -> Go {
@@ -1354,7 +1522,7 @@ impl Control {
             if !waits {
                 return Go::On;
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
@@ -1389,6 +1557,7 @@ impl Making {
             of: AtomicUsize::new(1),
             word: AtomicU8::new(0),
             waits: AtomicBool::new(false),
+            fitted: Mutex::default(),
         });
         let result = Arc::new(Mutex::new(None));
         let (own, to) = (control.clone(), result.clone());
@@ -1406,6 +1575,11 @@ impl Making {
     /// Frames done, and of how many.
     pub fn progress(&self) -> (usize, usize) {
         (self.control.done.load(Ordering::Relaxed), self.control.of.load(Ordering::Relaxed))
+    }
+
+    /// Which depths that were there it has put on another scale until now.
+    pub fn fitted(&self) -> Vec<Span> {
+        self.control.fitted.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// It waits for an export to end.
