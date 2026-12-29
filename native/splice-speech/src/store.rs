@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-pub use splice_model::content::Content;
+pub use splice_models::Content;
+use splice_models::files::Held;
 
 use crate::words::{LONGEST, MOST, Word};
 
@@ -203,7 +204,7 @@ impl Store {
     }
 
     /// Nobody else writes while this is held: two windows change one word each.
-    fn alone(&self) -> Result<crate::models::Held, String> {
+    fn alone(&self) -> Result<Held, String> {
         const WAIT: Duration = Duration::from_secs(5);
         let why = |e: std::io::Error| format!("The transcript could not be kept: {e}");
         self.folder().map_err(why)?;
@@ -213,7 +214,7 @@ impl Store {
         let until = Instant::now() + WAIT;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(crate::models::Held(file)),
+                Ok(()) => return Ok(Held(file)),
                 Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -340,7 +341,7 @@ impl Store {
         let _alone = self.alone()?;
         let mut places = self.places();
         let name = place.to_string_lossy();
-        let was = |id: &str| Content::named(id).filter(|c| c.same_parts(of)).is_some();
+        let was = |id: &str| Content::named(id).is_some_and(|c| c.same_parts(of));
         // (What came to a place later is another file's.)
         let until = |place: &str| places.iter().rposition(|(p, id)| p == place && was(id));
         let earlier = |n: usize, place: &str| until(place).is_some_and(|last| n <= last);

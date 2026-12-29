@@ -831,6 +831,9 @@ impl SpliceApp {
                 self.secondary_value(ui, clip0, clip, p, range, name);
             }
         }
+        if window.is_map() {
+            return;
+        }
         ui.add(
             egui::Label::new(
                 RichText::new("Its handles are on the program monitor, as a mask's. To limit the whole grade of an adjustment clip, use the clip's masks (Effect controls) instead.")

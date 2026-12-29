@@ -14,6 +14,7 @@ use egui::{Key, Modifiers};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use splice_app::app::{SpliceApp, Tab};
+use splice_app::clipboard::ClipEdit;
 use splice_app::commands::{Command, KeyEdit, SelectMode};
 use splice_app::effects::{ClipFx, new_mask};
 use splice_app::export::{ExportSettings, Mixdown};
@@ -24,6 +25,7 @@ use splice_app::program::Drawn;
 use splice_app::queue::State;
 use splice_engine::maps::{About, Data, Frames, Kind, Made, Map, depth_value};
 use splice_engine::track::Go;
+use splice_model::edit::attributes::Attributes;
 use splice_model::edit::ops::PlaceMode;
 use splice_model::schema::{ClipKind, Effects, Mask};
 use splice_model::secondary::{self, Correction, Secondary};
@@ -39,7 +41,8 @@ const MASK: Target = Target::Mask(0);
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let g = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    (HOLD.store(false, Ordering::SeqCst), MADE.store(0, Ordering::SeqCst));
+    HOLD.store(false, Ordering::SeqCst);
+    MADE.store(0, Ordering::SeqCst);
     g
 }
 
@@ -58,7 +61,7 @@ fn maker(kind: Kind) -> Maker {
             let have = a.maps.frames(&of.id());
             let left: Vec<usize> = (first..=last).filter(|n| !have.contains(&(*n as u64))).collect();
             let mut w = a.maps.write(&of)?;
-            let mut done = |stopped, n| Made { id: of.id(), source: a.shows.range(), frames: n, stopped };
+            let done = |stopped, n| Made { id: of.id(), source: a.shows.range(), frames: n, stopped };
             for (i, n) in left.iter().enumerate() {
                 while HOLD.load(Ordering::SeqCst) && i >= 6 && c.step(i, left.len()) == Go::On {
                     std::thread::sleep(Duration::from_millis(5));
@@ -237,8 +240,8 @@ fn a_depth_mask_is_analyzed_drawn_undone_and_exported() {
     analyze(&mut h, "Analyze for mask 1");
     assert_eq!((MADE.load(Ordering::SeqCst), steps(&h)), (48, before + 1));
     let map = mask(&h, &clip).map.expect("the mask names its map");
-    assert_eq!(map.source, [0.0, 47.0 / 24.0]);
-    h.get_by_label_contains("48 frames worked out");
+    assert!(map.source[0] == 0.0 && (map.source[1] - 47.0 / 24.0).abs() < 1e-6, "{map:?}");
+    h.get_by_label("48 frames worked out.");
     assert!(h.query_by_label("Analyze for mask 1").is_none());
     let (disc, behind) = seen(&h);
     assert!(disc > 3000 && behind < disc / 20, "the disc alone: {disc} and {behind}");
@@ -250,7 +253,7 @@ fn a_depth_mask_is_analyzed_drawn_undone_and_exported() {
     let near = grade::prop_named("mask.0.near").unwrap();
     let far = grade::prop_named("mask.0.far").unwrap();
     for (prop, value) in [(near, 60.0), (far, 100.0)] {
-        run(&mut h, Command::Key { clip: clip.clone(), prop, edit: KeyEdit::Value(value) });
+        run(&mut h, Command::Key { clip: clip.clone(), prop: prop.name, edit: KeyEdit::Value(value) });
     }
     let (disc, behind) = seen(&h);
     assert!(behind > 20_000 && disc < behind / 50, "the background alone: {disc} and {behind}");
@@ -309,6 +312,7 @@ fn it_is_stopped_goes_on_and_is_cancelled() {
     step_until(&mut h, "the end", |a| a.map_progress().is_none());
     assert!(h.state().status.as_ref().unwrap().text.contains("the mask is gone"));
     press(&mut h, Modifiers::COMMAND, Key::Z);
+    h.state_mut().effects.mask = Some(0);
     settle(&mut h);
     HOLD.store(false, Ordering::SeqCst);
     analyze(&mut h, "Analyze the rest for mask 1");
@@ -347,7 +351,8 @@ fn a_window_and_copies_of_the_clip_read_the_same_map() {
     let third = placed(h.state_mut(), &path);
     settle(&mut h);
     assert!(seen(&h).0 > 3000);
-    run(&mut h, Command::Action(Action::PasteAttributes));
+    let what = Attributes { colour: true, ..Default::default() };
+    run(&mut h, Command::Clip(ClipEdit::Attributes(vec![third.clone()], what)));
     assert!(seen(&h).0 < plain.0 / 10, "pasted attributes");
     assert_ne!(third, clip);
     assert_eq!(MADE.load(Ordering::SeqCst), 48, "worked out once");

@@ -70,6 +70,19 @@ impl From<std::io::Error> for Error {
     }
 }
 
+impl From<splice_models::Error> for Error {
+    fn from(e: splice_models::Error) -> Error {
+        use splice_models::Error as E;
+        match e {
+            E::Io(e) => Error::Io(e),
+            E::NoModel => Error::NoModel,
+            E::Damaged => Error::Damaged,
+            E::Model(e) => Error::Model(e),
+            E::Stopped => Error::Stopped,
+        }
+    }
+}
+
 /// A sound, read once from its beginning: one channel at [`RATE`].
 pub trait Sound {
     /// Fills `out` with what comes next and says how much that is; 0 at the end.

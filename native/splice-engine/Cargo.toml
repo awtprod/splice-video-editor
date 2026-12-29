@@ -11,6 +11,8 @@ publish.workspace = true
 
 [dependencies]
 splice-model.workspace = true
+# What a media file is known by; none of the nets.
+splice-models.workspace = true
 splice-media.workspace = true
 splice-render.workspace = true
 splice-raw.workspace = true
@@ -31,6 +33,8 @@ png.workspace = true
 same-file = "1"
 # The frames of depths and subjects on the disk (MIT OR Apache-2.0).
 flate2 = "1"
+# Their names (MIT OR Apache-2.0).
+sha2 = "0.11"
 # The Unicode bidirectional algorithm for titles (MIT OR Apache-2.0).
 unicode-bidi = "0.3"
 

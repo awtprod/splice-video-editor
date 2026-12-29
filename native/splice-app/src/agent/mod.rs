@@ -25,6 +25,7 @@ pub mod http;
 pub mod ideas;
 pub mod keys;
 pub mod look;
+pub mod models;
 pub mod panel;
 pub mod projects;
 mod says;

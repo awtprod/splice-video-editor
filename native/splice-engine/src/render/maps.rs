@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use splice_model::Project;
-use splice_model::content::Content as File;
 use splice_model::track::Target;
+use splice_models::Content as File;
 use splice_render::MaskShape;
 use splice_render::maps::Coverage;
 
@@ -18,11 +18,13 @@ use crate::{EngineError, FrameReport, Notice, NoticeKind, Result};
 /// Coverages kept: a paused frame's, and those that a slider was just at.
 const KEPT: usize = 24;
 
+type Key = (String, u64, [u32; 5], u64);
+
 /// What of them an engine keeps.
 #[derive(Default)]
 pub(super) struct Kept {
     /// By map, frame, what is taken and the picture's aspect; the one used last at the end.
-    made: Vec<((String, u64, [u32; 5], u64), Arc<Coverage>)>,
+    made: Vec<(Key, Arc<Coverage>)>,
     /// Files' contents, by the stamp they had.
     files: std::collections::HashMap<PathBuf, (splice_raw::sequence::Stamp, File)>,
 }

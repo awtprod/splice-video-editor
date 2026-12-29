@@ -27,11 +27,12 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
-pub use splice_model::content::Content;
+use sha2::Digest as _;
 use splice_model::maps as model;
 use splice_model::schema::{Clip, ClipKind, Media};
 use splice_model::track::{Target, micros};
 use splice_model::{Project, Time};
+pub use splice_models::Content;
 
 pub use coverage::{Take, coverage};
 pub use frames::{Frames, Rgb};
@@ -130,7 +131,8 @@ impl About {
 
     /// The map's name in the store.
     pub fn id(&self) -> String {
-        splice_model::content::id_of(&serde_json::to_string(self).expect("text and numbers"))
+        let sum = sha2::Sha256::digest(serde_json::to_string(self).expect("text and numbers"));
+        sum[..16].iter().map(|b| format!("{b:02x}")).collect()
     }
 
     /// Whether it was worked out from the file that `of` is.
@@ -236,7 +238,7 @@ impl Map {
 
 /// The value a value is stored as its difference from.
 fn before<T: Copy + Default>(d: &[T], i: usize, w: usize) -> T {
-    let at = if i % w > 0 { i.checked_sub(1) } else { i.checked_sub(w) };
+    let at = if !i.is_multiple_of(w) { i.checked_sub(1) } else { i.checked_sub(w) };
     at.map_or_else(T::default, |a| d[a])
 }
 
@@ -774,7 +776,9 @@ pub struct MapPlan {
 /// Every mask and window of a clip that reads a map and is switched on.
 pub(crate) fn plans(clip: &Clip, local: f64, step: f64) -> Vec<MapPlan> {
     let mut out = Vec::new();
-    let of = |target, nth, m: &splice_model::schema::Mask, value: &dyn Fn(&str, f64, (f64, f64)) -> f64| {
+    // (A value's name, what it is without keyframes, its bounds.)
+    type Value<'a> = &'a dyn Fn(&str, f64, (f64, f64)) -> f64;
+    let of = |target, nth, m: &splice_model::schema::Mask, value: Value| {
         let v = |name: &str, own: Option<f64>, default: f64, low: f64, high: f64| {
             (value(name, own.filter(|v| v.is_finite()).unwrap_or(default), (low, high)) / 100.0) as f32
         };

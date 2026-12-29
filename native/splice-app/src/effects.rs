@@ -1211,7 +1211,10 @@ impl SpliceApp {
                     }
                 }
             }
-            let help = if adjustment {
+            let of_picture = self.effects.mask.and_then(|n| masks.get(n)).is_some_and(|m| m.is_map());
+            let help = if of_picture {
+                "It lies on the clip's picture and goes where that goes: nothing to drag."
+            } else if adjustment {
                 "Drag on the monitor: inside the mask moves it, corners size, the stem rotates, polygon corners move, the right handle feathers, the lower one expands. On an adjustment clip the masks limit its grade (a power window)."
             } else {
                 "Drag on the monitor: inside the mask moves it, corners size, the stem rotates, polygon corners move, the right handle feathers, the lower one expands."
