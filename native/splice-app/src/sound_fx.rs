@@ -711,6 +711,7 @@ impl SpliceApp {
             }
             ui.end_row();
         });
+        self.separate_ui(ui, clip, &mut sound, &mut heard);
         let on = clip.audio_fx.as_ref().and_then(|f| FxSettings::from_model(Some(f), false).ok());
         let text = on.filter(|s| !s.is_empty()).map_or("none".into(), |s| s.describe());
         ui.horizontal_wrapped(|ui| {

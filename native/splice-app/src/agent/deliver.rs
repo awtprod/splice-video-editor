@@ -96,6 +96,12 @@ pub fn tools() -> Vec<Tool> {
                     ("true_peak", number(-9.0, 0.0, "Its peaks' limit, dBTP; -1 unless given.")),
                     ("burn_captions", flag("Make the captions part of the picture.")),
                     (
+                        "as_recorded",
+                        flag(
+                            "Clips whose separated sound is not worked out are heard as recorded. Only if the user wants that.",
+                        ),
+                    ),
+                    (
                         "caption_files",
                         list(choice(&["srt", "vtt"], "A kind."), 1, 2, "Caption files beside the video."),
                     ),
@@ -115,10 +121,10 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "render_queue",
             kind: Kind::Beside,
-            about: "Changes the render queue (get_project lists its exports with their ids): cancels one that runs or waits, tries one again that failed or was cancelled, starts one left from last time (of its project as it was then), takes one off the list. They run in the order they were added.",
+            about: "Changes the render queue (get_project lists its exports with their ids): cancels one that runs or waits, tries one again that failed or was cancelled, starts one left from last time (of its project as it was then), works out the separated sound that one lacks before it is started, takes one off the list. They run in the order they were added.",
             schema: object(
                 &[
-                    ("action", choice(&["cancel", "retry", "start", "remove"], "What to do.")),
+                    ("action", choice(&["cancel", "retry", "start", "separate", "remove"], "What to do.")),
                     (
                         "export",
                         whole(
@@ -127,6 +133,7 @@ pub fn tools() -> Vec<Tool> {
                             "The export's id; if not given all that action fits, but only what is made or cancelled is removed.",
                         ),
                     ),
+                    ("as_recorded", flag("As in export_video.")),
                 ],
                 &["action"],
             ),
@@ -137,6 +144,7 @@ pub fn tools() -> Vec<Tool> {
                     Some("cancel") => format!("Cancel {which}"),
                     Some("retry") => format!("Try {which} again"),
                     Some("start") => format!("Make {which} left from last time"),
+                    Some("separate") => format!("Work out the separated sound of {which}"),
                     _ => format!("Take {which} off the render queue's list"),
                 }
             },
@@ -170,6 +178,9 @@ fn named(a: &Value) -> String {
     add("loudness", " LUFS");
     if a["burn_captions"] == true {
         parts.push("captions in the picture".into());
+    }
+    if a["as_recorded"] == true {
+        parts.push("sound that is not separated yet as it was recorded".into());
     }
     let pictures = a["format"].as_str().and_then(crate::export::pictures).is_some();
     let to = match (a["path"].is_string(), pictures) {
@@ -280,8 +291,9 @@ fn export_video(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         true => s.makes().display().to_string(),
         false => format!("{}, beside the project", s.makes().file_name().unwrap_or_default().to_string_lossy()),
     };
+    let as_recorded = a["as_recorded"] == true;
     if !crate::encoders::may_be_missing(&s.preset) {
-        return Ok(Did::Said(queue(app, s, &to, None)?));
+        return Ok(Did::Said(queue(app, s, &to, as_recorded, None)?));
     }
     // (Finding an encoder opens it, which can take seconds.)
     let ((tx, rx), wake) = (channel(), app.agent.wake());
@@ -302,13 +314,60 @@ fn export_video(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         rx,
         Box::new(move |app| {
             let with = with.lock().unwrap_or_else(|e| e.into_inner()).take();
-            queue(app, s, &to, with)
+            queue(app, s, &to, as_recorded, with)
         }),
     ))
 }
 
+/// Refuses an export that would hear clips as they were recorded although their levels were set. (It would
+/// run before their parts are worked out: that waits for exports.)
+fn not_separated(app: &mut SpliceApp, s: &ExportSettings) -> Result<(), String> {
+    let lacking = app.separated_not_ready(s);
+    let Some((first, _)) = lacking.first() else { return Ok(()) };
+    let p = app.doc.project();
+    let mut ids: Vec<String> = Vec::new();
+    let mut nested = false;
+    for id in lacking.iter().flat_map(|(h, _)| &h.clips) {
+        match p.clip(id) {
+            Some(_) if ids.contains(&id.to_string()) => {}
+            Some(_) => ids.push(id.to_string()),
+            None => nested = true,
+        }
+    }
+    let mut what = format!(
+        "Nothing was exported: separated sound is not worked out yet, of “{}” among others, and would be heard as it was recorded.",
+        first.media.name
+    );
+    if lacking.iter().all(|(h, _)| h.media.name == first.media.name) {
+        what = what.replace(" among others", "");
+    }
+    if !ids.is_empty() {
+        let more = if ids.len() > 100 { format!(" and {} more", ids.len() - 100) } else { String::new() };
+        what +=
+            &format!(" First call separate_sound with these clips: {}{more}.", ids[..ids.len().min(100)].join(", "));
+    }
+    if nested {
+        what += " Clips in a nested sequence lack theirs: open that, and call separate_sound for them there.";
+    }
+    Err(what + " Then export again. Only if the user wants those clips as they were recorded: as_recorded.")
+}
+
+/// Why an export is not begun, with what its masks lack.
+fn and_maps(why: String, maps: Result<(), String>) -> String {
+    match maps {
+        Ok(()) => why,
+        Err(map) => format!("{why} It lacks something else too, which as_recorded does not change: {map}"),
+    }
+}
+
 /// Puts an export into the queue; what the model is told of it.
-fn queue(app: &mut SpliceApp, s: ExportSettings, to: &str, encoder: Option<String>) -> Result<String, String> {
+fn queue(
+    app: &mut SpliceApp,
+    s: ExportSettings,
+    to: &str,
+    as_recorded: bool,
+    encoder: Option<String>,
+) -> Result<String, String> {
     let p = app.doc.project();
     let (w, h) = s.size.unwrap_or((p.width, p.height));
     let pictures = crate::export::pictures(&s.preset).is_some();
@@ -331,6 +390,9 @@ fn queue(app: &mut SpliceApp, s: ExportSettings, to: &str, encoder: Option<Strin
     } else {
         "It goes on by itself.".into()
     };
+    // (Both are said at once: working the parts out takes minutes.)
+    let parts = if as_recorded { Ok(()) } else { not_separated(app, &s) };
+    parts.map_err(|why| and_maps(why, app.export_maps_ready(&s)))?;
     app.queue_export(s)?;
     v["id"] = json!(app.queue.jobs.last().map(|j| j.id));
     Ok(v.to_string())
@@ -344,6 +406,7 @@ fn fits(action: &str, state: &State, named: bool) -> bool {
     match (action, state) {
         ("cancel", State::Running | State::Waiting) => true,
         ("retry", State::Failed(..) | State::Cancelled) | ("start", State::Kept) => true,
+        ("separate", State::Failed(..) | State::Cancelled | State::Kept) => true,
         // (Which of the two words it is for one export makes no difference.)
         ("retry", State::Kept) | ("start", State::Failed(..) | State::Cancelled) => named,
         ("remove", State::Done(..) | State::Cancelled) => true,
@@ -404,8 +467,33 @@ pub(super) fn queue_question(app: &SpliceApp, a: &Value) -> Option<String> {
                 false => format!("Take off the render queue, not made: {all}"),
             }
         }
+        "separate" => format!("Work out the separated sound of the export of {all}"),
+        _ if a["as_recorded"] == true => {
+            format!("Export {all}, with sound that is not separated yet as it was recorded")
+        }
         _ => format!("Export {all}"),
     })
+}
+
+const LACKS_PARTS: &str = "Not started: separated sound is not worked out yet, and would be heard as it was recorded. \
+    First call render_queue with separate for this export, then start it. Only if the user wants it as it was \
+    recorded: as_recorded.";
+
+/// Works out what these exports hear of separated clips, each of its own project.
+fn separate_queued(app: &mut SpliceApp, asked: &[u64]) -> Result<Did, String> {
+    let jobs = app.queue.jobs.iter().filter(|j| asked.contains(&j.id));
+    let lacking: Vec<_> = jobs.flat_map(|j| app.job_not_ready(j)).collect();
+    lacking.iter().try_for_each(|(h, _)| app.needs_pack(crate::separate::pack(h.into)))?;
+    let answer = |app: &SpliceApp| json!({ "separated": true, "exports": super::look::exports(app) }).to_string();
+    if lacking.is_empty() {
+        return Ok(Did::Said(answer(app)));
+    }
+    let (over, waits) = app.work_out_for_tool(&lacking)?;
+    let then = move |app: &mut SpliceApp| {
+        drop(waits);
+        Ok(answer(app))
+    };
+    Ok(Did::Once(over, Box::new(then)))
 }
 
 fn render_queue(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
@@ -419,6 +507,9 @@ fn render_queue(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
             "No export is in a state for that: get_project says how they are. What is not made is removed by its id."
                 .into(),
         );
+    }
+    if a["action"] == "separate" {
+        return separate_queued(app, &asked);
     }
     let mut not: Vec<(u64, String)> = Vec::new();
     for id in &asked {
@@ -435,7 +526,13 @@ fn render_queue(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
                 not.push((*id, "Files are there that it would replace, which is the user's to say in the Render queue panel. Or export again under another name.".to_string()));
             }
             _ => {
-                if let Err(e) = app.retry(i, false) {
+                let lacks = a["as_recorded"] != true && !app.job_not_ready(&app.queue.jobs[i]).is_empty();
+                let maps = app.job_maps_ready(i);
+                let done = match lacks {
+                    true => Err(and_maps(LACKS_PARTS.into(), maps)),
+                    false => maps.map_err(|e| format!("Not started: {e}")).and_then(|()| app.retry(i, false)),
+                };
+                if let Err(e) = done {
                     not.push((*id, e));
                 }
             }

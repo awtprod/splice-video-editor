@@ -444,7 +444,9 @@ fn a_wrong_picture_is_not_put_there() {
 }
 
 fn wait<T>(what: impl Fn() -> Option<T>) -> T {
-    for _ in 0..2000 {
+    // (The thread has the lowest priority, and one that panics writes its backtrace first: 12 s in CI.)
+    let began = std::time::Instant::now();
+    while began.elapsed() < std::time::Duration::from_secs(120) {
         if let Some(t) = what() {
             return t;
         }

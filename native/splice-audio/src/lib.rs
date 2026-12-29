@@ -39,6 +39,8 @@ pub mod layout;
 pub mod level;
 pub mod loudness;
 pub mod mixer;
+#[cfg(feature = "media")]
+pub mod parts;
 pub mod plan;
 pub mod realtime;
 pub mod record;

@@ -45,6 +45,7 @@ pub const SECTIONS: &[Section] = &[
     SpliceApp::follow_section,
     SpliceApp::transition_section,
     SpliceApp::normalise_section,
+    SpliceApp::separate_section,
     SpliceApp::input_section,
 ];
 

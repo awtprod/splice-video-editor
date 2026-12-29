@@ -41,6 +41,8 @@ use crate::theme;
 #[derive(Debug, Default)]
 pub struct View {
     folder: RwLock<PathBuf>,
+    /// The parts of separated sound ([`crate::separate`]).
+    pub(crate) parts: Option<splice_audio::parts::Store>,
     pub(crate) raw: Arc<Mutex<crate::raw_proxies::Found>>,
     pub(crate) attached: Arc<Mutex<crate::raw_attached::Known>>,
 }
@@ -48,6 +50,11 @@ pub struct View {
 impl View {
     pub fn new(folder: PathBuf) -> View {
         View { folder: RwLock::new(folder), ..Default::default() }
+    }
+
+    /// The same, and clips' separated sound is in `parts`.
+    pub(crate) fn with_parts(self, parts: splice_audio::parts::Store) -> View {
+        View { parts: Some(parts), ..self }
     }
 
     pub fn folder(&self) -> PathBuf {
@@ -104,10 +111,30 @@ impl View {
     /// What the sound of a monitor reads: originals, and proxies of the missing ones.
     pub fn sound(self: &Arc<View>, base: SharedBase) -> Arc<dyn splice_audio::source::SourceProvider> {
         let view = self.clone();
-        Arc::new(splice_audio::source::MediaProvider::new(move |m: &Media| {
+        let media = media_provider(self.parts.clone(), move |m: &Media| {
             let base = base.read().ok().and_then(|b| b.clone());
             view.find(m, base.as_deref()).map(|f| f.path)
-        }))
+        });
+        Arc::new(media.live())
+    }
+}
+
+/// The sound of the files `resolve` finds, with the separated parts.
+pub(crate) fn provider(
+    parts: Option<splice_audio::parts::Store>,
+    resolve: impl Fn(&Media) -> Option<PathBuf> + Send + Sync + 'static,
+) -> Arc<dyn splice_audio::source::SourceProvider> {
+    Arc::new(media_provider(parts, resolve))
+}
+
+fn media_provider(
+    parts: Option<splice_audio::parts::Store>,
+    resolve: impl Fn(&Media) -> Option<PathBuf> + Send + Sync + 'static,
+) -> splice_audio::source::MediaProvider {
+    let media = splice_audio::source::MediaProvider::new(resolve);
+    match parts {
+        Some(p) => media.with_parts(p),
+        None => media,
     }
 }
 

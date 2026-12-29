@@ -352,6 +352,17 @@ pub fn subclip_root<'a>(project: &'a Project, media: &'a Arc<Media>) -> Result<(
     Ok((current, offset))
 }
 
+/// Whether what `clip` plays is a nested sequence: itself, as a subclip of one, or as the angles it hears.
+pub fn plays_sequence(project: &Project, clip: &Clip) -> bool {
+    let nested = |m: &Arc<Media>| subclip_root(project, m).is_ok_and(|(root, _)| root.nested_project.is_some());
+    let Some(media) = project.media_of(clip) else { return false };
+    if !is_multicam(media) {
+        return nested(media);
+    }
+    let hears = angles_of(clip, media).map(|a| a.sound).unwrap_or_default();
+    !hears.is_empty() && hears.iter().all(|i| angle(project, media, *i).is_ok_and(|(m, _)| nested(m)))
+}
+
 /// A clip of a subclip as a clip of the subclip's root media, its In point moved by the
 /// subclip's offset (`resolve_subclip_source`); other clips unchanged.
 pub fn resolve_subclip_clip(project: &Project, clip: &Arc<Clip>) -> Result<Arc<Clip>, String> {

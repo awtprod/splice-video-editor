@@ -23,6 +23,7 @@ use audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
 
 use crate::audio::AudioDecoder;
+use crate::frame::AudioBlock;
 use crate::input::InputOptions;
 use crate::time::Timestamp;
 use crate::{Error, Result};
@@ -34,10 +35,32 @@ fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
+/// Sound in blocks, from any sample on: a file's decoder, or samples kept in another way.
+pub trait Samples: Send {
+    /// What it is; its rate and channels are the same in every block.
+    fn info(&self) -> &crate::AudioInfo;
+    /// The next block starts at timeline sample `sample`, or at the first after it that there is.
+    fn seek_sample(&mut self, sample: i64) -> Result<()>;
+    /// The next block, or `None` at the end.
+    fn next_block(&mut self) -> Result<Option<AudioBlock>>;
+}
+
+impl Samples for AudioDecoder {
+    fn info(&self) -> &crate::AudioInfo {
+        AudioDecoder::info(self)
+    }
+    fn seek_sample(&mut self, sample: i64) -> Result<()> {
+        AudioDecoder::seek_sample(self, sample)
+    }
+    fn next_block(&mut self) -> Result<Option<AudioBlock>> {
+        AudioDecoder::next_block(self)
+    }
+}
+
 /// Continuous source samples (at the source rate, source channels) from a decoder, with
 /// silence wherever the stream has none.
 struct Source {
-    dec: AudioDecoder,
+    dec: Box<dyn Samples>,
     channels: usize,
     /// Interleaved samples of source timeline samples `first..first + len`.
     buf: Vec<f32>,
@@ -47,7 +70,7 @@ struct Source {
     /// The timeline sample after the stream's last one, once the decoder has come to it.
     end: Option<i64>,
     /// A decoded block not yet (fully) placed, and how many of its frames are.
-    pending: Option<(crate::frame::AudioBlock, usize)>,
+    pending: Option<(AudioBlock, usize)>,
 }
 
 impl Source {
@@ -132,7 +155,7 @@ impl Source {
 }
 
 /// Appends up to `need` frames of `block` from frame `at`, keeping the rest pending.
-fn continue_with(src: &mut Source, block: crate::frame::AudioBlock, at: usize, need: usize, bc: usize) {
+fn continue_with(src: &mut Source, block: AudioBlock, at: usize, need: usize, bc: usize) {
     let take = (block.frames() - at).min(need);
     let samples = &block.samples[at * bc..(at + take) * bc];
     if bc == src.channels {
@@ -190,7 +213,11 @@ impl AudioReader {
         out_rate: u32,
         options: &InputOptions,
     ) -> Result<AudioReader> {
-        let dec = AudioDecoder::open_with(path, origin, options)?;
+        Self::of(Box::new(AudioDecoder::open_with(path, origin, options)?), out_rate)
+    }
+
+    /// Reads other samples as a file's sound is read.
+    pub fn of(dec: Box<dyn Samples>, out_rate: u32) -> Result<AudioReader> {
         let in_rate = dec.info().rate;
         let channels = dec.info().channels.max(1) as usize;
         if out_rate == 0 {

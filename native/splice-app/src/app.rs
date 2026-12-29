@@ -347,6 +347,9 @@ impl Phases {
 }
 
 /// The editor application.
+///
+/// It is handed on by value, and an unoptimised build keeps a copy in every call it goes through: a
+/// panel's state of more than a kilobyte is in a box.
 pub struct SpliceApp {
     pub doc: Document,
     pub prefs: Prefs,
@@ -363,7 +366,7 @@ pub struct SpliceApp {
     /// The bins' thumbnails as last shown.
     pub thumbs: HashMap<MediaId, egui::TextureHandle>,
     pub selection: BTreeSet<ClipId>,
-    pub timeline: TimelineView,
+    pub timeline: Box<TimelineView>,
     pub last_grab: Option<ClipId>,
     pub transport: Transport,
     pub full_screen: crate::full_screen::FullScreen,
@@ -378,8 +381,9 @@ pub struct SpliceApp {
     /// until the drag ends and the change is made (one undo step).
     pub mix_preview: Option<(u16, splice_model::edit::project_ops::MixPatch)>,
     pub sound_jobs: crate::sound_jobs::State,
-    pub speech: crate::speech::State,
+    pub speech: Box<crate::speech::State>,
     pub models: crate::models_ui::State,
+    pub separate: Box<crate::separate::State>,
     /// A multicam sound sync being listened to.
     pub multicam_listening: Option<crate::multicam::Listening>,
     pub voice: crate::voice::State,
@@ -395,7 +399,7 @@ pub struct SpliceApp {
     pub queue: crate::queue::Queue,
     /// A turnover or project conversion running in the background, if any.
     pub interchange: Option<crate::interchange::Job>,
-    pub source: SourceMonitor,
+    pub source: Box<SourceMonitor>,
     pub bins: BinsView,
     pub inspector: InspectorState,
     pub dialog: Option<Dialog>,
@@ -438,13 +442,13 @@ pub struct SpliceApp {
     pub visible_before: std::collections::HashSet<Tab>,
     /// Where the program picture was drawn last frame.
     pub program_rect: Option<egui::Rect>,
-    pub colour: crate::colour::ColourPage,
-    pub effects: crate::effects::EffectsPanel,
-    pub secondaries: crate::secondaries::SecondariesPanel,
+    pub colour: Box<crate::colour::ColourPage>,
+    pub effects: Box<crate::effects::EffectsPanel>,
+    pub secondaries: Box<crate::secondaries::SecondariesPanel>,
     /// The clips whose thumbnails are covered.
     pub hidden: crate::finish_ui::Hidden,
     pub following: crate::following::FollowPanel,
-    pub tracking: crate::tracking::TrackingPanel,
+    pub tracking: Box<crate::tracking::TrackingPanel>,
     pub maps: crate::maps_ui::MapsPanel,
     /// The settings of camera RAW clips.
     pub raw: crate::raw_ui::RawPanel,
@@ -457,7 +461,7 @@ pub struct SpliceApp {
     /// The sound effects panel and the loudness meter.
     pub sound_fx: crate::sound_fx::State,
     /// The chat that edits.
-    pub agent: crate::agent::Agent,
+    pub agent: Box<crate::agent::Agent>,
     pub proxies: crate::proxies::Queue,
     pub drops: crate::drops::Drops,
     /// Where each media item's file is, found off the interface thread (the bins read it).
@@ -525,6 +529,8 @@ pub struct Startup {
     pub alone: Option<bool>,
 }
 
+const _: () = assert!(size_of::<SpliceApp>() <= 16 * 1024, "SpliceApp is large: put its new state in a box");
+
 impl SpliceApp {
     /// Brings a panel to the front of its group.
     pub fn show_tab(&mut self, tab: Tab) {
@@ -573,7 +579,9 @@ impl SpliceApp {
             Ok("null") => crate::sound::null_opener(48_000, 2),
             _ => crate::sound::cpal_opener(),
         });
-        let view = Arc::new(crate::proxies::View::new(SpliceApp::proxy_folder(&prefs, &config_dir)));
+        let separate = crate::separate::State::new(crate::separate::State::folder(&config_dir));
+        let view = crate::proxies::View::new(SpliceApp::proxy_folder(&prefs, &config_dir));
+        let view = Arc::new(view.with_parts(separate.store.clone()));
         let base = crate::engine::SharedBase::default();
         let mut audio = crate::sound::MixAudio::with_provider(base.clone(), opener, view.sound(base));
         audio.set_device(prefs.audio_device.clone());
@@ -594,7 +602,7 @@ impl SpliceApp {
             probed: HashMap::new(),
             thumbs: HashMap::new(),
             selection: BTreeSet::new(),
-            timeline: TimelineView::default(),
+            timeline: Default::default(),
             last_grab: None,
             transport: Transport::default(),
             program: ProgramMonitor {
@@ -613,8 +621,9 @@ impl SpliceApp {
             strips,
             mix_preview: None,
             sound_jobs: Default::default(),
-            speech,
+            speech: Box::new(speech),
             models,
+            separate: Box::new(separate),
             multicam_listening: None,
             voice: Default::default(),
             hearing: None,
@@ -623,7 +632,7 @@ impl SpliceApp {
             export: None,
             queue: crate::queue::Queue::default(),
             interchange: None,
-            source,
+            source: Box::new(source),
             bins: BinsView::default(),
             inspector: InspectorState::default(),
             dialog: None,
@@ -885,6 +894,7 @@ impl SpliceApp {
         self.multicam_listening = None;
         self.speech.leave();
         self.models.leave();
+        self.separate.leave();
         self.generation += 1;
         // (Files on their way to the other project.)
         self.agent.coming = Default::default();
@@ -911,7 +921,7 @@ impl SpliceApp {
         // The old project's clips are open nowhere any more: they can be renamed, their card ejected.
         self.strips.closed();
         splice_raw::bridge::pool().end_all();
-        self.timeline = TimelineView::default();
+        *self.timeline = TimelineView::default();
         self.inspector = InspectorState::default();
         self.bins = BinsView::default();
         self.captions = Default::default();
@@ -1627,6 +1637,7 @@ impl SpliceApp {
         self.sound_jobs_frame(&ctx);
         self.speech_frame(&ctx);
         self.models_frame(&ctx);
+        self.separate_frame(&ctx);
         self.multicam_frame(&ctx);
         self.voice_frame(&ctx);
         phases.mark("panels");
@@ -2148,6 +2159,9 @@ impl SpliceApp {
                     ui.label(format!("{} {:.0}%", p.what, p.done * 100.0));
                 }
                 if let Some((what, done)) = self.models.progress() {
+                    ui.label(format!("{what} {:.0}%", done * 100.0));
+                }
+                if let Some((what, done)) = self.separate.progress() {
                     ui.label(format!("{what} {:.0}%", done * 100.0));
                 }
                 if self.prober.pending() > 0 {

@@ -169,8 +169,9 @@ impl SpliceApp {
                 self.models.start(pack, None)
             }
             Do::Stop => {
-                self.models.then = None;
-                if self.models.fetching.take().is_some() {
+                if let Some(f) = self.models.fetching.take() {
+                    // (What waits for another one waits on.)
+                    self.models.then.take_if(|t| t.0 == f.pack.id);
                     self.models.look();
                     self.notify(splice_models::files::STOPPED);
                 }
@@ -178,6 +179,7 @@ impl SpliceApp {
             }
             Do::Remove(id) => {
                 let pack = named(id).ok_or("There is no such model.")?;
+                self.models_take();
                 if self.models.fetching.as_ref().is_some_and(|f| f.pack.id == id) {
                     return Err(format!("“{}” is being fetched. Stop that first.", pack.name));
                 }
@@ -264,23 +266,19 @@ impl SpliceApp {
                 let pack = f.pack;
                 self.models.fetching = None;
                 self.models.look();
-                let then = self.models.then.take_if(|t| t.0 == pack.id);
                 match over {
                     Some(Ok(())) => {
                         if !tools {
                             self.notify(format!("The model “{}” is there.", pack.name));
                         }
-                        if let Some((_, then)) = then {
+                        if let Some((_, then)) = self.models.then.take_if(|t| t.0 == pack.id) {
                             self.models.open = false;
                             self.pending.push(*then);
                         }
                     }
                     // (A tool says it itself.)
-                    Some(Err(e)) if !tools => {
-                        self.models.then = then;
-                        self.notify_failure(e);
-                    }
-                    _ => self.models.then = then,
+                    Some(Err(e)) if !tools => self.notify_failure(e),
+                    _ => {}
                 }
             }
         }

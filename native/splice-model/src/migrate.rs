@@ -653,6 +653,7 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         follow: f.typed("follow"),
         raw_settings: f.typed("rawSettings"),
         audio_fx: f.typed("audioFx"),
+        separate: f.typed("separate"),
         channel_map: f.string("channelMap").map(|c| ChannelMap::parse(&c)),
         audio_stream: f.raw("audioStream"),
         nested_sequence: f.raw("nestedSequence"),
@@ -1240,6 +1241,7 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
     o.opt("follow", &c.follow);
     o.opt("rawSettings", &c.raw_settings);
     o.opt("audioFx", &c.audio_fx);
+    o.opt("separate", &c.separate);
     o.opt("channelMap", &c.channel_map);
     o.opt("audioStream", &c.audio_stream);
     o.opt("nestedSequence", &c.nested_sequence);

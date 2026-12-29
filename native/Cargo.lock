@@ -4301,9 +4301,11 @@ dependencies = [
  "rtrb",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "splice-audio",
  "splice-media",
  "splice-model",
+ "splice-models",
  "splice-testmedia",
 ]
 
@@ -4346,6 +4348,7 @@ dependencies = [
  "splice-engine",
  "splice-media",
  "splice-model",
+ "splice-models",
  "splice-raw",
  "splice-render",
  "splice-testmedia",
@@ -4429,6 +4432,7 @@ dependencies = [
 name = "splice-models"
 version = "0.2.0-alpha.2"
 dependencies = [
+ "realfft",
  "rten",
  "rten-tensor",
  "sha2 0.11.3",

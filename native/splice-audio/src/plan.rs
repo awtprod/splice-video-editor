@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use splice_model::edit::curves::{self, Point};
 use splice_model::schema::{AudioTransition, ChannelMap, Clip, ClipKind, Clock, Media, Project, Transition};
+use splice_model::separate::SeparateInto;
 use splice_model::{ClipId, FrameRate, Time};
 
 use crate::Error;
@@ -467,11 +468,36 @@ pub struct Event {
     pub envelope: Vec<Envelope>,
     /// Nested output stage pans (stereo, after the clip's pan).
     pub stage_pans: Vec<f64>,
+    /// What the source's sound is taken apart into, and each part's gain (the last: everything else).
+    pub separate: Option<(SeparateInto, Vec<f32>)>,
     /// The audio stream the clip selects (`audioStream`), when it names one.
     pub stream: Option<usize>,
+    /// The project's clips this is the sound of: a multicam clip's own id, and more than one where the
+    /// sound runs on over a cut.
+    pub of: Vec<ClipId>,
 }
 
 impl Event {
+    /// The seconds of the source heard from second `from` to `to` of the event. (Its stretch hears a
+    /// little around each moment: that is in it.) `None` where the speed has no sound.
+    pub fn source_of(&self, from: f64, to: f64) -> Option<(f64, f64)> {
+        let source = self.source.as_secs_f64();
+        let (low, high) = match &self.speed {
+            Speed::Ramp { mode: RampAudio::Mute, .. } => return None,
+            Speed::Ramp { pieces, origin, before, .. } => {
+                let at = |t: f64| origin + ramp_source(pieces, t - before);
+                (at(from), at(to))
+            }
+            _ if self.reverse => {
+                let high = source + self.length.as_secs_f64() * self.nominal_speed;
+                (high - to * self.nominal_speed, high - from * self.nominal_speed)
+            }
+            _ => (source + from * self.nominal_speed, source + to * self.nominal_speed),
+        };
+        let around = if matches!(self.speed, Speed::Normal) { 0.0 } else { crate::dsp::stretch::AROUND };
+        Some((low - around, high + around))
+    }
+
     /// The first output sample at `rate`.
     pub fn first_sample(&self, rate: u32) -> i64 {
         crate::time_to_sample(self.start, rate)
@@ -525,6 +551,7 @@ impl Event {
             && a.mapping == b.mapping
             && a.track_mono == b.track_mono
             && a.stream == b.stream
+            && a.separate.as_ref().map(|s| s.0) == b.separate.as_ref().map(|s| s.0)
             && delays(a) == delays(b)
     }
 
@@ -687,6 +714,7 @@ fn same_sound(a: &Clip, b: &Clip) -> bool {
     a.volume == b.volume
         && a.pan == b.pan
         && a.audio_fx == b.audio_fx
+        && a.separate == b.separate
         && a.channel_map == b.channel_map
         && a.audio_stream == b.audio_stream
         && a.embedded_audio == b.embedded_audio
@@ -706,9 +734,9 @@ impl Plan {
         // Multicam clips play as the clips of the angles they hear, subclips as clips of their
         // root media (the reference's `_expand_editorial_clips`, shared with the picture).
         let expanded = splice_model::editorial::expand_multicam(project).map_err(Error::Invalid)?;
-        let clips: Vec<Arc<Clip>> = match expanded {
-            Some(e) => e.clips,
-            None => project.clips.iter().cloned().collect(),
+        let (clips, made): (Vec<Arc<Clip>>, BTreeMap<ClipId, ClipId>) = match expanded {
+            Some(e) => (e.clips, e.origin.into_iter().collect()),
+            None => (project.clips.iter().cloned().collect(), BTreeMap::new()),
         };
         let clips: Vec<Arc<Clip>> = clips
             .iter()
@@ -809,7 +837,9 @@ impl Plan {
                 Some(p) => p.iter().map(|c| &**c).collect(),
                 None => vec![&clip],
             };
-            events.push(Arc::new(event(&clip, original, &parts, item, plan, &pictures, &upcoming, fps)?));
+            let mut e = event(&clip, original, &parts, item, plan, &pictures, &upcoming, fps)?;
+            e.of = parts.iter().map(|c| made.get(&c.id).unwrap_or(&c.id).clone()).collect();
+            events.push(Arc::new(e));
         }
         events.sort_by_key(|e| e.start);
         Ok(Plan { events, tracks, master_fx, end: project.clips.end(), frame_rate: fps, notes })
@@ -820,6 +850,12 @@ impl Plan {
     pub fn tail(&self) -> f64 {
         let clips = self.events.iter().map(|e| e.fx.tail()).fold(0.0, f64::max);
         clips + self.tracks.values().map(|t| t.fx.tail()).fold(0.0, f64::max)
+    }
+
+    /// How many seconds before a position a mix that starts there begins, at least `least`: an echo or a
+    /// reverb that rings there is heard. 12 s covers all but the longest.
+    pub fn preroll(&self, least: f64) -> f64 {
+        least.max(self.tail().min(12.0))
     }
 
     /// Tracks in the order the reference sums dynamic buses: by track number.
@@ -1071,7 +1107,9 @@ fn event(
         pan,
         envelope,
         stage_pans: plan.stage_pans.clone(),
+        separate: clip.separate.as_ref().map(|s| (s.into, s.gains().collect())),
         stream,
+        of: Vec::new(),
     })
 }
 

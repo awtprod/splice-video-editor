@@ -20,16 +20,6 @@ impl std::ops::Deref for Alone {
     }
 }
 
-impl Drop for Alone {
-    fn drop(&mut self) {
-        // (No thread goes on with the device.)
-        self.0.pipelines.stop();
-        while self.0.pipelines().1 > 0 {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-}
-
 fn gpu() -> Option<Alone> {
     let one = crate::gpu::one_device();
     let software = std::env::var("SPLICE_TEST_GPU").map(|v| v != "hardware").unwrap_or(true);
@@ -239,6 +229,32 @@ fn what_is_needed_now_goes_first() {
     assert!(gpu.pipelines().1 <= 1, "{:?}", gpu.pipelines());
     wait(&gpu);
     assert!(gpu.pipelines().0 < many);
+}
+
+/// A device goes when nothing is made with it any more, and what was only asked for is not made first.
+#[test]
+fn a_gpu_waits_for_its_threads_when_it_goes() {
+    let Some(gpu) = gpu() else { return };
+    let frames = frames(&gpu);
+    let c = compositor(&gpu, settings()[0]);
+    let mut ahead = Ahead::default();
+    for mode in BlendMode::ALL {
+        c.ahead(&gpu, &Layer { mode, ..Layer::new(&frames[0], Affine::IDENTITY) }, &mut ahead).unwrap();
+    }
+    assert!(ahead.len() > 8, "{}", ahead.len());
+    gpu.slow_pipelines(Duration::from_millis(400));
+    gpu.prepare(ahead, false);
+    while !gpu.pipelines.is_making() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // (It does not wait for ever.)
+    assert!(!gpu.pipelines.leave(Duration::from_millis(20)), "nothing was being made");
+    let (threads, one) = (gpu.pipelines.threads(), gpu.1);
+    let started = Instant::now();
+    drop(gpu.0);
+    assert_eq!(threads.strong_count(), 0, "a thread goes on");
+    assert!(started.elapsed() < Duration::from_millis(2400), "it made all of them: {:?}", started.elapsed());
+    drop(one);
 }
 
 /// What could not be made is an error for a while, not at once tried again at every frame, and is
