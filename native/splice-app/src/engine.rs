@@ -312,6 +312,8 @@ pub struct EngineRenderer {
     resolver: Option<splice_engine::MediaResolver>,
     /// The stabilisation analyses (shared with the panel).
     stabilizer: Option<Arc<splice_engine::stabilize::Stabilizer>>,
+    /// What masks made from the picture read (shared with the panel).
+    maps: Option<Arc<splice_engine::maps::Maps>>,
     aux: Aux,
     /// The newest scopes measured (kept while frames without them are shown).
     scopes: Option<Arc<ScopeData>>,
@@ -428,6 +430,7 @@ impl EngineRenderer {
             shown: None,
             asked: None,
             stabilizer: None,
+            maps: None,
             notices: Vec::new(),
             epoch: 0,
             redraws: 0,
@@ -491,6 +494,7 @@ impl EngineRenderer {
             monitor: splice_engine::MonitorLight::Display,
             stabilize_store: self.stabilizer.as_ref().map(|s| s.store().root().to_path_buf()),
             stabilizer: self.stabilizer.clone(),
+            maps: self.maps.clone(),
             ..Default::default()
         };
         let spawned = std::thread::Builder::new()
@@ -1140,6 +1144,12 @@ impl ProgramRenderer for EngineRenderer {
     fn set_stabilizer(&mut self, s: &Arc<splice_engine::stabilize::Stabilizer>) {
         if !self.started {
             self.stabilizer = Some(s.clone());
+        }
+    }
+
+    fn set_maps(&mut self, m: &Arc<splice_engine::maps::Maps>) {
+        if !self.started {
+            self.maps = Some(m.clone());
         }
     }
 

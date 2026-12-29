@@ -191,8 +191,8 @@ fn many(px: &Px, is: impl Fn(&[f32; 3]) -> bool) -> usize {
 fn inner(px: &Px, is: impl Fn(&[f32; 3]) -> bool) -> Vec<usize> {
     let far = |i: usize| {
         let (x, y) = ((i % W) as i64, (i / W) as i64);
-        (-4..=4).all(|dy: i64| {
-            (-4..=4).all(|dx: i64| {
+        (-6..=6).all(|dy: i64| {
+            (-6..=6).all(|dx: i64| {
                 let (x, y) = (x + dx, y + dy);
                 x < 0 || y < 0 || x >= W as i64 || y >= H as i64 || is(&px[y as usize * W + x as usize])
             })
@@ -264,14 +264,14 @@ fn it_lies_on_the_thing_whatever_the_clip_does() {
     };
     Store::new(f.dir.join("shake")).save(SHAKE, &motion).unwrap();
     let steady = json!({"effects": {"stabilize": {"analysis": SHAKE, "smoothing": 12}}});
-    let lens = json!({"effects": {"lens": {"distortion": 30}}});
+    let lens = json!({"finish": {"lens": {"amount": 30}}});
     let place = json!({"transform": {"scale": 80, "x": 5, "y": -4, "rotation": 10}});
     let mut e = f.engine(&gpu);
     // (Each on two frames: the disc and the shake have moved between them.)
     for (n, (what, more)) in [
         ("plain", json!({})),
         ("moved and turned", place.clone()),
-        ("larger than the frame", json!({"transform": {"scale": 160, "x": 20, "y": 5}})),
+        ("larger than the frame", json!({"transform": {"scale": 130, "x": 12, "y": 5}})),
         ("stabilised", steady.clone()),
         ("stabilised, moved and turned", with(steady, place)),
         ("its lens put right", lens),

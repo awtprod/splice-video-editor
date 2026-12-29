@@ -541,7 +541,7 @@ pub struct Crop {
 /// A mask in percent of the frame (rectangle, ellipse or polygon), or one made from the picture
 /// ([`crate::maps`]: depth, subject).
 #[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Mask {
     /// `rectangle`, `ellipse`, `polygon`, `depth` or `subject`.
     pub shape: String,

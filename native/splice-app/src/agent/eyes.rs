@@ -54,6 +54,7 @@ pub struct Setting {
     pub gpu: Option<Arc<Gpu>>,
     pub base: crate::engine::SharedBase,
     pub stabilizer: Arc<Stabilizer>,
+    pub maps: Arc<splice_engine::maps::Maps>,
 }
 
 /// Looks on a thread of its own.
@@ -122,6 +123,7 @@ fn engine(setting: &Setting) -> Result<(Arc<Gpu>, Engine), String> {
         resolver: Some(crate::engine::resolver(setting.base.clone())),
         stabilize_store: Some(setting.stabilizer.store().root().to_path_buf()),
         stabilizer: Some(setting.stabilizer.clone()),
+        maps: Some(setting.maps.clone()),
         ..Default::default()
     };
     let engine = Engine::new(&gpu, options);

@@ -398,8 +398,8 @@ pub fn effect_props() -> &'static [Prop] {
 }
 
 /// A mask's keyframeable fields: (name, label, min, max, default, suffix), in the reference's
-/// order (`effects-ui.js` `MASK_LABELS`).
-pub const MASK_FIELDS: [(&str, &str, f64, f64, f64, &str); 8] = [
+/// order (`effects-ui.js` `MASK_LABELS`); then what a depth mask has instead of a place.
+pub const MASK_FIELDS: [(&str, &str, f64, f64, f64, &str); 11] = [
     ("x", "Centre X", -100.0, 200.0, 50.0, " %"),
     ("y", "Centre Y", -100.0, 200.0, 50.0, " %"),
     ("width", "Width", 0.0, 400.0, 50.0, " %"),
@@ -408,7 +408,19 @@ pub const MASK_FIELDS: [(&str, &str, f64, f64, f64, &str); 8] = [
     ("feather", "Feather", 0.0, 100.0, 0.0, " %"),
     ("expansion", "Expansion", -100.0, 100.0, 0.0, " %"),
     ("opacity", "Opacity", 0.0, 100.0, 100.0, " %"),
+    ("near", "Near", 0.0, 100.0, 0.0, " %"),
+    ("far", "Far", 0.0, 100.0, 100.0, " %"),
+    ("softness", "Softness", 0.0, 100.0, 0.0, " %"),
 ];
+
+/// Which of them a mask of `shape` has, in the panels' order.
+pub fn mask_fields(shape: &str) -> &'static [&'static str] {
+    match shape {
+        splice_model::maps::DEPTH => &["near", "far", "softness", "feather", "expansion", "opacity"],
+        splice_model::maps::SUBJECT => &["feather", "expansion", "opacity"],
+        _ => &["x", "y", "width", "height", "rotation", "feather", "expansion", "opacity"],
+    }
+}
 
 /// The keyframeable crop fields' property names, in the panel's order.
 pub const CROP_FIELDS: [&str; 5] = ["crop.left", "crop.right", "crop.top", "crop.bottom", "crop.feather"];
@@ -428,6 +440,9 @@ fn mask_field<'a>(m: &'a mut splice_model::schema::Mask, field: &str) -> Option<
         "feather" => &mut m.feather,
         "expansion" => &mut m.expansion,
         "opacity" => &mut m.opacity,
+        "near" => &mut m.near,
+        "far" => &mut m.far,
+        "softness" => &mut m.softness,
         _ => return None,
     })
 }

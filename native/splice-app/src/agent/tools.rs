@@ -18,6 +18,7 @@ use crate::app::SpliceApp;
 use crate::clipboard::ClipEdit;
 use crate::commands::Command;
 use crate::keymap::Action;
+use crate::maps_ui::MapEdit;
 
 /// The most a tool answers, in characters.
 const LONGEST: usize = 24_000;
@@ -591,6 +592,12 @@ pub fn offered(c: &Command) -> Offer {
         Command::CancelAnalysis(_) => ENDS,
         Command::Key { .. } => Tool("set_keyframes"),
         Command::Track(_) => Tool("track_motion"),
+        Command::Map(MapEdit::Stop | MapEdit::Cancel) => ENDS,
+        // (What makes a map brings its tool along.)
+        Command::Map(MapEdit::Make(..)) => HAND,
+        Command::Map(MapEdit::DeleteAll) => {
+            Offer::No("says how large they are first; then deletes the depth and subjects of every project")
+        }
         Command::AutoColour(_) | Command::MatchColour { .. } => Tool("balance_color"),
         Command::StopBalance => ENDS,
         Command::SaveLook { .. } => Tool("save_look"),
@@ -721,6 +728,7 @@ mod tests {
                 "a progress bar's button; Stop in the chat ends what a call waits for, and switching it off what runs on after its call",
                 "asks how large the folder is first; then deletes every proxy of every project",
                 "opens a dialog of the program's; what it does has a tool of its own",
+                "says how large they are first; then deletes the depth and subjects of every project",
                 "the chat ends with the program",
                 "throws away unsaved work of another session, which only the program's own question may",
                 "what the mouse or a key does on the way to an edit; the tools make the edit itself",
@@ -741,10 +749,10 @@ mod tests {
         assert_eq!(
             [of("HAND"), of("ASKS"), of("ENDS")],
             [
-                "Files ShowAutomation SourceSeek SetTargets PickSecondary PickKey PickNeutral SelectTransition \
+                "Files ShowAutomation SourceSeek SetTargets PickSecondary PickKey PickNeutral Map Make SelectTransition \
                  TrimMode TrimCycle TrimBy TrimNext",
                 "Show Close SaveProjectAs Import SequenceSettings",
-                "CancelAnalysis StopBalance Cancel",
+                "CancelAnalysis Map Stop Cancel StopBalance Cancel",
             ]
         );
     }

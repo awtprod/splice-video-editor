@@ -118,6 +118,8 @@ pub trait ProgramRenderer {
     /// The stabilisation analyses to draw with (shared with the panel that starts them; before
     /// the first frame is drawn).
     fn set_stabilizer(&mut self, _s: &std::sync::Arc<splice_engine::stabilize::Stabilizer>) {}
+    /// The same for what masks made from the picture read.
+    fn set_maps(&mut self, _m: &std::sync::Arc<splice_engine::maps::Maps>) {}
     /// Where clip `clip`'s picture is in the frame on screen (as the compositor placed it).
     fn placement(&self, _clip: &splice_model::ClipId) -> Option<splice_engine::Placement> {
         None

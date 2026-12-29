@@ -1539,7 +1539,7 @@ fn stands_still(app: &SpliceApp, was: &Clip, given: &Value) -> Result<(), String
 }
 
 /// Puts back what a list of windows or masks followed, where the one with its number (or in its
-/// place) still has the same shape and place.
+/// place) still has the same shape and place; and which map one made from the picture reads.
 fn keep_tracks(was: &Value, now: &mut Value) {
     let Some(list) = now.as_array_mut() else { return };
     for (i, n) in list.iter_mut().enumerate() {
@@ -1550,6 +1550,11 @@ fn keep_tracks(was: &Value, now: &mut Value) {
         let place = ["shape", "x", "y", "width", "height"].iter().all(|k| w[*k] == n[*k]);
         if place && w["track"].is_object() && n["track"].is_null() {
             n["track"] = w["track"].clone();
+        }
+        if w["shape"] == n["shape"] && splice_model::maps::is_shape(n["shape"].as_str().unwrap_or_default()) {
+            for k in ["map", "clicks"].into_iter().filter(|k| n[*k].is_null() && !w[*k].is_null()).collect::<Vec<_>>() {
+                n[k] = w[k].clone();
+            }
         }
     }
 }

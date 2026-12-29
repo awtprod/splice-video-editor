@@ -15,8 +15,8 @@ use splice_model::{ClipId, ValidProject};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
-use crate::effects::{self, Drag, KEYS_W, MASK_SLIDERS, MAX_POLYGON_POINTS, Part, labelled_from};
-use crate::grade::{self, GradeCopy, MASK_FIELDS, Prop};
+use crate::effects::{self, Drag, KEYS_W, MAX_POLYGON_POINTS, Part, labelled_from};
+use crate::grade::{self, GradeCopy, Prop};
 use crate::icons::{self, Icon};
 use crate::number::ByHand as _;
 use crate::secondary_monitor::Pick;
@@ -821,11 +821,12 @@ impl SpliceApp {
                 }
             }
         });
-        if s.window.is_none() {
-            return;
+        let Some(window) = &s.window else { return };
+        match window.is_map() {
+            true => self.map_ui(ui, &clip0.id, Target::Window(s.id)),
+            false => self.track_ui(ui, &clip0.id, Target::Window(s.id)),
         }
-        self.track_ui(ui, &clip0.id, Target::Window(s.id));
-        for ((field, ..), range) in MASK_FIELDS.iter().zip(MASK_SLIDERS) {
+        for (field, range) in effects::mask_sliders(&window.shape) {
             if let Some(p) = grade::secondary_prop(s.id, &format!("window.{field}")) {
                 self.secondary_value(ui, clip0, clip, p, range, name);
             }
@@ -848,6 +849,9 @@ fn reshape(old: Option<Mask>, shape: &str) -> Option<Mask> {
     }
     let new = effects::new_mask(shape);
     let Some(old) = old else { return Some(new) };
+    if splice_model::maps::is_shape(shape) || old.is_map() {
+        return Some(crate::maps_ui::reshaped(old, new));
+    }
     // (A polygon's corners are percentages of its size, a box's size is its own.)
     let sized = shape != "polygon" && old.shape != "polygon";
     let (width, height) = if sized { (old.width, old.height) } else { (new.width, new.height) };
