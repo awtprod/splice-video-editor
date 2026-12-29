@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use super::{CELLS, Eyes, Outline, POINTERS, Point, REMEMBERED, Trail};
+use super::{CELLS, Eyes, POINTERS, Point, REMEMBERED, Trail};
 use crate::Error;
 
 /// Objects in one mask at most.
@@ -379,7 +379,30 @@ fn small(p: &Picture) -> Vec<[f32; 3]> {
 
 const _: () = assert!(REMEMBERED <= POINTERS);
 
-/// The outline of one object in one picture, for the picture it is clicked on in.
-pub fn first<E: Eyes>(eyes: &E, seen: &E::Seen, clicks: &[Point]) -> Result<Outline, Error> {
-    Trail::new(Vec::new(), false).look(eyes, seen, 0, clicks)
+/// The outline in a clicked frame alone, as [`follow`] makes it there (before that steadies it). `seen` is
+/// asked for that frame, and for those its objects were first clicked in. True: all of the objects were
+/// clicked in it, so there is no more to it than this.
+pub fn here<E: Eyes>(
+    eyes: &E,
+    plan: &Plan,
+    frame: i64,
+    seen: &mut dyn FnMut(i64) -> Result<Arc<E::Seen>, Error>,
+) -> Result<(Vec<f32>, bool), Error> {
+    let mut cells = vec![f32::MIN; CELLS * CELLS];
+    let mut whole = true;
+    for o in &plan.objects {
+        let Some(clicks) = o.anchors.get(&frame) else {
+            whole = false;
+            continue;
+        };
+        let mut kept = Vec::new();
+        if frame != o.first {
+            let see = seen(o.first)?;
+            let outline = Trail::new(Vec::new(), false).look(eyes, &see, o.first, &o.anchors[&o.first])?;
+            kept.push((o.first, Arc::new(eyes.remember(&see, &outline, true)?)));
+        }
+        let outline = Trail::new(kept, frame < o.first).look(eyes, &*seen(frame)?, frame, clicks)?;
+        cells.iter_mut().zip(&outline.cells).for_each(|(a, b)| *a = a.max(*b));
+    }
+    Ok((cells, whole))
 }

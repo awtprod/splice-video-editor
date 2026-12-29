@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use splice_models::Error;
 use splice_models::subject::edge::{Edge, lay};
-use splice_models::subject::shot::{Click, Go, Picture, Plan, follow};
+use splice_models::subject::shot::{Click, Go, Picture, Plan, follow, here};
 use splice_models::subject::{CELLS, Eyes, Outline, Point, REMEMBERED};
 
 const W: usize = 512;
@@ -355,5 +355,36 @@ fn the_edge_is_laid_on_the_pictures_own() {
     for (w, h) in [(1, 1), (3, 700), (255, 40), (1920, 2)] {
         let p = Picture { width: w, height: h, rgb: vec![9; w * h * 3] };
         assert_eq!(lay(&p, &cells, Edge::default()).len(), w * h);
+    }
+}
+
+#[test]
+fn a_clicked_frame_alone_is_outlined_as_it_will_be_when_all_is_followed() {
+    let things: [([u8; 3], At); 2] =
+        [(RED, |f| Some((60.0 + 20.0 * f as f32, 60.0))), (BLUE, |f| Some((60.0 + 20.0 * f as f32, 180.0)))];
+    let (red, blue) = (|f: i64| (things[0].1)(f).unwrap(), |f: i64| (things[1].1)(f).unwrap());
+    // Red is clicked first in frame 8 and again in 2; blue in 8 only.
+    let clicks = [click(8, red(8), true, 0), click(8, blue(8), true, 1), click(2, red(2), true, 0)];
+    let plan = Plan::new(&clicks, (0, 12)).unwrap();
+    let mut all = std::collections::BTreeMap::new();
+    let mut give = |f: i64| Ok(picture(f, &things));
+    let mut done = |f: i64, _: &Picture, c: &[f32]| {
+        all.insert(f, c.to_vec());
+        Ok(Go::On)
+    };
+    follow(&ByColour::default(), &plan, 2, &|_| true, &mut give, &mut done).unwrap();
+    for (frame, whole, asked) in [(8, true, vec![8, 8]), (2, false, vec![8, 2])] {
+        let (eyes, mut looked) = (ByColour::default(), Vec::new());
+        let mut seen = |f: i64| {
+            looked.push(f);
+            Ok(std::sync::Arc::new(eyes.see(&picture(f, &things))?))
+        };
+        let (cells, is) = here(&eyes, &plan, frame, &mut seen).unwrap();
+        assert_eq!((is, looked), (whole, asked), "frame {frame}");
+        let inside =
+            |c: &[f32], low: bool| c.iter().enumerate().filter(|(i, v)| **v > 0.0 && (i / CELLS >= 120) == low).count();
+        assert_eq!(inside(&cells, false), inside(&all[&frame], false), "red in {frame}");
+        assert_eq!(inside(&cells, true), if whole { inside(&all[&frame], true) } else { 0 }, "blue in {frame}");
+        assert!(inside(&cells, false) > 100);
     }
 }

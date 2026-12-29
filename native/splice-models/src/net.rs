@@ -222,6 +222,21 @@ mod tests {
     }
 
     #[test]
+    fn values_inside_a_net_are_given_and_taken_without_the_inputs_they_do_not_need() {
+        let (net, b) = (tiny(), [10.0; 6]);
+        let given = [("a", In::f32(&A, &[2, 3])), ("b", In::f32(&b, &[2, 3]))];
+        assert!(net.run(&given, &["out"]).is_err(), "`whole` is an input");
+        assert_eq!(net.run_inside(&given, &["out"]).unwrap()[0].data, A.map(|a| a * 10.0));
+        // One that the net itself works out, given: it is taken as it is.
+        assert_eq!(net.run_inside(&[("out", given[0].1)], &["out"]).unwrap()[0].data, A);
+        let why = |i: &[(&str, In)], o: &[&str]| net.run_inside(i, o).unwrap_err().to_string();
+        assert!(why(&given, &["nothing"]).contains("no value nothing"));
+        assert!(why(&[("c", given[0].1)], &["out"]).contains("no value c"));
+        assert!(why(&[("a", In::f32(&A[..5], &[2, 3]))], &["out"]).contains("given 5 numbers"));
+        assert!(!why(&given[..1], &["out"]).is_empty());
+    }
+
+    #[test]
     fn what_does_not_fit_is_an_error_that_says_what() {
         let net = tiny();
         let (a, b, whole) = (("a", In::f32(&A, &[2, 3])), ("b", In::f32(&A, &[2, 3])), ("whole", In::i32(&[1], &[1])));
