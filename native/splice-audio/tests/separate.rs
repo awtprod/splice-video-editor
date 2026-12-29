@@ -247,7 +247,10 @@ fn where_the_parts_are_not_there_the_clip_is_heard_as_it_is() {
     assert_eq!(got[0][edge + 480..], whole[0][edge + 480..]);
     assert_eq!(kept.missing(0..2), [0], "it is worked out again");
     // A file that is written again is another one.
-    std::fs::File::open(&f).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    // (Windows sets a file's time only for who may write it.)
+    let written = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
+    written.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    drop(written);
     assert_eq!(heard(Some(&store), &voice, RATE * 7 / 2), plain);
     let _ = std::fs::remove_dir_all(&dir);
 }
