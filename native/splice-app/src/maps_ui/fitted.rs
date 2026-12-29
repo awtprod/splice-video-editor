@@ -62,18 +62,22 @@ impl Fitted {
         if now == Ends::default() || self.right.contains(&(clip.id.clone(), target)) {
             return false;
         }
-        // (One that was split or copied since is another clip, and has what one of them had.)
-        let (mut its, mut any) = (None, false);
+        let (mut there, mut its, mut own, mut any) = (false, None, false, false);
         clips(&self.project, &mut |_, c| {
+            let mine = c.id == clip.id;
+            there |= mine;
             for (t, m) in masks(c).filter(|(_, m)| self.reads(m)) {
                 let same = ends(c, t, m) == now;
                 any |= same;
-                if c.id == clip.id && t == target {
+                own |= mine && same;
+                if mine && t == target {
                     its = Some(same);
                 }
             }
         });
-        its.unwrap_or(any) && self.is_shown(p, clip)
+        // (One that was split or copied since is another clip, and has what one of them had. One that was there
+        // and had no such mask got it since.)
+        its.unwrap_or(if there { own } else { any }) && self.is_shown(p, clip)
     }
 
     fn reads(&self, m: &Mask) -> bool {
@@ -86,22 +90,22 @@ impl Fitted {
         let secs = |t: Time| t.as_secs_f64();
         Shows::of(p, &clip.id).is_ok_and(|(s, _)| s.range()[0] < secs(to) && s.range()[1] >= secs(from))
     }
+}
 
-    /// Those clips, by name and place, as the end of a sentence; `None` if there are none.
-    pub fn named(&self, p: &Project) -> Option<String> {
-        let mut all: Vec<String> = Vec::new();
-        clips(p, &mut |p, c| {
-            if masks(c).any(|(t, _)| self.is_for(p, c, t)) {
-                all.push(splice_engine::maps::named(p, c));
-            }
-        });
-        let more = all.len().saturating_sub(NAMED);
-        all.truncate(NAMED);
-        let list = all.join(", ");
-        match (all.is_empty(), more) {
-            (true, _) => None,
-            (_, 0) => Some(list),
-            (_, n) => Some(format!("{list} and {n} more")),
+/// The clips of all of these, each once, by name and place, as the end of a sentence; `None` if there are none.
+pub(super) fn named(fitted: &[Fitted], p: &Project) -> Option<String> {
+    let mut all: Vec<String> = Vec::new();
+    clips(p, &mut |p, c| {
+        if fitted.iter().any(|f| masks(c).any(|(t, _)| f.is_for(p, c, t))) {
+            all.push(splice_engine::maps::named(p, c));
         }
+    });
+    let more = all.len().saturating_sub(NAMED);
+    all.truncate(NAMED);
+    let list = all.join(", ");
+    match (all.is_empty(), more) {
+        (true, _) => None,
+        (_, 0) => Some(list),
+        (_, n) => Some(format!("{list} and {n} more")),
     }
 }

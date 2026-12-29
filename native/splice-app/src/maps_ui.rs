@@ -303,6 +303,9 @@ impl SpliceApp {
         let (about, work) = (self.maps.maker)(kind)(self, asked)?;
         let map = Some(MapRef { id: about.id(), source, extra: Default::default() });
         if mask.map != map {
+            // (Near and Far of a mask that has had no depths, or others, were not set on a scale of these.)
+            let its = self.maps.fitted.iter_mut().filter(|f| mask.map.as_ref().is_none_or(|m| m.id != f.map));
+            its.for_each(|f| f.right.push((id.clone(), target)));
             self.edit(|p, ctx, _| {
                 crate::grade::edit_clip(p, &id, ctx, |c| {
                     target.of_mut(c).into_iter().for_each(|m| m.map = map.clone());
@@ -400,10 +403,9 @@ impl SpliceApp {
         }
         let fitted = (!r.fitted.is_empty()).then(|| {
             let p = self.doc.root_project().unwrap_or_else(|_| self.doc.project().clone());
-            let clips: Vec<String> = r.fitted.iter().filter_map(|f| f.named(&p)).collect();
-            match clips.is_empty() {
-                true => FITTED.to_string(),
-                false => format!("{FITTED} Look at Near and Far of {}.", clips.join(", ")),
+            match fitted::named(&r.fitted, &p) {
+                None => FITTED.to_string(),
+                Some(clips) => format!("{FITTED} Look at Near and Far of {clips}."),
             }
         });
         self.maps.fitted.append(&mut r.fitted);
