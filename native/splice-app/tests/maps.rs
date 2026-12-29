@@ -124,21 +124,28 @@ fn placed(app: &mut SpliceApp, media: &Path) -> ClipId {
     clip.id.clone()
 }
 
+/// A mask of that kind; a subject's has a click, or there would be nothing to follow.
+fn made(kind: &str) -> Mask {
+    let click = splice_model::maps::Click { x: 25.0, y: 50.0, keep: true, ..Default::default() };
+    Mask { clicks: (kind == "subject").then(|| vec![click]), ..new_mask(kind) }
+}
+
 fn opened<'a>(name: &str, kind: &str, tab: Tab) -> Option<(App<'a>, ClipId, PathBuf)> {
     let dir = common::scratch(name);
     let path = film(&dir);
     let (mut app, rs) = gpu_app(&dir)?;
     app.maps.maker = maker;
+    app.subject.find = |_| panic!("nothing is clicked on here");
     app.run(Command::NewProject { name: "Maps".into(), width: 640, height: 360, rate: rate() }).unwrap();
     let clip = placed(&mut app, &path);
     if tab == Tab::Effects {
-        let fx = Effects { masks: Some(vec![new_mask(kind)]), ..Default::default() };
+        let fx = Effects { masks: Some(vec![made(kind)]), ..Default::default() };
         app.run(Command::SetFx(clip.clone(), Box::new(ClipFx { effects: Some(fx), ..Default::default() }))).unwrap();
         app.effects.mask = Some(0);
     } else {
         let mut c = (**app.doc.project().clip(&clip).unwrap()).clone();
         let correction = Some(Correction { exposure: Some(-3.0), ..Default::default() });
-        let s = Secondary { window: Some(new_mask(kind)), correction, ..Default::default() };
+        let s = Secondary { window: Some(made(kind)), correction, ..Default::default() };
         app.secondaries.open = Some(secondary::add(&mut c, s).unwrap());
         app.run(Command::SetGrade(clip.clone(), Box::new(grade::copy_grade(&c)))).unwrap();
     }
@@ -290,7 +297,7 @@ fn it_is_stopped_goes_on_and_is_cancelled() {
         step_until(h, "the end", |a| a.map_progress().is_none());
         settle(h);
     };
-    begin(&mut h, "Follow through the clip for mask 1", 6);
+    begin(&mut h, "Analyze for mask 1", 6);
     h.get_by_label_contains("of 48 frames");
     // (What is there is on the monitor while the rest is made.)
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -302,14 +309,14 @@ fn it_is_stopped_goes_on_and_is_cancelled() {
     shoot(&mut h, "maps-03-running");
     end(&mut h, "Cancel");
     assert_eq!(seen(&h), (0, 0), "nothing of it is kept");
-    begin(&mut h, "Follow through the clip for mask 1", 12);
+    begin(&mut h, "Analyze for mask 1", 12);
     end(&mut h, "Stop");
     h.get_by_label_contains("not worked out for 42 frames");
     assert!(seen(&h).0 > 3000, "what was done is kept");
     run(&mut h, Command::Seek(time(40)));
     assert_eq!(seen(&h), (0, 0), "this frame is not there");
     // The clip is not what it was: the work ends, and says so.
-    begin(&mut h, "Follow through the clip for mask 1", 18);
+    begin(&mut h, "Analyze for mask 1", 18);
     run(&mut h, Command::SetFx(clip.clone(), Box::default()));
     step_until(&mut h, "the end", |a| a.map_progress().is_none());
     assert!(h.state().status.as_ref().unwrap().text.contains("the mask is gone"));
@@ -317,7 +324,7 @@ fn it_is_stopped_goes_on_and_is_cancelled() {
     h.state_mut().effects.mask = Some(0);
     settle(&mut h);
     HOLD.store(false, Ordering::SeqCst);
-    analyze(&mut h, "Follow through the clip for mask 1");
+    analyze(&mut h, "Analyze for mask 1");
     assert_eq!(MADE.load(Ordering::SeqCst), 6 + 48, "none twice, but for the cancelled ones");
     assert!(seen(&h).0 > 3000);
 
@@ -329,7 +336,7 @@ fn it_is_stopped_goes_on_and_is_cancelled() {
     h.get_by_label("Delete them all").click();
     settle(&mut h);
     assert_eq!((seen(&h), h.state_mut().shared_maps().kept().maps), ((0, 0), 0));
-    h.get_by_label("Follow through the clip for mask 1");
+    h.get_by_label("Analyze for mask 1");
 }
 
 #[test]
@@ -338,7 +345,7 @@ fn a_window_and_copies_of_the_clip_read_the_same_map() {
     let Some((mut h, clip, dir)) = opened("maps-window", "depth", Tab::Colour) else { return };
     let plain = seen(&h);
     assert!(plain.0 > 3000 && plain.1 > 20_000, "it corrects nothing yet: {plain:?}");
-    let name = "Follow through the clip for Correction 1 window";
+    let name = "Analyze for Correction 1 window";
     analyze(&mut h, name);
     let (disc, behind) = seen(&h);
     assert!(disc < plain.0 / 10 && behind > plain.1 * 9 / 10, "the disc is dark: {disc} and {behind} of {plain:?}");
@@ -447,7 +454,7 @@ fn the_row_has_the_button_that_is_named() {
     named(&exported(&mut h, &dir).unwrap_err());
     std::thread::sleep(Duration::from_millis(1100));
     settle(&mut h);
-    h.get_by_label_contains("not worked out for 1 frames");
+    h.get_by_label_contains("Not followed through 1 frame yet");
     analyze(&mut h, button);
     assert_eq!(MADE.load(Ordering::SeqCst), 97, "that one only");
     exported(&mut h, &dir).unwrap();

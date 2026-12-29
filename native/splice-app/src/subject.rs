@@ -546,7 +546,8 @@ impl SpliceApp {
             let _ = self.ask(move |finder| {
                 let began = Instant::now();
                 let looked = finder.look(&asked, t);
-                log::info!("magic mask: looked at a picture in {:.2} s ({looked:?})", began.elapsed().as_secs_f64());
+                let how = if looked.is_ok() { "looked at a picture" } else { "failed to look at a picture" };
+                log::info!("magic mask: {how} in {:.2} s", began.elapsed().as_secs_f64());
             });
         }
     }

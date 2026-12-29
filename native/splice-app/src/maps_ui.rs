@@ -403,7 +403,8 @@ impl SpliceApp {
                 State::Never => never.unwrap_or_default(),
                 State::Whole => String::new(),
                 State::Lacking(n) if kind == Kind::Subject => {
-                    format!("Not followed through {n} frames yet: {nothing} there.")
+                    let s = if n == 1 { "" } else { "s" };
+                    format!("Not followed through {n} frame{s} yet: {nothing} there.")
                 }
                 State::Lacking(n) => {
                     format!("The {what} is not worked out for {n} frames of the clip: {nothing} there.")
