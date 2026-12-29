@@ -944,6 +944,32 @@ fn a_program_never_fetches_a_speech_model_and_is_told_who_can() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The other models as well: a program neither fetches nor removes one.
+#[test]
+fn a_program_neither_fetches_nor_removes_a_model() {
+    let dir = common::scratch("mcp-models");
+    let (mut app, a) = open_app(&dir);
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    app.models.fetches_from = Some(format!("http://{}/model", l.local_addr().unwrap()));
+    l.set_nonblocking(true).unwrap();
+    let depth = splice_models::packs::named("depth").unwrap();
+    let all = app.models.folder().to_path_buf();
+    std::fs::create_dir_all(depth.folder(&all)).unwrap();
+    let file = std::fs::File::create(depth.files[0].path(&depth.folder(&all))).unwrap();
+    file.set_len(depth.size()).unwrap();
+    for at_once in [false, true] {
+        app.prefs.assistant.at_once = at_once;
+        let e = one(&mut app, &a, "get_model", json!({ "model": "voice" })).unwrap_err();
+        assert!(e.contains("only the user can fetch it"), "{e}");
+        let e = one(&mut app, &a, "get_model", json!({ "model": "depth", "remove": true })).unwrap_err();
+        assert!(e.contains("Only the user can remove") && depth.is_in(&all), "{e}");
+        assert!(one(&mut app, &a, "get_model", json!({ "model": "depth" })).is_ok());
+    }
+    assert!(!app.models.busy());
+    assert_eq!(l.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "nothing was asked for");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the user does while another program's file is being read is theirs to keep.
 #[test]
 fn an_edit_made_while_a_project_is_read_is_not_given_up() {

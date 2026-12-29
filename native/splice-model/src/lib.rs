@@ -30,6 +30,7 @@ pub mod ids;
 pub mod input_color;
 pub mod js;
 mod luts;
+pub mod maps;
 pub mod migrate;
 pub mod paths;
 pub mod pin;

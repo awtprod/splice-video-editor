@@ -28,6 +28,7 @@ pub mod geometry;
 mod glyph_cost;
 mod glyphs;
 pub mod guard;
+pub mod maps;
 pub mod multicam;
 pub mod nest;
 pub mod passage;
@@ -223,6 +224,10 @@ pub struct EngineOptions {
     /// engine); `None`: the engine makes its own on `stabilize_store`. One shared stabiliser
     /// means a finished analysis is seen at once by every engine drawing it.
     pub stabilizer: Option<std::sync::Arc<crate::stabilize::Stabilizer>>,
+    /// What was worked out of the files' pictures (depth, subjects), shared with whoever does that;
+    /// `None`: the engine reads `<media_root>/.effects/maps`. (Without either, a mask that needs it
+    /// selects nothing, and an export refuses.)
+    pub maps: Option<std::sync::Arc<crate::maps::Maps>>,
     /// How [`Engine::render`] turns the composite into light for a monitor (blending on the
     /// signal): the camera curve undone (scene light, the default), or a BT.1886 display's
     /// light (gamma 2.4), the SDR viewing rule an editor's monitor and a display conversion of
@@ -255,6 +260,7 @@ impl Default for EngineOptions {
             nest_frames: 8,
             stabilize_store: None,
             stabilizer: None,
+            maps: None,
             monitor: MonitorLight::Scene,
         }
     }
@@ -274,6 +280,7 @@ impl std::fmt::Debug for EngineOptions {
             .field("nest_frames", &self.nest_frames)
             .field("stabilize_store", &self.stabilize_store)
             .field("stabilizer", &self.stabilizer.is_some())
+            .field("maps", &self.maps.is_some())
             .field("monitor", &self.monitor)
             .finish()
     }

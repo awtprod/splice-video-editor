@@ -5,15 +5,15 @@ version.workspace = true
 license.workspace = true
 edition.workspace = true
 # (File::try_lock, for two windows.)
-rust-version = "1.89"
+rust-version = "1.94"
 repository.workspace = true
 publish.workspace = true
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-# The checksums of model files and of what was heard (MIT OR Apache-2.0).
-sha2 = "0.11"
+# The files of models, and what tells a media file from others (without what runs nets).
+splice-models.workspace = true
 # whisper.cpp (MIT) with its bindings (Unlicense), for the processor alone. Off, only recognisers
 # given by the caller work.
 whisper-rs = { version = "0.16", optional = true, default-features = false }

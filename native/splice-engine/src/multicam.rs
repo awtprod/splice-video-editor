@@ -157,6 +157,7 @@ impl Engine {
                             .map(Box::new),
                         secondaries: Vec::new(),
                         tracks: Vec::new(),
+                        maps: Vec::new(),
                         follows: Vec::new(),
                         scene: None,
                         pin: None,

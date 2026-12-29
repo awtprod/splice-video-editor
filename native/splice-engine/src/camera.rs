@@ -21,6 +21,7 @@ use splice_model::{Project, Time};
 
 use crate::camera_points::Follower;
 use crate::camera_solve::{self as solver, Refused, Solved, Wanted};
+use crate::maps::{self, Maps, State};
 use crate::plan::{self, Pick};
 use crate::track::{Shown, print, step_back};
 use crate::tracker::Luma;
@@ -59,7 +60,7 @@ pub struct Options {
 }
 
 /// Something to track.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Job {
     shown: Shown,
     clip: Arc<Clip>,
@@ -68,6 +69,14 @@ pub struct Job {
     /// before it.
     ends: [(Time, bool); 2],
     options: Options,
+    /// Where masks that are made from the picture ([`crate::maps`]) are read.
+    maps: Option<Arc<Maps>>,
+}
+
+impl Job {
+    pub fn with_maps(self, maps: Arc<Maps>) -> Job {
+        Job { maps: Some(maps), ..self }
+    }
 }
 
 /// What a clip needs to have its camera tracked, or why it cannot be. `within`: only these timeline
@@ -79,7 +88,7 @@ pub fn prepare(project: &Project, clip: &str, options: Options, within: Option<(
     {
         return Err("A focal length is 8 to 2000 millimetres, as on a 36 mm wide picture.".into());
     }
-    let clip = shown.clip().clone();
+    let mut clip = shown.clip().clone();
     if options.outside_masks && clip.effects.iter().filter_map(|e| e.masks.as_ref()).flatten().next().is_none() {
         return Err(
             "This clip has no mask: draw one round what moves first. Switched off it counts too, and does not \
@@ -93,24 +102,67 @@ pub fn prepare(project: &Project, clip: &str, options: Options, within: Option<(
         return Err("There are fewer than two frames of the clip there.".into());
     }
     let ends = [shown.source(first), shown.source(stop - 1)];
-    Ok(Job { shown, clip, step: project.frame_rate.frame().as_secs_f64(), ends, options })
+    // (Those that are switched off count too: one that is only for this need not cut the picture.)
+    if let Some(e) = Arc::make_mut(&mut clip).effects.as_mut().filter(|_| options.outside_masks) {
+        e.bypass = None;
+        e.masks.iter_mut().flatten().for_each(|m| m.enabled = None);
+    }
+    Ok(Job { shown, clip, step: project.frame_rate.frame().as_secs_f64(), ends, options, maps: None })
 }
 
-/// The masks of a clip at a frame of its file, to leave points out by: those that are switched off
-/// too, so that one that is only for this need not cut the picture.
-fn masks_at(job: &Job, rate: splice_model::FrameRate, time: Time, aspect: f64) -> Vec<splice_render::Mask> {
+/// How much farther than what a mask made from the picture takes nothing is followed, of the picture's
+/// height: a point is as wide, and half on what moves goes along with it. (One drawn by hand goes round.)
+const ROUND: f32 = 0.015;
+
+/// The masks of a clip at a frame of its file (number `n`, shown at `time`), to leave points out by.
+fn masks_at(job: &Job, n: usize, time: Time, aspect: f64) -> Result<Vec<splice_render::Mask>, String> {
     let c = &job.clip;
-    let local = (rate.frames(job.shown.frame_at(time)) - c.start).as_secs_f64();
+    let local = (job.shown.rate().frames(job.shown.frame_at(time)) - c.start).as_secs_f64();
     let list = c.effects.iter().filter_map(|e| e.masks.as_ref()).flatten().enumerate();
-    list.map(|(n, m)| {
-        let mut drawn = crate::effects::render_mask(&crate::effects::mask_at(c, n, m, local, job.step));
-        if let Some(t) = &m.track {
-            let pose = t.place(time, false).pose(aspect).only(t.scale == Some(true), t.rotation == Some(true));
-            crate::track::move_mask(&mut drawn, &pose, aspect);
+    let mut drawn: Vec<_> = list
+        .map(|(n, m)| {
+            let mut drawn = crate::effects::render_mask(&crate::effects::mask_at(c, n, m, local, job.step));
+            if let Some(t) = &m.track {
+                let pose = t.place(time, false).pose(aspect).only(t.scale == Some(true), t.rotation == Some(true));
+                crate::track::move_mask(&mut drawn, &pose, aspect);
+            }
+            splice_render::Mask { opacity: 1.0, ..drawn }
+        })
+        .collect();
+    for mut plan in maps::plans(c, local, job.step) {
+        let Some(mask) = plan.nth.and_then(|i| drawn.get_mut(i)) else { continue };
+        let map = job.maps.as_ref().zip(plan.id.as_deref()).and_then(|(maps, id)| maps.frame(id, n as u64));
+        let map = map.ok_or_else(|| lacks(State::Lacking(1), plan.of().kind()))?;
+        plan.take.expansion += if mask.invert { -ROUND } else { ROUND };
+        mask.shape = splice_render::MaskShape::Map(Some(Arc::new(maps::coverage(&map, &plan.take, aspect))));
+    }
+    Ok(drawn)
+}
+
+fn lacks(state: State, kind: maps::Kind) -> String {
+    let why = state.says(kind).unwrap_or_default();
+    format!("What is in the clip's masks cannot be left out: {why}.")
+}
+
+/// Whether the masks that are made from the picture can say for frames `within` of `path` what is in
+/// them, before anything is worked out.
+fn maps_ready(job: &Job, path: &Path, within: std::ops::RangeInclusive<usize>) -> Result<(), String> {
+    let plans = maps::plans(&job.clip, 0.0, job.step);
+    let mut file = None;
+    for plan in plans.iter().filter(|p| p.nth.is_some()) {
+        let kind = plan.of().kind();
+        let (Some(maps), Some(id)) = (&job.maps, plan.id.as_deref()) else { return Err(lacks(State::Missing, kind)) };
+        if file.is_none() {
+            file = Some(maps::Content::of(path).map_err(|e| format!("{}: {e}", path.display()))?);
         }
-        splice_render::Mask { opacity: 1.0, ..drawn }
-    })
-    .collect()
+        maps::whose(maps, Some(id), plan.of(), file.as_ref()).map_err(|why| lacks(why, kind))?;
+        let there = maps.frames(id, *within.start() as u64..=*within.end() as u64).len();
+        let lacking = within.clone().count().saturating_sub(there);
+        if lacking > 0 {
+            return Err(lacks(State::Lacking(lacking), kind));
+        }
+    }
+    Ok(())
 }
 
 /// The number of the frame that is shown at `t` of its file, or `before` it ([`Shown::source`]).
@@ -144,6 +196,9 @@ pub fn run(job: &Job, path: &Path, progress: &(dyn Fn(f32) -> bool + Sync)) -> R
         return Err(format!(
             "These are {count} frames, and a camera is tracked over {MAX_FRAMES} at most: mark a range, or cut the clip."
         ));
+    }
+    if job.options.outside_masks {
+        maps_ready(job, path, first..=last)?;
     }
     let tagged = decoder.info().focal_35mm.map(|f| f / FILM);
     let time = |n: usize| {
@@ -184,7 +239,7 @@ pub fn run(job: &Job, path: &Path, progress: &(dyn Fn(f32) -> bool + Sync)) -> R
         }
         let luma = Luma::of(&frame, Follower::factor(frame.width))?;
         let t = time(n);
-        let masks = if job.options.outside_masks { masks_at(job, job.shown.rate(), t, aspect) } else { Vec::new() };
+        let masks = if job.options.outside_masks { masks_at(job, n, t, aspect)? } else { Vec::new() };
         let free = |p: [f64; 2]| masks.iter().all(|m| m.coverage(p[0], p[1], aspect) < COVERED);
         let f = follower.get_or_insert_with(|| Follower::new(par));
         f.step(&luma, &free);

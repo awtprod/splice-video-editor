@@ -341,8 +341,8 @@ impl LayerPlan {
 
 /// The files whose tracks are followed, opened once each.
 pub struct Files<'a> {
-    find: &'a dyn Fn(&Media) -> Option<PathBuf>,
-    proxy: Option<&'a dyn Fn(&Media) -> Option<PathBuf>>,
+    find: Find<'a>,
+    proxy: Option<Find<'a>>,
     store: Option<crate::stabilize::Store>,
     open: HashMap<PathBuf, Arc<File>>,
     /// The stabilisations read, by file, stream and settings: the first frame and what each is moved by.
@@ -350,6 +350,8 @@ pub struct Files<'a> {
 }
 
 type Held = Arc<(u64, Vec<Affine>)>;
+/// Where the file of a media item is.
+type Find<'a> = &'a dyn Fn(&Media) -> Option<PathBuf>;
 
 struct File {
     size: (u32, u32),
@@ -363,13 +365,13 @@ struct File {
 
 impl<'a> Files<'a> {
     /// `find`: the original of a media item. `store`: where stabilisations are kept.
-    pub fn new(find: &'a dyn Fn(&Media) -> Option<PathBuf>, store: Option<crate::stabilize::Store>) -> Files<'a> {
+    pub fn new(find: Find<'a>, store: Option<crate::stabilize::Store>) -> Files<'a> {
         Files { find, proxy: None, store, open: HashMap::new(), held: HashMap::new() }
     }
 
     /// Where the original is not here, `find` gives its proxy: that has the same pictures, and what was
     /// found out about the original counts for it. (For where things are, not for what is measured.)
-    pub fn or_proxies(mut self, find: &'a dyn Fn(&Media) -> Option<PathBuf>) -> Files<'a> {
+    pub fn or_proxies(mut self, find: Find<'a>) -> Files<'a> {
         self.proxy = Some(find);
         self
     }

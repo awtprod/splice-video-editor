@@ -37,6 +37,10 @@ pub enum MaskShape {
     Ellipse,
     /// Corners in units of the mask's box (`points` / 100: −2..2), drawn with straight edges.
     Polygon(Vec<[f64; 2]>),
+    /// What was worked out of the source's picture ([`crate::maps`]); it lies on that and has no
+    /// place of its own (feather and expansion are in it). `None`: it is not there, and the mask
+    /// selects nothing, inverted or not.
+    Map(Option<std::sync::Arc<crate::maps::Coverage>>),
 }
 
 /// One mask at one frame, in the reference's `mask_params` units: centre, size, feather and
@@ -59,7 +63,12 @@ pub struct Mask {
 impl Mask {
     /// The mask's coverage (0..1, opacity included) at picture position `u, v` (0..1) of a
     /// picture whose width / height is `aspect` (`effects_engine.mask_coverage`).
+    /// (One made from the picture: at `u, v` of the source's.)
     pub fn coverage(&self, u: f64, v: f64, aspect: f64) -> f64 {
+        if let MaskShape::Map(map) = &self.shape {
+            let m = map.as_ref().map(|m| m.at(u, v)).map(|m| if self.invert { 1.0 - m } else { m });
+            return m.unwrap_or(0.0) * self.opacity;
+        }
         let (px, py) = ((u - self.x) * aspect, v - self.y);
         let (c, s) = (self.angle.cos(), self.angle.sin());
         let (qx, qy) = (c * px + s * py, -s * px + c * py);
@@ -84,6 +93,7 @@ impl Mask {
                 }
                 if inside { -d } else { d }
             }
+            MaskShape::Map(_) => unreachable!("above"),
         };
         d -= self.expansion;
         let mut coverage = if self.feather > 0.0 {
@@ -316,6 +326,7 @@ pub(crate) fn write_masks<'a>(
     block: &mut [[f32; 4]; 3 * MAX_MASKS],
     poly: &mut [[f32; 4]; MAX_MASKS * MAX_POLYGON_POINTS / 2],
     masks: impl IntoIterator<Item = &'a Mask>,
+    maps: &[&crate::maps::Coverage],
 ) -> usize {
     let mut next = 0usize;
     let mut count = 0;
@@ -324,6 +335,16 @@ pub(crate) fn write_masks<'a>(
             MaskShape::Rectangle => (0.0, &[][..]),
             MaskShape::Ellipse => (1.0, &[][..]),
             MaskShape::Polygon(p) => (2.0, &p[..p.len().min(MAX_POLYGON_POINTS)]),
+            MaskShape::Map(map) => {
+                let there = map.as_ref().and_then(|m| Some((m, maps.iter().position(|n| std::ptr::eq(*n, &**m))?)));
+                let (w, h, n) = there.map_or((1, 1, 0), |(m, n)| (m.width, m.height, n));
+                let opacity = if there.is_some() { m.opacity as f32 } else { 0.0 };
+                block[3 * i] = [w as f32, h as f32, 0.0, 0.0];
+                block[3 * i + 1] = [0.0, 0.0, 0.0, opacity];
+                block[3 * i + 2] = [3.0, if m.invert { 1.0 } else { 0.0 }, 0.0, n as f32];
+                count = i + 1;
+                continue;
+            }
         };
         block[3 * i] = [m.x as f32, m.y as f32, m.w.max(0.0) as f32, m.h.max(0.0) as f32];
         block[3 * i + 1] = [m.angle as f32, m.feather as f32, m.expansion as f32, m.opacity as f32];
@@ -341,9 +362,9 @@ pub(crate) fn write_masks<'a>(
 }
 
 impl FxParams {
-    pub(crate) fn masks(&mut self, masks: &[Mask], aspect: f64) {
+    pub(crate) fn masks(&mut self, masks: &[Mask], maps: &[&crate::maps::Coverage], aspect: f64) {
         self.head[0] = aspect as f32;
-        self.head[1] = write_masks(&mut self.masks, &mut self.poly, masks) as f32;
+        self.head[1] = write_masks(&mut self.masks, &mut self.poly, masks, maps) as f32;
     }
 
     pub(crate) fn key(&mut self, k: &Key, rgb_source: bool) {
@@ -380,16 +401,21 @@ struct F {
 /// The mask and key functions, reading the parameters at `params` (`l.fx` in a layer's pass,
 /// `adj.fx` in an adjustment pass). Fields are read in place: a function returning the whole
 /// block by value made a masked layer take seconds per frame on Intel's driver.
-pub(crate) fn fx_fns(params: &str) -> String {
-    [SHAPE_FNS, MASK_FNS, FX_FNS].concat().replace("fx().", &format!("{params}."))
+/// `maps`: a mask can be one of [`crate::maps`] (whose functions the shader has then).
+pub(crate) fn fx_fns(params: &str, maps: bool) -> String {
+    [SHAPE_FNS, &mask_fn(maps), FX_FNS].concat().replace("fx().", &format!("{params}."))
 }
 
 /// The functions of one mask over another block with `masks` and `poly`, at `block`, named
 /// `<block>_mask`; `shapes`: with the distances they use, for a shader without [`fx_fns`].
-pub(crate) fn mask_fns(block: &str, shapes: bool) -> String {
-    let own = MASK_FNS.replace("fx().", &format!("{block}.")).replace("fx_mask", &format!("{block}_mask"));
+pub(crate) fn mask_fns(block: &str, shapes: bool, maps: bool) -> String {
+    let own = mask_fn(maps).replace("fx().", &format!("{block}.")).replace("fx_mask", &format!("{block}_mask"));
     let own = own.replace("fx_point", &format!("{block}_point"));
     if shapes { [SHAPE_FNS, &own].concat() } else { own }
+}
+
+fn mask_fn(maps: bool) -> String {
+    MASK_FNS.replace("    MAP\n", if maps { crate::maps::BRANCH } else { "" })
 }
 
 const SHAPE_FNS: &str = r#"
@@ -415,6 +441,7 @@ fn fx_mask(i: i32, uv: vec2<f32>, aspect: f32) -> f32 {
     let A = fx().masks[3 * i];
     let B = fx().masks[3 * i + 1];
     let C = fx().masks[3 * i + 2];
+    MAP
     let p = vec2<f32>((uv.x - A.x) * aspect, uv.y - A.y);
     let c = cos(B.x);
     let s = sin(B.x);

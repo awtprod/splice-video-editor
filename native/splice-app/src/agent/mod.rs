@@ -27,6 +27,7 @@ pub mod http;
 pub mod ideas;
 pub mod keys;
 pub mod look;
+pub mod models;
 pub mod panel;
 pub mod projects;
 mod says;
@@ -442,7 +443,8 @@ impl SpliceApp {
     pub(crate) fn look_setting(&mut self) -> eyes::Setting {
         let base = crate::engine::SharedBase::default();
         *base.write().unwrap_or_else(|e| e.into_inner()) = self.doc.base_dir().map(Into::into);
-        eyes::Setting { gpu: self.gpu.as_ref().map(|g| g.gpu.clone()), base, stabilizer: self.shared_stabilizer() }
+        let (stabilizer, maps) = (self.shared_stabilizer(), self.shared_maps());
+        eyes::Setting { gpu: self.gpu.as_ref().map(|g| g.gpu.clone()), base, stabilizer, maps }
     }
 
     /// Why nothing can be asked yet, if so.
@@ -1134,6 +1136,15 @@ impl SpliceApp {
         }
         let state = self.doc.editor.state().clone();
         Round { calls: out, answers: Vec::new(), later: None, asks: false, free: false, state, own: Vec::new() }
+    }
+
+    /// What the user was asked, or shown, for the call that is running.
+    fn asked_of_this_call(&self) -> Option<&str> {
+        let Phase::Round(r) = &self.agent.phase else { return None };
+        match self.agent.log.get(r.calls.get(r.answers.len())?.entry)? {
+            Entry::Did { says, .. } => Some(says),
+            _ => None,
+        }
     }
 
     /// Runs the calls of a round, one after another, until one waits.

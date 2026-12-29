@@ -477,6 +477,10 @@ pub(crate) struct ShaderKey {
     /// The chroma key: 0 none, 1 on the Y'CbCr samples, 2 on R'G'B' (converted to Cb/Cr).
     fx_key: u8,
     fx_masks: bool,
+    /// One of the masks is one of [`crate::maps`]; one of the corrections' windows is.
+    maps: (bool, bool),
+    /// Its pixels are placed by the stabilisation already: only its maps are still to be.
+    map_stab: bool,
     /// Reads through a stabilised picture's per-frame transform.
     fx_stab: bool,
     /// Reads through a lens correction (a finished layer: places its masks through it).
@@ -509,6 +513,10 @@ impl ShaderKey {
                 || self.mode != BlendMode::Normal
                 || self.signal != SignalCurve::Sdr
                 || self.graphic)
+    }
+
+    fn has_maps(&self) -> bool {
+        self.maps.0 || self.maps.1
     }
 
     fn of(layer: &Layer<'_>, stage: Stage<'_>, settings: &ComposeSettings) -> Result<ShaderKey> {
@@ -546,6 +554,8 @@ impl ShaderKey {
             passthrough: false,
             fx_key: 0,
             fx_stab: false,
+            maps: (self.maps.0, false),
+            map_stab: self.maps.0 && self.fx_stab,
             // (Its pixels are where the correction put them; its masks are still to be placed.)
             fx_lens: self.fx_lens && self.fx_masks,
             fx_luma: false,
@@ -561,7 +571,7 @@ impl ShaderKey {
     pub(crate) fn fixed<'a>(&self, layouts: &'a Layouts) -> (&'a wgpu::PipelineLayout, Option<wgpu::BlendState>) {
         let layout = match self {
             _ if self.finished => &layouts.finished,
-            _ if self.working() => &layouts.full,
+            _ if self.working() || self.has_maps() => &layouts.full,
             _ => &layouts.layer,
         };
         let over = !(self.working() && self.mode != BlendMode::Normal) && self.blend == Blend::Over;
@@ -677,6 +687,11 @@ impl ShaderKey {
                 Some(_) => 2,
             },
             fx_masks: fx.is_some_and(|f| !f.masks.is_empty()),
+            maps: (
+                fx.is_some_and(|f| f.masks.iter().any(crate::maps::is)),
+                !fx_matte && layer.colour.as_ref().is_some_and(crate::maps::in_windows),
+            ),
+            map_stab: false,
             fx_stab,
             fx_lens,
             fx_luma: fx.is_some_and(|f| f.luma.is_some()),
@@ -837,7 +852,7 @@ fn params(
         p.soft = [layer.crop_feather, (w * par / h) as f32, 0.0, 0.0];
     }
     if let Some(fx) = &layer.fx {
-        p.fx.masks(&fx.masks, picture_aspect(frame));
+        p.fx.masks(&fx.masks, &crate::maps::of(layer), picture_aspect(frame));
         if let Some(k) = &fx.key {
             p.fx.key(k, layout.family != Family::Yuv || gbr);
         }
@@ -1078,7 +1093,10 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 "#,
     );
     if key.fx_key != 0 || key.fx_masks {
-        s.push_str(&crate::fx::fx_fns("l.fx"));
+        s.push_str(&crate::fx::fx_fns("l.fx", key.maps.0));
+    }
+    if key.has_maps() {
+        s.push_str(crate::maps::FNS);
     }
     if key.output == OutputMode::Linear {
         s.push_str(TRANSFER_FNS);
@@ -1188,6 +1206,15 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         );
     } else {
         s.push_str("    let s = lp;\n");
+    }
+    if key.has_maps() {
+        // Where the pixel is in the source's picture (0..1): there the maps lie.
+        s.push_str(if key.map_stab {
+            "    let ms = vec2<f32>(dot(l.fx.stab0.xyz, vec3<f32>(lp, 1.0)), dot(l.fx.stab1.xyz, vec3<f32>(lp, 1.0)));\n"
+        } else {
+            "    let ms = s;\n"
+        });
+        s.push_str("    map_uv = ms / vec2<f32>(l.plane_size[0].z, l.plane_size[0].w);\n");
     }
     s.push_str("    // Sample-index coordinates: sample i sits at q = i.\n    let q = s - vec2<f32>(0.5);\n");
     // Per plane: either a direct load (1:1 and not subsampled) or the coordinates of a 2×2
@@ -1534,7 +1561,7 @@ fn layer_out(s: &mut String, key: &ShaderKey) {
 fn chain_fns(s: &mut String, key: &ShaderKey) {
     s.push_str(&crate::colour::chain_wgsl(key.secondaries, key.graded, key.next, key.more));
     if key.secondaries {
-        s.push_str(&crate::secondary::wgsl(key.fx_key != 0 || key.fx_masks, key.mattes));
+        s.push_str(&crate::secondary::wgsl(key.fx_key != 0 || key.fx_masks, key.mattes, key.maps.1));
     }
 }
 
@@ -1812,7 +1839,7 @@ pub(crate) fn adjust_finished_shader(code: &Code) -> String {
     s.push_str(crate::finish::GRAIN_FNS);
     s.push_str(crate::looks::VIGNETTE_FN);
     s.push_str(crate::fx::FX_STRUCT);
-    s.push_str(&crate::fx::fx_fns("adj.fx"));
+    s.push_str(&crate::fx::fx_fns("adj.fx", false));
     s.push_str(ADJUST_HEAD);
     s.push_str("@group(0) @binding(5) var fin: texture_2d<f32>;\n@fragment\nfn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {\n    let bd = textureLoad(backdrop, vec2<i32>(pos.xy), 0);\n");
     s.push_str(ADJUST_WINDOW);
@@ -1856,7 +1883,7 @@ fn adjust_shader(
     });
     s.push_str(&crate::colour::chain_wgsl(secondaries, graded, next, more));
     if secondaries {
-        s.push_str(&crate::secondary::wgsl(windowed, mattes));
+        s.push_str(&crate::secondary::wgsl(windowed, mattes, false));
     }
     let (to_w, from_w) = if space == BlendSpace::Signal {
         ("straight", "g")
@@ -1869,7 +1896,7 @@ fn adjust_shader(
     s.push_str(crate::fx::FX_STRUCT);
     // The window (crop and masks in frame coordinates): 1 without one.
     let window = if windowed {
-        s.push_str(&crate::fx::fx_fns("adj.fx"));
+        s.push_str(&crate::fx::fx_fns("adj.fx", false));
         ADJUST_WINDOW
     } else {
         "    let win = 1.0;\n"
@@ -1952,6 +1979,8 @@ pub struct Compositor {
     backdrop_layout: wgpu::BindGroupLayout,
     /// A copy of the target under a blend-mode layer, and its bind group.
     backdrop: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    /// The maps of the layers drawn last.
+    maps: crate::maps::Textures,
     /// The passes of [`crate::finish`], and the pipelines.
     finisher: Finisher,
     adjust_uniform_layout: wgpu::BindGroupLayout,
@@ -1983,16 +2012,18 @@ impl Compositor {
         let colour = ColourCache::new(gpu);
         let backdrop_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("backdrop"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
+            entries: &[(0, wgpu::TextureViewDimension::D2), (1, wgpu::TextureViewDimension::D2Array)].map(
+                |(binding, view_dimension)| wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension,
+                        multisampled: false,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+            ),
         });
         let no_colour = colour.empty(gpu);
         let empty_layout =
@@ -2043,6 +2074,7 @@ impl Compositor {
             no_colour,
             backdrop_layout,
             backdrop: None,
+            maps: crate::maps::Textures::new(gpu),
             finisher,
             adjust_uniform_layout,
             empty_bind,
@@ -2465,8 +2497,9 @@ impl Compositor {
             self.staging.clear();
             for &(layer, stage) in layers {
                 let key = ShaderKey::of(layer, stage, &settings)?;
+                let maps = crate::maps::of(layer);
                 colour_binds.push(match &layer.colour {
-                    Some(c) if key.colour => Some(self.colour.bind(gpu, c, picture_aspect(layer.frame))?),
+                    Some(c) if key.colour => Some(self.colour.bind(gpu, c, &maps, picture_aspect(layer.frame))?),
                     _ => None,
                 });
                 keys.push(key);
@@ -2495,8 +2528,16 @@ impl Compositor {
             for key in &keys {
                 pipelines.push(self.finisher.held.get(gpu, Want::Layer(Box::new(key.clone())))?);
             }
-            if self.backdrop.is_none() && keys.iter().any(ShaderKey::working) {
+            if self.backdrop.is_none() && keys.iter().any(|k| k.working() || k.has_maps()) {
                 self.ensure_backdrop(gpu, 1, 1);
+            }
+            let mut map_binds = Vec::with_capacity(layers.len());
+            for ((layer, _), key) in layers.iter().zip(&keys) {
+                let maps = if key.has_maps() { crate::maps::of(layer) } else { Vec::new() };
+                map_binds.push((!maps.is_empty()).then(|| {
+                    let maps = self.maps.get(gpu, &maps);
+                    self.behind(gpu, &self.backdrop.as_ref().expect("made above").0, &maps)
+                }));
             }
             let view = target.create_view(&Default::default());
             let mut encoder =
@@ -2559,9 +2600,10 @@ impl Compositor {
                     };
                     pass.set_bind_group(0, picture, &[]);
                     pass.set_bind_group(1, &self.uniform_bind, &[(i as u64 * PARAM_STRIDE) as u32]);
-                    if key.working() {
+                    if key.working() || key.has_maps() {
                         pass.set_bind_group(2, colour_binds[i].as_ref().unwrap_or(&self.no_colour), &[]);
-                        pass.set_bind_group(3, &self.backdrop.as_ref().expect("made above").1, &[]);
+                        let behind = map_binds[i].as_ref().unwrap_or(&self.backdrop.as_ref().expect("made above").1);
+                        pass.set_bind_group(3, behind, &[]);
                     }
                     pass.draw(0..6, 0..1);
                 }
@@ -2613,15 +2655,20 @@ impl Compositor {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind = self.behind(gpu, &texture, self.maps.none());
+        self.backdrop = Some((texture, bind));
+    }
+
+    /// The bind group of what is behind a layer, and of its maps.
+    fn behind(&self, gpu: &Gpu, backdrop: &wgpu::Texture, maps: &wgpu::TextureView) -> wgpu::BindGroup {
+        let view = backdrop.create_view(&Default::default());
+        let entry =
+            |binding, view| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) };
+        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("backdrop"),
             layout: &self.backdrop_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&texture.create_view(&Default::default())),
-            }],
-        });
-        self.backdrop = Some((texture, bind));
+            entries: &[entry(0, &view), entry(1, maps)],
+        })
     }
 
     /// Grades what `target` holds in place (an adjustment layer): the colour chain on the
@@ -2829,7 +2876,7 @@ impl Compositor {
         let frame = window.map_or((w, h), |win| (win.frame.0.max(1), win.frame.1.max(1)));
         let scopes = crate::convert::Scopes::push(gpu);
         let result = (|| {
-            let bind = self.colour.bind(gpu, colour, frame.0 as f64 / frame.1 as f64)?;
+            let bind = self.colour.bind(gpu, colour, &[], frame.0 as f64 / frame.1 as f64)?;
             self.ensure_backdrop(gpu, w, h);
             let pipeline = self.finisher.held.get(gpu, Want::Adjust(key))?;
             let p = AdjustParams::of(target, opacity, colour.mix, window);
@@ -2873,7 +2920,7 @@ impl AdjustParams {
             p.t0 = [t.a as f32, t.b as f32, t.c as f32, 0.0];
             p.t1 = [t.d as f32, t.e as f32, t.f as f32, 0.0];
             p.frame = [frame.0 as f32, frame.1 as f32, 0.0, 0.0];
-            p.fx.masks(&win.masks, frame.0 as f64 / frame.1 as f64);
+            p.fx.masks(&win.masks, &[], frame.0 as f64 / frame.1 as f64);
             if let Some([l, r, t, b, f]) = win.crop {
                 p.fx.head[2] = 4.0;
                 p.fx.head[3] = f as f32;

@@ -29,6 +29,7 @@ Any animated property (opacity, transform, volume, grade keyframes, crop, masks 
 - Up to **8 masks** per clip: rectangle, ellipse or polygon (up to 16 points). Each has position, size, rotation, feather, expansion, opacity and invert; masks combine as a union.
 - Drag the handles on the monitor: the centre moves, corners size, the stem rotates, polygon points move. The handles are drawn over the picture, never into it.
 - **On an adjustment clip, masks limit its grade: a power window.**
+- The native application also draws masks made from the picture (`depth`, `subject`), as a clip's mask and as a correction's window. They lie on the clip's own picture wherever that goes and read an analysis of the file that is kept on this computer. A frame that was not analysed selects nothing, and an export that needs one refuses before it starts.
 
 ## Chroma key
 

@@ -20,6 +20,7 @@ use crate::plan::{self, Content, FramePlan, LayerPlan, Op, Pick, SequenceId, Str
 use crate::{EngineError, EngineOptions, Notice, NoticeKind, Result, resolve_media};
 
 mod ahead;
+mod maps;
 
 pub use ahead::{Shape, Walk};
 
@@ -492,6 +493,9 @@ pub struct Engine {
     stab_ready: HashSet<String>,
     /// Files' names for tracks, by the stamp they had ([`Engine::print_of`]).
     prints: HashMap<PathBuf, (splice_raw::sequence::Stamp, String)>,
+    /// What was worked out of files' pictures, and what is kept of it.
+    maps: Option<Arc<crate::maps::Maps>>,
+    mapped: maps::Kept,
     /// The clip whose alpha matte the monitor shows (`effects-ui.js`'s "View alpha matte").
     matte_view: Option<splice_model::ClipId>,
     /// The secondary correction (its clip and id) whose selection the monitor shows.
@@ -614,6 +618,8 @@ impl Engine {
             stab: HashMap::new(),
             stab_ready: HashSet::new(),
             prints: HashMap::new(),
+            maps: None,
+            mapped: Default::default(),
             matte_view: None,
             selection_view: None,
             captions: false,
@@ -627,6 +633,8 @@ impl Engine {
     }
 
     fn with_stabilizer(mut self) -> Engine {
+        let own = || Some(crate::maps::Maps::new(self.options.media_root.as_ref()?.join(crate::maps::STORE_DIR)));
+        self.maps = self.options.maps.clone().or_else(own);
         if let Some(s) = &self.options.stabilizer {
             self.stabilizer = Some(s.clone());
             return self;
@@ -795,6 +803,7 @@ impl Engine {
         self.stab.clear();
         self.stab_ready.clear();
         self.prints.clear();
+        self.mapped = Default::default();
         self.cache.clear();
         self.pool.clear_idle();
         self.raw.release();
@@ -1114,6 +1123,7 @@ impl Engine {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             key.hash(&mut h);
             stabilised_layers(plan, &mut |id| ready(id).hash(&mut h));
+            crate::maps::inside(plan, &mut |id| self.maps.as_ref().and_then(|m| m.state(id)).hash(&mut h));
             // What the monitor draws and the export does not: smaller pictures, the matte and
             // selection views, and a stabilised clip drawn as shot (with a notice) where the
             // export refuses.
@@ -1128,6 +1138,7 @@ impl Engine {
         // changed since the nest frame was drawn): a stabilised nest is drawn again, not reused.
         let mut stabilised = false;
         stabilised_layers(plan, &mut |_| stabilised = true);
+        crate::maps::inside(plan, &mut |_| stabilised = true);
         let cacheable = !(stabilised && self.drawing == Strictness::Export) && !unstamped.get() && !self.standing_in;
         if let Some(hit) = if cacheable { self.nests.get(key) } else { None } {
             report.sources.extend(prefix(&hit.sources));
@@ -1418,13 +1429,16 @@ impl Engine {
                 lies: splice_render::Affine::scale(f64::from(ow), f64::from(oh)),
                 scene: None,
             });
+            // Its crop and masks are a window in frame coordinates (a power window).
+            let mut fx = splice_render::LayerFx { masks, ..Default::default() };
+            // (It has no picture of its own: one made from the picture selects nothing.)
+            self.mapped(seq, &mut adj, &frame, Some(&mut fx), report)?;
             let colour = self.colour(seq, &adj, &frame.frame)?;
             if adj.opacity > 0.0 && (colour.is_some() || adj.is_finished()) {
-                // Its crop and masks are a window in frame coordinates (a power window).
                 let windowed = adj.adjusts_in_a_window(colour.as_ref());
                 let window = windowed.then(|| splice_render::AdjustWindow {
                     crop: adj.crop.map(|c| [c.left, c.right, c.top, c.bottom, c.feather]),
-                    masks,
+                    masks: fx.masks,
                     to_frame: output_map(plan.width, plan.height, ow, oh)
                         .inverse()
                         .unwrap_or(splice_render::Affine::IDENTITY),
@@ -1451,6 +1465,7 @@ impl Engine {
             let mut moved = self.follow(seq, l, p, fx.as_mut(), report)?;
             moved.extend(self.follow_masks(plan, l, p, fx.as_mut()));
             tracks.push(moved);
+            self.mapped(seq, l, p, fx.as_mut(), report)?;
             let (l, p) = (&*l, &*p);
             let mut colour = self.colour(seq, l, &p.frame)?;
             let mut finish = self.finish(seq, l, p, plan.height)?;

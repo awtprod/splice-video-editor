@@ -193,6 +193,58 @@ fn a_walk_through_a_room_is_found_from_its_file() {
     assert_eq!(run(&job, &file, &|done| done < 0.1).unwrap_err(), CANCELLED);
 }
 
+/// What a subject mask says is left out as what is in a drawn one is, switched off or not; and where that
+/// was not worked out for what the clip shows, it is refused and not left in without a word.
+#[test]
+fn what_was_found_in_the_picture_is_left_out() {
+    use splice_engine::maps::{About, Content, Data, Map, Maps, Of, Span};
+    // (It covers a third of the picture and goes across it: more agrees on it than on the room.)
+    let across = |t: f64| [0.25 * (3.0 * t).sin(), 0.1 * (2.0 * t).cos()];
+    let path: Vec<Seen> = (0..40).map(walk).collect();
+    let file = film("camera-subject", &path, Some(across));
+    let maps = Maps::new(file.with_file_name("maps"));
+    let clicks: Vec<splice_model::maps::Click> =
+        serde_json::from_value(json!([{"time": 0, "x": 50, "y": 60, "keep": true, "object": 0}])).unwrap();
+    let about = About::new(Of::Subject(&clicks), "by hand", 1, &Content::of(&file).unwrap());
+    let (w, h) = (SIZE.0 / 2, SIZE.1 / 2);
+    let mut write = maps.write(&about).unwrap();
+    let mut put = |frames: std::ops::Range<usize>| {
+        for n in frames {
+            let [a, b] = across(n as f64 / RATE);
+            let on = |i: usize| {
+                let (x, y) = ((i % w) as f64 + 0.5, (i / w) as f64 + 0.5 - h as f64 / 2.0);
+                let (x, y) = (x / w as f64 - 0.5 - a, y / w as f64 - b);
+                if (x / 0.12).powi(2) + (y / 0.14).powi(2) < 1.0 { 255 } else { 0 }
+            };
+            let at = |n: usize| Time::from_secs_f64(n as f64 / RATE).unwrap();
+            let map = Map { width: w as u32, height: h as u32, data: Data::Subject((0..w * h).map(on).collect()) };
+            write.put(n as u64, Span { from: at(n), to: at(n + 1) }, &map).unwrap();
+        }
+    };
+    put(0..30);
+    let mask = |own: serde_json::Value| {
+        let mut m = json!({"shape": "subject", "map": {"id": about.id(), "source": [0, 2]}, "clicks": clicks, "enabled": false});
+        own.as_object().unwrap().iter().for_each(|(k, v)| m[k] = v.clone());
+        json!({"effects": {"masks": [m]}})
+    };
+    let go = |p: &Project| {
+        let options = Options { outside_masks: true, ..Default::default() };
+        run(&prepare(p, "c", options, None).unwrap().with_maps(maps.clone()), &file, &|_| true)
+    };
+    let p = project(&file, 0.0, 40.0, mask(json!({})));
+    let e = go(&p).unwrap_err();
+    assert!(e.starts_with("What is in the clip's masks cannot be left out: ") && e.contains("for all of it"), "{e}");
+    put(30..40);
+    let other = json!([{"time": 0, "x": 10, "y": 60, "keep": true, "object": 0}]);
+    let e = go(&project(&file, 0.0, 40.0, mask(json!({"clicks": other})))).unwrap_err();
+    assert!(e.contains("before the mask was changed"), "{e}");
+
+    let (c, all) = (go(&p).unwrap(), track(&p, &file, Options::default()));
+    let got = off(&c, &path);
+    println!("{got:?}, {:.0} % fits; with it {:?}", c.fits, all.map(|c| (off(&c, &path), c.fits)));
+    assert!(got[0] < 0.4 && got[1] < 3.0 && c.fits > 90.0, "{got:?}, {}", c.fits);
+}
+
 #[test]
 fn a_clip_played_backwards_is_tracked_over_the_frames_it_shows() {
     // Another shot begins with frame 20, which the clip does not show.

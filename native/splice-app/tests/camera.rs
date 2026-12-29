@@ -375,7 +375,7 @@ fn turning(file: &Path) {
 #[test]
 fn a_clips_camera_is_tracked_and_stopped() {
     let _one = serial();
-    let Some((mut h, _, [film, title])) = opened("camera-turn", turning, false) else { return };
+    let Some((mut h, dir, [film, title])) = opened("camera-turn", turning, false) else { return };
     assert!(choices(h.state().doc.project(), &title).is_empty());
     show(&mut h, &film, Tab::Effects);
     click(&mut h, "3D camera");
@@ -421,6 +421,32 @@ fn a_clips_camera_is_tracked_and_stopped() {
     h.state_mut().run(trim).unwrap();
     step_until(&mut h, "it is given up", |a| a.camera_progress().is_none());
     assert_eq!(clip(&h, &film).camera.unwrap().id, c.id);
+    // What a subject mask says is left out, by the maps that the program keeps.
+    use splice_engine::maps::{About, Content, Data, Map, Of, Span};
+    let clicks: Vec<splice_model::maps::Click> =
+        serde_json::from_value(json!([{"time": 0, "x": 10, "y": 10, "keep": true, "object": 0}])).unwrap();
+    let about = About::new(Of::Subject(&clicks), "by hand", 1, &Content::of(&dir.join("film.mp4")).unwrap());
+    let mask = json!({"masks": [{"shape": "subject", "map": {"id": about.id(), "source": [0, 1]}, "clicks": clicks,
+        "enabled": false}]});
+    let mask = serde_json::from_value(mask).unwrap();
+    h.state_mut().edit(|p, ctx, _| splice_app::grade::edit_clip(p, &film, ctx, |k| k.effects = Some(mask))).unwrap();
+    let track = |h: &mut App| {
+        let options = splice_engine::camera::Options { outside_masks: true, ..Default::default() };
+        run(h, Command::Camera(CameraEdit::Track { clip: film.clone(), options, marked: false }));
+        step_until(h, "it ends", |a| a.camera_progress().is_none());
+        (clip(h, &film).camera.unwrap().id.clone(), h.state().status.as_ref().unwrap().text.clone())
+    };
+    let (id, said) = track(&mut h);
+    assert!(id == c.id && said.contains("is not worked out for all of it"), "{said}");
+    let mut write = h.state_mut().shared_maps().write(&about).unwrap();
+    for n in 0..18 {
+        let part = Data::Subject((0..64 * 36).map(|i| if i % 64 < 12 && i / 64 < 12 { 255 } else { 0 }).collect());
+        let map = Map { width: 64, height: 36, data: part };
+        write.put(n as u64, Span { from: time(n), to: time(n + 1) }, &map).unwrap();
+    }
+    drop(write);
+    let (id, said) = track(&mut h);
+    assert!(id != c.id, "{said}");
 }
 
 /// Where a place of the turning film's picture has gone from one frame to another, fractions.

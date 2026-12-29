@@ -93,6 +93,7 @@ pub(crate) fn layers(seq: &Project, time: Time) -> impl Iterator<Item = LayerPla
             colour: None,
             secondaries: Vec::new(),
             tracks: Vec::new(),
+            maps: Vec::new(),
             follows: Vec::new(),
             scene: None,
             pin: None,

@@ -538,7 +538,7 @@ impl SpliceApp {
         }
         let (shown, media) = Shown::of(&p, &id)?;
         let within = p.marks.as_ref().filter(|_| marked).map(|m| crate::tracking::marked(&p, m));
-        let job = engine::prepare(&p, &id, options, within)?;
+        let job = engine::prepare(&p, &id, options, within)?.with_maps(self.shared_maps());
         let file = self.resolve_media(media).ok_or_else(|| format!("{} is offline: relink it first.", media.name))?;
         if file.proxy {
             return Err(format!(
@@ -685,7 +685,7 @@ impl SpliceApp {
 
     /// The button that tracks, and what the user knows of the shot.
     fn camera_options(&mut self, ui: &mut Ui, p: &Project, clip: &Clip, edits: &mut Vec<CameraEdit>) {
-        let CameraPanel { options, marked, .. } = &mut self.camera;
+        let CameraPanel { options, marked, .. } = &mut *self.camera;
         ui.horizontal_wrapped(|ui| {
             let l = ui.label("Movement");
             let names = [

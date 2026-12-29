@@ -5,15 +5,13 @@
 //! checksum are on the list of its publisher's own ([`KNOWN`]), which is looked at each time before
 //! one is read ([`check`]), also when the user has chosen the file.
 //!
-//! What is fetched is written beside its place and put there only when what is on the disk is right.
-//! A fetch that was broken off goes on from where it was; of several windows only one fetches.
+//! How a file is fetched, checked and thrown away is [`splice_models`]'s.
 
-use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
-use sha2::{Digest as _, Sha256};
+use splice_models::ModelFile;
+pub use splice_models::files::{Alone, STOPPED};
 
 use crate::Error;
 
@@ -61,43 +59,35 @@ pub static KNOWN: [(&str, u64, &str); 33] = [
     ("ggml-large-v3-turbo-q8_0.bin", 874_188_075, "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1"),
 ];
 
+/// One of [`KNOWN`] as a file to fetch and check.
+const fn known(k: (&'static str, u64, &'static str)) -> ModelFile {
+    ModelFile { from: FROM, name: k.0, size: k.1, sha256: k.2 }
+}
+
 /// What [`check`] has found to be one of [`KNOWN`]: what whisper.cpp may read.
 #[derive(Debug)]
-pub struct Checked {
-    path: PathBuf,
-    /// The file that was read, still open: what lies at its path may be another by now.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "it is only held"))]
-    open: Option<File>,
-    /// The name it has on the list.
-    pub file: &'static str,
-}
+pub struct Checked(splice_models::Checked);
 
 impl Checked {
     /// (For tests: without looking at the file.)
     #[doc(hidden)]
     pub fn of_list(path: PathBuf, file: &str) -> Option<Checked> {
-        KNOWN.iter().find(|k| k.0 == file).map(|k| Checked { path, open: None, file: k.0 })
+        KNOWN.iter().find(|k| k.0 == file).map(|k| Checked(splice_models::Checked::unread(path, k.0)))
     }
 
-    /// Where the very file that was checked is read, for as long as this lives. (On Windows nobody can
-    /// put another in its place, or write to it, while it is open: see [`open`].)
+    /// Where the very file that was checked is read, for as long as this lives.
     pub fn path(&self) -> PathBuf {
-        #[cfg(target_os = "linux")]
-        if let Some(f) = &self.open {
-            use std::os::fd::AsRawFd as _;
-            return format!("/proc/self/fd/{}", f.as_raw_fd()).into();
-        }
-        self.path.clone()
+        self.0.path()
     }
 
     /// It knows other languages than English.
     pub fn many(&self) -> bool {
-        !self.file.contains(".en")
+        !self.0.file.contains(".en")
     }
 
     /// "small", "large-v3-turbo".
     pub fn kind(&self) -> &'static str {
-        let name = self.file.trim_start_matches("ggml-").trim_end_matches(".bin");
+        let name = self.0.file.trim_start_matches("ggml-").trim_end_matches(".bin");
         let name = name.split_once("-q").map_or(name, |n| n.0);
         name.trim_end_matches(".en")
     }
@@ -112,58 +102,8 @@ pub fn may_be(path: &Path) -> Result<u64, Error> {
 /// Reads all of a file and finds it among [`KNOWN`]. `tell` is given how many bytes are read.
 pub fn check(path: &Path, stop: &AtomicBool, tell: &mut dyn FnMut(u64)) -> Result<Checked, Error> {
     may_be(path)?;
-    check_among(&KNOWN, path, stop, tell)
+    Ok(Checked(splice_models::check(&KNOWN.map(known), path, stop, tell)?))
 }
-
-fn check_among(
-    known: &[(&'static str, u64, &str)],
-    path: &Path,
-    stop: &AtomicBool,
-    tell: &mut dyn FnMut(u64),
-) -> Result<Checked, Error> {
-    let file = open(path)?;
-    let size = file.metadata()?.len();
-    let sum = sum_of(&file, stop, tell)?;
-    match known.iter().find(|k| k.1 == size && k.2 == sum) {
-        Some(k) => Ok(Checked { path: path.into(), open: Some(file), file: k.0 }),
-        None => Err(Error::Damaged),
-    }
-}
-
-/// Opens a file to be checked and read. (Windows keeps others from changing it meanwhile.)
-fn open(path: &Path) -> std::io::Result<File> {
-    let mut how = File::options();
-    #[cfg(windows)]
-    {
-        const FILE_SHARE_READ: u32 = 1;
-        std::os::windows::fs::OpenOptionsExt::share_mode(&mut how, FILE_SHARE_READ);
-    }
-    how.read(true).open(path)
-}
-
-/// The SHA-256 of what is on the disk.
-fn sum_of(mut file: &File, stop: &AtomicBool, tell: &mut dyn FnMut(u64)) -> Result<String, Error> {
-    let mut sum = Sha256::new();
-    let (mut block, mut n) = (vec![0u8; 1 << 20], 0);
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            return Err(Error::Stopped);
-        }
-        match file.read(&mut block) {
-            Ok(0) => return Ok(hex(&sum.finalize())),
-            Ok(k) => {
-                sum.update(&block[..k]);
-                n += k as u64;
-                tell(n);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
-/// What a fetch that is stopped says.
-pub const STOPPED: &str = "Stopped. What is there already is kept for the next time.";
 
 /// A model that can be fetched.
 #[derive(Debug, PartialEq, Eq)]
@@ -224,272 +164,43 @@ pub fn named(id: &str) -> Option<&'static Model> {
 }
 
 impl Model {
+    /// The file it is in, where it comes from and what is in it.
+    pub const fn known(&self) -> ModelFile {
+        known((self.file, self.size, self.sha256))
+    }
+
     pub fn address(&self) -> String {
-        format!("{FROM}/{}", self.file)
+        self.known().address()
     }
 
     /// Its size as it is told to people.
     pub fn megabytes(&self) -> u64 {
-        (self.size + 500_000) / 1_000_000
+        splice_models::megabytes(self.size)
     }
 
     pub fn path(&self, folder: &Path) -> PathBuf {
-        folder.join(self.file)
+        self.known().path(folder)
     }
 
     /// Whether it is there, by its size. (It is checked before it is used.)
     pub fn is_in(&self, folder: &Path) -> bool {
-        std::fs::metadata(self.path(folder)).is_ok_and(|m| m.is_file() && m.len() == self.size)
+        self.known().is_in(folder)
     }
 
     /// Takes the model's place in `folder` for this process alone, to fetch it or to throw it away.
-    pub fn alone<'a>(&'a self, folder: &'a Path) -> Result<Alone<'a>, String> {
-        let unwritten = |e: std::io::Error| format!("The settings folder cannot be written: {e}");
-        std::fs::create_dir_all(folder).map_err(unwritten)?;
-        let lock = folder.join(format!("{}.lock", self.file));
-        let lock = File::options().write(true).create(true).truncate(false).open(lock).map_err(unwritten)?;
-        match lock.try_lock() {
-            Ok(()) => Ok(Alone { model: self, folder, _lock: Held(lock) }),
-            Err(TryLockError::WouldBlock) => {
-                Err("Another window of Splice is fetching this model. Wait until it is there.".into())
-            }
-            Err(TryLockError::Error(e)) => Err(unwritten(e)),
-        }
+    pub fn alone(&self, folder: &Path) -> Result<Alone, String> {
+        self.known().alone(folder)
     }
-}
-
-/// A lock on a file that ends with this. (Closing the file is not enough: a program that is just being
-/// started has all our files open for a moment, and would go on holding it.)
-pub(crate) struct Held(pub File);
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
-/// A model's place in a folder, which no other window writes to meanwhile.
-pub struct Alone<'a> {
-    model: &'a Model,
-    folder: &'a Path,
-    _lock: Held,
-}
-
-impl Alone<'_> {
-    fn part(&self) -> PathBuf {
-        self.folder.join(format!("{}.part", self.model.file))
-    }
-
-    /// How much of it an earlier fetch has left.
-    pub fn begun(&self) -> u64 {
-        let there = std::fs::metadata(self.part()).map_or(0, |m| m.len());
-        if there < self.model.size { there } else { 0 }
-    }
-
-    /// Whether the right file is there already; an error when that could not be found out.
-    pub fn is_right(&self, stop: &AtomicBool) -> Result<bool, Error> {
-        Ok(self.model.is_in(self.folder)
-            && sum_of(&open(&self.model.path(self.folder))?, stop, &mut |_| ())? == self.model.sha256)
-    }
-
-    /// Throws a damaged file away.
-    pub fn remove(&self) {
-        let _ = std::fs::remove_file(self.model.path(self.folder));
-    }
-
-    /// Takes the model from `body`, which goes on at byte `from` of it (0, or [`Self::begun`]), and
-    /// puts it in its place. `tell` is given the bytes that are there.
-    pub fn receive(
-        &self,
-        from: u64,
-        body: &mut dyn Read,
-        stop: &AtomicBool,
-        tell: &mut dyn FnMut(u64),
-    ) -> Result<PathBuf, String> {
-        let (m, part) = (self.model, self.part());
-        let unwritten = |e: std::io::Error| format!("The model could not be written: {e}");
-        let mut file = if from > 0 {
-            let mut f = OpenOptions::new().write(true).open(&part).map_err(unwritten)?;
-            if f.metadata().map_err(unwritten)?.len() < from {
-                return Err("What was fetched before is not there any more. Fetch it again.".into());
-            }
-            f.set_len(from).map_err(unwritten)?;
-            f.seek(SeekFrom::End(0)).map_err(unwritten)?;
-            f
-        } else {
-            File::create(&part).map_err(unwritten)?
-        };
-        let mut there = from;
-        let mut block = vec![0u8; 1 << 16];
-        loop {
-            if stop.load(Ordering::Relaxed) {
-                return Err(STOPPED.into());
-            }
-            let n = match body.read(&mut block) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    return Err(format!("The connection broke off: {e}. Fetch it again: it goes on from there."));
-                }
-            };
-            there += n as u64;
-            if there > m.size {
-                break;
-            }
-            file.write_all(&block[..n]).map_err(unwritten)?;
-            tell(there);
-        }
-        if there < m.size {
-            return Err("The connection broke off. Fetch it again: it goes on from there.".into());
-        }
-        file.sync_all().map_err(unwritten)?;
-        drop(file);
-        // What counts is what is on the disk, not what came.
-        let right = there == m.size
-            && match open(&part).map_err(Error::Io).and_then(|f| sum_of(&f, stop, &mut |_| ())) {
-                Ok(sum) => sum == m.sha256,
-                Err(Error::Stopped) => return Err(STOPPED.into()),
-                Err(e) => return Err(format!("The model could not be read again: {e}")),
-            };
-        if !right {
-            let _ = std::fs::remove_file(&part);
-            return Err("What came is not the model that was asked for, and was thrown away.".into());
-        }
-        let to = m.path(self.folder);
-        std::fs::rename(&part, &to).map_err(unwritten)?;
-        Ok(to)
-    }
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const DATA: &[u8] = b"a model of its own";
-
-    fn model(data: &[u8]) -> Model {
-        let sum: &'static str = Box::leak(hex(&Sha256::digest(data)).into_boxed_str());
-        Model { id: "t", name: "T", about: "", file: "t.bin", size: data.len() as u64, sha256: sum, many: true }
-    }
-
     fn folder(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("splice-models-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
-    }
-
-    fn take(m: &Model, d: &Path, from: u64, mut body: &[u8]) -> Result<PathBuf, String> {
-        m.alone(d).unwrap().receive(from, &mut body, &AtomicBool::new(false), &mut |_| ())
-    }
-
-    fn begun(m: &Model, d: &Path) -> u64 {
-        m.alone(d).unwrap().begun()
-    }
-
-    #[test]
-    fn a_fetch_that_breaks_off_goes_on_and_a_wrong_file_is_thrown_away() {
-        let (m, d) = (model(DATA), folder("resume"));
-        assert!(take(&m, &d, 0, &DATA[..7]).unwrap_err().contains("goes on"));
-        assert_eq!((begun(&m, &d), m.is_in(&d)), (7, false));
-        let at = take(&m, &d, 7, &DATA[7..]).unwrap();
-        assert_eq!(std::fs::read(at).unwrap(), DATA);
-        assert_eq!((begun(&m, &d), m.is_in(&d)), (0, true));
-        assert!(m.alone(&d).unwrap().is_right(&AtomicBool::new(false)).unwrap());
-        // (Stopped, it does not know.)
-        assert!(m.alone(&d).unwrap().is_right(&AtomicBool::new(true)).is_err());
-        std::fs::remove_file(m.path(&d)).unwrap();
-        // Another file of its size, and one that does not end.
-        for wrong in [vec![0; DATA.len()], vec![0; DATA.len() + 9]] {
-            assert!(take(&m, &d, 0, &wrong).unwrap_err().contains("thrown away"));
-            assert_eq!((begun(&m, &d), m.is_in(&d)), (0, false));
-        }
-        // A beginning that is not the model's own.
-        assert!(take(&m, &d, 0, &[9; 5]).is_err());
-        assert!(take(&m, &d, 5, &DATA[5..]).unwrap_err().contains("thrown away"));
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    /// Gives its data in two parts; between them something happens.
-    struct Meanwhile<'a>(&'a [u8], Option<Box<dyn FnOnce() + 'a>>, &'a [u8]);
-
-    impl Read for Meanwhile<'_> {
-        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-            if self.0.is_empty()
-                && let Some(f) = self.1.take()
-            {
-                f();
-                self.0 = self.2;
-            }
-            let n = self.0.len().min(b.len());
-            b[..n].copy_from_slice(&self.0[..n]);
-            self.0 = &self.0[n..];
-            Ok(n)
-        }
-    }
-
-    /// (On Windows a program that is started gets none of our files.)
-    #[cfg(unix)]
-    #[test]
-    fn a_program_that_is_being_started_does_not_go_on_holding_the_place() {
-        let (m, d) = (model(b"any"), folder("held"));
-        let mine = m.alone(&d).unwrap();
-        let _starting = mine._lock.0.try_clone().unwrap();
-        drop(mine);
-        assert_eq!(m.alone(&d).err(), None);
-    }
-
-    #[test]
-    fn two_windows_do_not_spoil_each_other_s_model() {
-        let data: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8 + 1).collect();
-        let (m, d) = (model(&data), folder("two"));
-        let refused = std::cell::RefCell::new(None);
-        let other = || *refused.borrow_mut() = Some(m.alone(&d).err());
-        let mut body = Meanwhile(&data[..20_000], Some(Box::new(other)), &data[20_000..]);
-        let stop = AtomicBool::new(false);
-        let at = m.alone(&d).unwrap().receive(0, &mut body, &stop, &mut |_| ()).unwrap();
-        drop(body);
-        assert!(refused.into_inner().flatten().is_some_and(|e| e.contains("Another window")));
-        assert!(std::fs::read(at).unwrap() == data);
-        // Something else that writes to the file meanwhile is noticed: it is the file that is checked.
-        let part = d.join("t.bin.part");
-        let spoil = || {
-            let mut f = OpenOptions::new().write(true).open(&part).unwrap();
-            f.write_all(&[0; 9]).unwrap();
-        };
-        let mut body = Meanwhile(&data[..20_000], Some(Box::new(spoil)), &data[20_000..]);
-        let e = m.alone(&d).unwrap().receive(0, &mut body, &stop, &mut |_| ()).unwrap_err();
-        assert!(e.contains("thrown away"), "{e}");
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn a_fetch_stops_when_it_is_told_to() {
-        let (m, d) = (model(DATA), folder("stop"));
-        let stop = AtomicBool::new(true);
-        let e = m.alone(&d).unwrap().receive(0, &mut &DATA[..], &stop, &mut |_| ()).unwrap_err();
-        assert!(e.starts_with("Stopped") && !m.is_in(&d));
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn what_is_read_is_the_file_that_was_checked() {
-        let (m, d) = (model(DATA), folder("swap"));
-        std::fs::create_dir_all(&d).unwrap();
-        let (f, other) = (d.join("a.bin"), d.join("b.bin"));
-        std::fs::write(&f, DATA).unwrap();
-        std::fs::write(&other, b"hostile").unwrap();
-        let known = [("a.bin", m.size, m.sha256)];
-        let c = check_among(&known, &f, &AtomicBool::new(false), &mut |_| ()).unwrap();
-        // (On Windows that fails, as long as the file is open.)
-        let _ = std::fs::rename(&other, &f);
-        assert_eq!(std::fs::read(c.path()).unwrap(), DATA);
-        drop(c);
-        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -499,12 +210,12 @@ mod tests {
         }
         for m in &MODELS {
             assert!(KNOWN.contains(&(m.file, m.size, m.sha256)), "{}", m.id);
-            let c = Checked { path: PathBuf::new(), open: None, file: m.file };
+            let c = Checked::of_list(PathBuf::new(), m.file).unwrap();
             assert_eq!(c.many(), m.many);
             assert!(m.address().starts_with("https://") && !m.address().contains("/main/"), "{}", m.id);
             assert_eq!(named(m.id), Some(m));
         }
-        let kind = |file| Checked { path: PathBuf::new(), open: None, file }.kind();
+        let kind = |file| Checked::of_list(PathBuf::new(), file).unwrap().kind();
         assert_eq!(["ggml-small.en-q5_1.bin", "ggml-large-v3-turbo-q5_0.bin"].map(kind), ["small", "large-v3-turbo"]);
     }
 
@@ -523,7 +234,7 @@ mod tests {
         assert!(e.contains("not one of the speech models Splice accepts") && e.contains("ggml-tiny.bin"), "{e}");
         assert!(matches!(look(&d), Error::NoModel));
         // It has the size of one, and is another: a broken copy.
-        File::create(&f).unwrap().set_len(32_152_673).unwrap();
+        std::fs::File::create(&f).unwrap().set_len(32_152_673).unwrap();
         assert!(matches!(look(&f), Error::Damaged));
         std::fs::remove_dir_all(&d).unwrap();
     }
