@@ -342,6 +342,7 @@ impl LayerPlan {
 /// The files whose tracks are followed, opened once each.
 pub struct Files<'a> {
     find: &'a dyn Fn(&Media) -> Option<PathBuf>,
+    proxy: Option<&'a dyn Fn(&Media) -> Option<PathBuf>>,
     store: Option<crate::stabilize::Store>,
     open: HashMap<PathBuf, Arc<File>>,
     /// The stabilisations read, by file, stream and settings: the first frame and what each is moved by.
@@ -356,17 +357,28 @@ struct File {
     index: Arc<FrameIndex>,
     start: Time,
     print: String,
+    /// It stands in for the original.
+    proxy: bool,
 }
 
 impl<'a> Files<'a> {
     /// `find`: the original of a media item. `store`: where stabilisations are kept.
     pub fn new(find: &'a dyn Fn(&Media) -> Option<PathBuf>, store: Option<crate::stabilize::Store>) -> Files<'a> {
-        Files { find, store, open: HashMap::new(), held: HashMap::new() }
+        Files { find, proxy: None, store, open: HashMap::new(), held: HashMap::new() }
+    }
+
+    /// Where the original is not here, `find` gives its proxy: that has the same pictures, and what was
+    /// found out about the original counts for it. (For where things are, not for what is measured.)
+    pub fn or_proxies(mut self, find: &'a dyn Fn(&Media) -> Option<PathBuf>) -> Files<'a> {
+        self.proxy = Some(find);
+        self
     }
 
     fn file(&mut self, p: &Project, media: &str) -> Result<(PathBuf, Arc<File>), String> {
         let m = p.media_by_id(media).ok_or(GONE)?;
-        let path = (self.find)(m).ok_or_else(|| format!("{} is offline: relink it first.", m.name))?;
+        let own = (self.find)(m);
+        let proxy = own.is_none();
+        let path = own.or_else(|| self.proxy?(m)).ok_or_else(|| format!("{} is offline: relink it first.", m.name))?;
         if let Some(f) = self.open.get(&path) {
             return Ok((path, f.clone()));
         }
@@ -379,6 +391,7 @@ impl<'a> Files<'a> {
             index: decoder.index().clone(),
             start: info.start_offset.to_time_nearest().unwrap_or(Time::ZERO),
             print: crate::track::print(&path).map_err(|e| failed(e.to_string()))?,
+            proxy,
         });
         self.open.insert(path.clone(), file.clone());
         Ok((path, file))
@@ -387,7 +400,7 @@ impl<'a> Files<'a> {
     /// `other`: what is said when the file is another than the one `t` names.
     pub(crate) fn seen(&mut self, p: &Project, t: &Footage<'_>, other: &str) -> Result<Seen, String> {
         let (path, file) = self.file(p, t.media)?;
-        if !t.file.is_empty() && file.print != t.file {
+        if !t.file.is_empty() && file.print != t.file && !file.proxy {
             return Err(other.into());
         }
         let mut seen = Seen { size: file.size, par: file.par, held: None };
@@ -396,7 +409,7 @@ impl<'a> Files<'a> {
             if !self.held.contains_key(&key) {
                 let motion = self.store.as_ref().and_then(|store| store.load(&s.analysis).ok().flatten());
                 let same = |m: &crate::stabilize::Motion| {
-                    crate::stabilize::FileIdentity::of(&path).ok().as_ref() == Some(&m.file)
+                    file.proxy || crate::stabilize::FileIdentity::of(&path).ok().as_ref() == Some(&m.file)
                 };
                 let motion = motion.filter(same).ok_or(crate::stabilize::MISSING)?;
                 let all = crate::stabilize::transforms(&motion, &s.settings, file.size.0, file.size.1);

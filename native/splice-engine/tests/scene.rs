@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use splice_engine::plan::Strictness;
-use splice_engine::scene::{AWAY, GONE, UNKNOWN};
+use splice_engine::scene::{AWAY, BENT, FOLDED, GONE, UNKNOWN, folded, footage_maps, lost, rests};
+use splice_engine::stabilize::{self, Motion, Store};
 use splice_engine::{Engine, EngineOptions, track};
 use splice_model::camera::{Camera, Path, Placed, Point, Points, Shot};
 use splice_model::edit::Ids;
@@ -334,7 +335,190 @@ fn pinned_corners_are_where_they_were_put() {
     change(&mut placed, "t", |c| c.placed = Some(stands()));
     let want = seen(&stands(), 17, WHOLE, &own);
     near(red(&mut e, &gpu, &placed, 5, 1, Strictness::Export).0, want, "in a scene");
-    // Crossed corners show nothing.
-    change(&mut p, "t", |c| c.corner_pin = Some(Pin { x1: Some(150.0), ..pin }));
-    assert_eq!(red(&mut e, &gpu, &p, 5, 1, Strictness::Export).0[0], 0.0);
+    // Crossed corners show nothing, and it is said, with when that is.
+    assert_eq!(folded(&keyed, keyed.clip("t").unwrap()), []);
+    change(&mut p, "t", |c| c.corner_pin = Some(Pin { x1: Some(150.0), ..pin.clone() }));
+    let (got, said) = red(&mut e, &gpu, &p, 5, 1, Strictness::Export);
+    assert!(got[0] == 0.0 && said == [FOLDED], "{got:?} {said:?}");
+    assert_eq!(folded(&p, p.clip("t").unwrap()), [(Time::ZERO, Time::from_secs(2))]);
+    // Two good places with a crossing between them: the first corner goes past the third and back.
+    let path = |c: &mut Clip| {
+        let list =
+            |v: [f64; 3]| json!([0, 1, 2].map(|i| json!({"time": Time::from_secs_f64(i as f64 * 0.5), "value": v[i]})));
+        let all = json!({"pin.x1": list([0.0, 150.0, 0.0]), "pin.y1": list([0.0, 150.0, 0.0])});
+        (c.corner_pin, c.keyframes) = (None, Some(serde_json::from_value(all).unwrap()));
+    };
+    change(&mut p, "t", path);
+    let all = folded(&p, p.clip("t").unwrap());
+    let empty: Vec<bool> = (0..24).map(|f| red(&mut e, &gpu, &p, f, 4, Strictness::Monitor).1 == [FOLDED]).collect();
+    let n = |t: Time| (t.as_secs_f64() * 24.0).round() as usize;
+    assert_eq!(all.len(), 1, "{all:?}");
+    let want: Vec<bool> = (0..24).map(|f| (n(all[0].0)..n(all[0].1)).contains(&f)).collect();
+    assert_eq!(empty, want, "{all:?}");
+    assert!(!empty[0] && empty[12] && !empty[23]);
+}
+
+/// Where the footage is, asked of the project and not of a frame that was drawn: the same as where a
+/// small thing is drawn, however the footage is shown.
+#[test]
+fn where_the_footage_is_needs_no_frame_drawn() {
+    let Some(gpu) = common::gpu() else { return };
+    let set = Set::new("scene-asked");
+    let store = Store::new(set.dir.join("store"));
+    let id = "0123456789abcdef0123456789abcdef";
+    let shake = |i: usize| if i % 2 == 1 { [9.0, -6.0, 0.02] } else { [-8.0, 5.0, -0.02] };
+    let motion = Motion {
+        version: stabilize::VERSION,
+        file: stabilize::FileIdentity::of(&set.film).unwrap(),
+        width: FILM.0 as u32,
+        height: FILM.1 as u32,
+        first: 0,
+        source: [0.0, FRAMES as f64 / 24.0],
+        offset: 0.0,
+        steps: (0..FRAMES).map(|i| if i == 0 { [0.0; 3] } else { shake(i) }).collect(),
+        tripod: vec![[0.0; 3]; FRAMES],
+        shake: 1.0,
+    };
+    store.save(id, &motion).unwrap();
+    let options = EngineOptions { stabilize_store: Some(set.dir.join("store")), ..Default::default() };
+    let mut e = Engine::new(&gpu, options);
+    let find = |m: &splice_model::schema::Media| m.path.as_ref().map(PathBuf::from);
+    let dot = Placed { position: [0.3, 0.2, 7.0], rotation: [0.0; 3], size: 0.6, anchor: [0.5; 2], ..stands() };
+    let key = |a: f64, b: f64| json!([{"time": 0, "value": a}, {"time": 2, "value": b}]);
+    for (what, own) in [
+        ("as it is", json!({})),
+        (
+            "keyframed",
+            json!({"keyframes": {"scale": key(60.0, 90.0), "x": key(-10.0, 15.0), "rotation": key(0.0, 20.0)}}),
+        ),
+        ("scaled", json!({"transform": {"scale": 60, "x": 10, "y": -5}})),
+        ("mirrored", json!({"finish": {"flip": {"horizontal": true}}, "transform": {"scale": 80, "x": 8}})),
+        ("stabilised", json!({"effects": {"stabilize": {"analysis": id, "smoothing": 12, "zoom": 15}}})),
+        ("backwards", json!({"reverse": true})),
+    ] {
+        let p = set.project(own, dot.clone());
+        for frame in [5i64, 40] {
+            let film = if what == "backwards" { 59 - frame } else { 12 + frame } as usize;
+            let ([u, v], _) = shot(film).sees(dot.position, BEND, FILM.0 / FILM.1).unwrap();
+            let mut files = splice_engine::follow::Files::new(&find, Some(store.clone()));
+            let (on, off) = footage_maps(&p, "c", p.frame_rate.frames(frame), &mut files).unwrap();
+            let at = on([u, v]);
+            let drawn = red(&mut e, &gpu, &p, frame, 1, Strictness::Export).0;
+            println!("{what} {frame}: {:.2} {:.2}, drawn {drawn:.2?}", at[0] * W, at[1] * H);
+            assert!((at[0] * W - drawn[1]).abs() < 0.4 && (at[1] * H - drawn[2]).abs() < 0.4, "{what} {frame}");
+            let back = off(at);
+            assert!((back[0] - u).abs() < 1e-6 && (back[1] - v).abs() < 1e-6, "{what}: {back:?}");
+        }
+    }
+    // Where a clip lies by itself: what it is placed at does not matter.
+    let mut p = set.project(json!({}), stands());
+    let t = json!({"x": 10, "y": -5, "scale": 50});
+    change(&mut p, "t", |c| c.transform = Some(serde_json::from_value(t).unwrap()));
+    let mut files = splice_engine::follow::Files::new(&find, None);
+    let [middle, foot] = rests(&p, "t", Time::from_secs(9), &mut files).unwrap();
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9;
+    assert!(near(middle, [0.6, 0.45]) && near(foot, [0.6, 0.7]), "{middle:?} {foot:?}");
+}
+
+#[test]
+fn it_goes_along_when_its_footage_is_pushed_away() {
+    let Some(gpu) = common::gpu() else { return };
+    let set = Set::new("scene-pushed");
+    let small = Placed { position: [1.2, 1.4, 7.0], size: 3.0, ..stands() };
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    for (motion, by) in [("push", 160.0), ("wipe", 0.0)] {
+        let mut v: Value =
+            serde_json::from_str(&splice_model::migrate::save_native(&set.project(json!({}), small.clone()))).unwrap();
+        let next = json!({"id": "n", "mediaId": "m", "type": "video", "track": 1, "start": Time::from_secs(2),
+            "duration": Time::from_secs(1), "in": Time::from_secs(1), "transition": "wipe",
+            "transitionDuration": Time::from_secs(1), "transitionBefore": Time::from_secs_f64(0.5).unwrap(),
+            "transitionStyle": {"motion": motion, "direction": "right"}});
+        v["clips"].as_array_mut().unwrap().push(next);
+        let p = splice_model::migrate::open_any(&v.to_string()).expect("opens").project;
+        let want = truth(&small, 54, (1.0, [by, 0.0], false));
+        near(red(&mut e, &gpu, &p, 42, 1, Strictness::Export).0, want, motion);
+        let half = red(&mut e, &gpu, &p, 42, 2, Strictness::Monitor).0;
+        assert!((half[1] - want[1]).hypot(half[2] - want[2]) < 0.3, "{motion}, half size: {half:?}");
+    }
+}
+
+#[test]
+fn footage_that_is_pinned_is_said_and_another_copy_is_taken() {
+    let Some(gpu) = common::gpu() else { return };
+    let set = Set::new("scene-copies");
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    // A large copy at the back and a small one above it.
+    let mut v: Value =
+        serde_json::from_str(&splice_model::migrate::save_native(&set.project(json!({}), stands()))).unwrap();
+    let mut above = v["clips"][0].clone();
+    (above["id"], above["track"]) = (json!("d"), json!(2));
+    above["transform"] = json!({"scale": 60, "x": 10, "y": -5});
+    v["clips"][1]["track"] = json!(3);
+    v["clips"].as_array_mut().unwrap().push(above);
+    let p = splice_model::migrate::open_any(&v.to_string()).expect("opens").project;
+    let (small, monitor) = (truth(&stands(), 32, (0.6, [64.0, -18.0], false)), Strictness::Monitor);
+    near(red(&mut e, &gpu, &p, 20, 1, monitor).0, small, "on the one above");
+    let mut off = p.clone();
+    change(&mut off, "d", |c| c.enabled = Some(false));
+    near(red(&mut e, &gpu, &off, 20, 1, monitor).0, truth(&stands(), 32, WHOLE), "on the one below");
+    // An old file with a pin on the footage.
+    let pin = splice_model::pin::Pin { x1: Some(5.0), ..Default::default() };
+    let mut pinned = p.clone();
+    change(&mut pinned, "d", |c| c.corner_pin = Some(pin.clone()));
+    let (got, said) = red(&mut e, &gpu, &pinned, 20, 1, monitor);
+    near(got, truth(&stands(), 32, WHOLE), "not on the pinned one");
+    assert!(said.is_empty() && lost(&pinned, pinned.clip("t").unwrap()).is_none(), "{said:?}");
+    change(&mut pinned, "c", |c| c.corner_pin = Some(pin));
+    assert_eq!(red(&mut e, &gpu, &pinned, 20, 1, monitor).1, [BENT]);
+    assert_eq!(lost(&pinned, pinned.clip("t").unwrap()), Some(BENT));
+}
+
+/// A title that is seen eight times as large: as sharp by its corners, or near in a scene, as by its
+/// own size.
+#[test]
+fn a_title_seen_large_is_sharp() {
+    use splice_engine::fonts;
+    let Some(gpu) = common::gpu() else { return };
+    let own = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fonts");
+    fonts::use_fonts(fonts::Fonts::under(vec![own]));
+    fonts::fonts().wait(std::time::Duration::from_secs(60)).unwrap();
+    let set = Set::new("scene-title");
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let title = |own: Value, placed: Option<Placed>| {
+        let mut v: Value =
+            serde_json::from_str(&splice_model::migrate::save_native(&set.project(json!({}), stands()))).unwrap();
+        let mut t = json!({"id": "t", "type": "title", "track": 2, "start": Time::ZERO, "duration": Time::from_secs(2),
+            "in": Time::ZERO, "title": "HI", "titleStyle": {"size": 6, "x": 50, "y": 50, "align": "center"}});
+        t.as_object_mut().unwrap().extend(own.as_object().unwrap().clone());
+        v["clips"][1] = t;
+        let mut p = splice_model::migrate::open_any(&v.to_string()).expect("opens").project;
+        change(&mut p, "t", |c| c.placed = placed);
+        p
+    };
+    // Straight before the first camera, 5 away, with a lens of 0.9 picture heights.
+    let before = |size: f64| {
+        let s = shot(12);
+        let to = transposed(&s.turn);
+        let at = splice_model::space::apply(&to, [0.0, 0.0, 5.0]);
+        Placed {
+            position: splice_model::space::add(s.at, at),
+            rotation: splice_model::space::rotation_of(&to),
+            size,
+            anchor: [0.5; 2],
+            ..stands()
+        }
+    };
+    let mut steep = |p: &Project| {
+        let (tex, ..) = e.render_frame(&gpu, p, 0, W as u32, H as u32, Strictness::Monitor).unwrap();
+        let px = splice_render::read_texture(&gpu, &tex).unwrap().2;
+        let row = |i: usize| (px[4 * i] - px[4 * i + 4]).abs();
+        (0..px.len() / 4 - 1).filter(|i| i % W as usize != W as usize - 1).map(row).fold(0.0f32, f32::max)
+    };
+    let pin = json!({"x1": -350, "y1": -350, "x2": 350, "y2": -350, "x3": 350, "y3": 350, "x4": -350, "y4": 350});
+    let own = steep(&title(json!({"transform": {"scale": 799}}), None));
+    let pinned = steep(&title(json!({"cornerPin": pin}), None));
+    let placed = steep(&title(json!({}), Some(before(5.0 / 0.9 * 16.0 / 9.0 * 8.0))));
+    let plain = steep(&title(json!({}), None));
+    println!("steepest edge: its own size {own:.3}, pinned {pinned:.3}, placed {placed:.3}; small {plain:.3}");
+    assert!(own > 0.3 && pinned > 0.85 * own && placed > 0.75 * own);
 }

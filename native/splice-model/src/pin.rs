@@ -13,13 +13,18 @@ use serde_json::Value;
 use serde_with::skip_serializing_none;
 
 use crate::js::{self, array, finite, get, has, plain_object};
-use crate::schema::Extra;
+use crate::schema::{Clip, Extra, Keyframe};
 use crate::space::{M3, inverse, product};
+use crate::time::Time;
 
 /// What its keyframes' names begin with.
 pub const PREFIX: &str = "pin.";
 /// Its numbers: across and down for each corner.
 pub const FIELDS: [&str; 8] = ["x1", "y1", "x2", "y2", "x3", "y3", "x4", "y4"];
+/// The keyframes that say where the surface was found that the corners go along with: 1 from there on,
+/// 0 where it was not ([`stills`]), a half where the user put them. There are none if nothing was followed.
+pub const FOUND: &str = "pin.found";
+const BY_HAND: f64 = 0.5;
 /// How far a corner may be moved, percent.
 pub const MOST: f64 = 1000.0;
 /// Keyframes of one of its numbers, at most: a tracked surface has one for each frame.
@@ -86,6 +91,139 @@ pub fn parse_key(name: &str) -> Option<&'static str> {
     FIELDS.into_iter().find(|f| *f == field)
 }
 
+/// Whether a clip's corners have keyframes.
+pub fn keyed(c: &Clip) -> bool {
+    c.keyframes.as_ref().is_some_and(|k| k.iter().any(|(n, l)| parse_key(n).is_some() && !l.is_empty()))
+}
+
+/// Whether the corners of a clip are moved at all, and that is on.
+pub fn is_on(c: &Clip) -> bool {
+    let own = c.corner_pin.as_ref();
+    own.is_none_or(|p| p.enabled != Some(false)) && (own.is_some_and(|p| p.values() != [0.0; 8]) || keyed(c))
+}
+
+/// The stretches of a clip's own time by whether the surface was found that its corners go along with:
+/// from, to, and what [`FOUND`] says. (What a clip was made longer by at its beginning comes before the
+/// first of them: nothing was found there.)
+fn stretches(c: &Clip) -> Vec<(Time, Time, f64)> {
+    let list = c.keyframes.as_ref().and_then(|k| k.get(FOUND)).map(Vec::as_slice).unwrap_or(&[]);
+    let Some(first) = list.first() else { return Vec::new() };
+    let to = |i: usize| list.get(i + 1).map_or(c.duration, |n| n.time.min(c.duration));
+    let front = (Time::ZERO, first.time.min(c.duration), if first.value > 0.75 { 0.0 } else { first.value });
+    let own = list.iter().enumerate().map(|(i, k)| (k.time.max(Time::ZERO), to(i), k.value));
+    std::iter::once(front).chain(own).filter(|s| s.0 < s.1).collect()
+}
+
+/// [`FOUND`]'s keyframes for a part of a clip, from its `from` up to `to`: at the end of what was found
+/// one says so, for when the clip is made longer again. (Its corners' keyframes are cut there too.)
+pub(crate) fn found_window(list: &[Keyframe], from: Time, to: Time) -> Vec<Keyframe> {
+    let mut out: Vec<Keyframe> = Vec::new();
+    for k in list.iter().filter(|k| k.time < to) {
+        let time = (k.time - from).max(Time::ZERO);
+        if time == Time::ZERO {
+            out.clear();
+        }
+        out.push(Keyframe { time, ..k.clone() });
+    }
+    let end = out.last().filter(|k| k.value > 0.75).map(|k| Keyframe { time: to - from, value: 0.0, ..k.clone() });
+    out.extend(end);
+    out
+}
+
+/// The times of a clip's corners' keyframes.
+fn times(c: &Clip) -> impl Iterator<Item = Time> + '_ {
+    let own = c.keyframes.iter().flatten().filter(|(n, _)| parse_key(n).is_some());
+    own.flat_map(|(_, l)| l.iter().map(|k| k.time))
+}
+
+/// When corners that go along with a surface stand still, as it was not found there: from and to, in the
+/// clip's own time. (Where the user gave them keyframes since, [`by_hand`], they do not.) `frame`: how
+/// long one is.
+pub fn stills(c: &Clip, frame: Time) -> Vec<(Time, Time)> {
+    if !is_on(c) {
+        return Vec::new();
+    }
+    let mut out: Vec<(Time, Time)> = Vec::new();
+    for (from, to, _) in stretches(c).into_iter().filter(|s| s.2 < 0.25) {
+        match out.last_mut() {
+            Some(l) if l.1 >= from => l.1 = l.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    // (A clip need not begin and end on a frame.)
+    out.retain(|s| (s.1 - s.0).as_secs_f64() > 0.9 * frame.as_secs_f64());
+    out
+}
+
+/// The user put the corners somewhere at clip-local `local`: in that stretch they are as wanted.
+pub fn by_hand(c: &mut Clip, local: Time) {
+    let Some(found) = c.keyframes.as_mut().and_then(|k| k.get_mut(FOUND)) else { return };
+    let Some(i) = found.iter().rposition(|k| k.time <= local) else {
+        // (Before all of it: the clip was made longer there.)
+        let first = found.first().filter(|k| k.value > 0.75).cloned();
+        found.splice(0..0, first.map(|k| Keyframe { time: Time::ZERO, value: BY_HAND, ..k }));
+        return;
+    };
+    if let Some(k) = found.get_mut(i).filter(|k| k.value < 0.25) {
+        k.value = BY_HAND;
+    }
+}
+
+/// Gives a clip's corners `keys`, which make them go along with a surface that was found from `from` up to
+/// `to` (its own time), but for these `gaps`. Its other keyframes stay; how many times with one there were between the two, but
+/// for `at`, is what comes back.
+pub fn go_along(
+    c: &mut Clip,
+    keys: Vec<(String, Vec<Keyframe>)>,
+    (from, to): (Time, Time),
+    gaps: &[(Time, Time)],
+    at: Time,
+    frame: Time,
+) -> usize {
+    let near = |a: Time, b: Time| (a - b).as_secs_f64().abs() < 0.5 * frame.as_secs_f64();
+    let within = |t: Time| (from <= t || near(from, t)) && t < to && !near(to, t);
+    let mut old: Vec<Time> = times(c).filter(|t| within(*t) && !near(*t, at)).collect();
+    old.sort_unstable();
+    old.dedup();
+    let mut all = stretches(c);
+    if all.is_empty() {
+        let hand = |a: Time, b: Time| if times(c).any(|t| a <= t && t < b && !within(t)) { BY_HAND } else { 0.0 };
+        all = vec![(Time::ZERO, from, hand(Time::ZERO, from)), (to, c.duration.max(to), hand(to, Time::MAX))];
+    }
+    let mut next: Vec<(Time, f64)> = Vec::new();
+    let before = all.iter().filter(|s| s.0 < from && !near(s.0, from)).map(|s| (s.0, s.2));
+    let after = all.iter().filter(|s| s.1 > to && !near(s.1, to)).map(|s| (s.0.max(to), s.2));
+    let gaps = gaps.iter().flat_map(|g| [(g.0, 0.0), (g.1, 1.0)]);
+    for (time, value) in before.chain([(from, 1.0)]).chain(gaps).chain(after) {
+        if next.last().is_none_or(|l| l.1 != value) {
+            next.push((time, value));
+        }
+    }
+    next[0].0 = Time::ZERO;
+    // (Where a clip that is made longer will show more than was followed.)
+    if next.last().is_some_and(|l| l.1 == 1.0) {
+        next.push((to, 0.0));
+    }
+    let hold = |(time, value): (Time, f64)| Keyframe {
+        time,
+        value,
+        interp: Some("hold".into()),
+        in_handle: None,
+        out_handle: None,
+        ease: None,
+        extra: Default::default(),
+    };
+    let map = c.keyframes.get_or_insert_with(Default::default);
+    for (name, list) in keys {
+        let own = map.entry(name).or_default();
+        own.retain(|k| !within(k.time));
+        own.extend(list);
+        own.sort_by_key(|k| k.time);
+    }
+    map.insert(FOUND.into(), next.into_iter().map(hold).collect());
+    old.len()
+}
+
 /// The corners of a picture that nothing moves, fractions of it.
 pub const CORNERS: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
 
@@ -138,15 +276,21 @@ pub(crate) fn validate(pin: Option<&Value>, keyframes: Option<&Value>) -> Result
     }
     let Some(object) = plain_object(keyframes) else { return Ok(()) };
     for (name, points) in object.iter().filter(|(n, _)| n.starts_with(PREFIX)) {
-        if parse_key(name).is_none() {
+        let most = if name == FOUND { 1.0 } else { MOST };
+        if parse_key(name).is_none() && name != FOUND {
             return bad(&format!("keyframes of {}", name.chars().take(40).collect::<String>()));
         }
         let list = array(Some(points)).map(Vec::as_slice).unwrap_or(&[]);
         if list.len() > MAX_KEYS {
             return bad(&format!("{name} has at most {MAX_KEYS} keyframes"));
         }
-        if !list.iter().all(|p| finite(get(p, "value")).is_some_and(|v| v.abs() <= MOST)) {
-            return bad(&format!("keyframes of {name} are -{MOST} to {MOST} percent"));
+        if !list.iter().all(|p| {
+            finite(get(p, "value")).is_some_and(|v| (if name == FOUND { 0.0 } else { -most }..=most).contains(&v))
+        }) {
+            return bad(&format!(
+                "keyframes of {name} are at most {most}, from {}",
+                if name == FOUND { 0.0 } else { -most }
+            ));
         }
     }
     Ok(())

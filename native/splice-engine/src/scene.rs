@@ -6,14 +6,16 @@
 //! The sheet is the frame: a clip's position, size, rotation, crop, masks and effects are done on it
 //! as ever, and then all of it is seen in perspective ([`splice_render::Through`]).
 
-use splice_model::camera::{Placed, Shot, footage, through_lens};
-use splice_model::schema::Clip;
+use std::sync::Arc;
+
+use splice_model::camera::{Camera, Placed, Shot, bent, footage_of, moments, pieces, through_lens};
+use splice_model::schema::{Clip, ClipKind, Media};
 use splice_model::space::{M3, apply, product};
 use splice_model::{ClipId, MediaId, Project, Time};
 use splice_render::looks::Lens;
 use splice_render::{Affine, Bent, Rect, Through};
 
-use crate::follow::{FollowPlan, Footage};
+use crate::follow::{Files, FollowPlan, Footage};
 use crate::plan::{self, Pick, TransformValues};
 use crate::track::Shown;
 
@@ -26,6 +28,12 @@ pub const AWAY: &str = "the clip whose scene this stands in is not on the timeli
 /// The same, where the camera was not tracked.
 pub const UNKNOWN: &str = "the camera of the scene this stands in was not tracked at this time: it stands still here. \
     Track the whole clip";
+/// Why it is beside its place: an older file can say so, no edit does.
+pub const BENT: &str = "the clip whose scene this stands in has its corners pinned or stands in a scene itself: this \
+    does not go along with that";
+/// Why a clip with pinned corners is not seen.
+pub const FOLDED: &str = "its corners cross each other, fold over or lie in a line at this time: it shows nothing, and \
+    what it covers is seen. Move its corners";
 
 /// How a clip of a file lies on the frame, at one of its frames.
 #[derive(Clone, Debug, PartialEq)]
@@ -57,6 +65,8 @@ pub struct ScenePlan {
     pub placed: Placed,
     /// Where it is seen, once the renderer knows the footage's picture.
     pub now: Seen,
+    /// How far a push or a slide has moved the footage, in frames.
+    pub shift: [f64; 2],
 }
 
 /// Where a sheet is seen.
@@ -71,50 +81,173 @@ pub enum Seen {
     At(M3, Option<Bent>),
 }
 
-/// The scene `placed` names at timeline `time`, and what is to be said of it.
-pub(crate) fn plan(p: &Project, placed: &Placed, time: Time) -> (Option<ScenePlan>, Option<&'static str>) {
+/// The clip whose scene it is at a time, and where that is in its file.
+struct Whose<'a> {
+    clip: &'a Arc<Clip>,
+    camera: &'a Camera,
+    shown: Shown,
+    media: &'a Media,
+    /// The timeline frame it is asked for, and the time of its file then ([`Shown::source`]).
+    at: i64,
+    time: (Time, bool),
+}
+
+/// The scene of the camera that `pieces` have at timeline `time`, and what is to be said of that; or that
+/// it is gone.
+fn whose<'a>(
+    p: &'a Project,
+    pieces: &[&'a Arc<Clip>],
+    time: Time,
+) -> Result<(Whose<'a>, Option<&'static str>), &'static str> {
     let frame = p.frame_rate.frame_round(time);
-    let Some(c) = footage(p, &placed.camera, p.frame_rate.frames(frame)) else { return (None, Some(GONE)) };
-    let (Some(camera), Ok((shown, media))) = (&c.camera, Shown::of(p, &c.id)) else { return (None, Some(GONE)) };
+    let clip = footage_of(p, pieces, p.frame_rate.frames(frame)).ok_or(GONE)?;
+    let (Some(camera), Ok((shown, media))) = (&clip.camera, Shown::of(p, &clip.id)) else { return Err(GONE) };
     let (first, stop) = shown.frames;
     let at = frame.clamp(first, (stop - 1).max(first));
-    let (time, before) = shown.source(at);
+    let time = shown.source(at);
     let says = if at != frame {
         Some(AWAY)
-    } else if !camera.knows(time) {
+    } else if !camera.knows(time.0) {
         Some(UNKNOWN)
     } else {
-        None
+        bent(clip).then_some(BENT)
+    };
+    Ok((Whose { clip, camera, shown, media, at, time }, says))
+}
+
+/// The scene `placed` names at timeline `time`, and what is to be said of it.
+pub(crate) fn plan(p: &Project, placed: &Placed, time: Time) -> (Option<ScenePlan>, Option<&'static str>) {
+    let (w, says) = match whose(p, &pieces(p, &placed.camera), time) {
+        Ok(found) => found,
+        Err(why) => return (None, Some(why)),
     };
     let plan = ScenePlan {
-        under: Under::of(p, c, &shown, &media.id, at),
-        file: camera.file.clone(),
-        shot: *camera.shot(time, before),
-        bend: camera.bend,
-        aspect: camera.aspect,
+        under: Under::of(p, w.clip, &w.shown, &w.media.id, w.at),
+        file: w.camera.file.clone(),
+        shot: *w.camera.shot(w.time.0, w.time.1),
+        bend: w.camera.bend,
+        aspect: w.camera.aspect,
         placed: placed.clone(),
         now: Seen::Flat,
+        shift: [0.0; 2],
     };
     (Some(plan), says)
 }
 
 /// What is to be said of clip `c`'s place in a scene, over all the time it is on the timeline: the
-/// first of [`GONE`], [`AWAY`] and [`UNKNOWN`] that is so at one of its frames.
+/// first of [`GONE`], [`BENT`], [`AWAY`] and [`UNKNOWN`] that is so at one of its frames.
 pub fn lost(p: &Project, c: &Clip) -> Option<&'static str> {
-    let placed = c.placed.as_ref()?;
+    lost_within(p, c, (Time::ZERO, Time::MAX))
+}
+
+/// The same for what is shown of it from one time of the timeline up to another.
+pub fn lost_within(p: &Project, c: &Clip, (from, to): (Time, Time)) -> Option<&'static str> {
+    let pieces = pieces(p, &c.placed.as_ref()?.camera);
     let last = p.frame_rate.frame();
-    // (That changes only where a clip with this camera begins or ends.)
-    let ends = p.clips.iter().filter(|f| f.camera.as_ref().is_some_and(|k| k.id == placed.camera));
-    let ends = ends.flat_map(|f| [f.start - last, f.start, f.end() - last, f.end()]);
-    let ends = ends.filter(|t| *t > c.start && *t < c.end());
-    let at: Vec<_> = [c.start, c.end() - last].into_iter().chain(ends).collect();
-    let says: Vec<_> = at.into_iter().filter_map(|t| plan(p, placed, t).1).collect();
-    [GONE, AWAY, UNKNOWN].into_iter().find(|w| says.contains(w))
+    let (from, to) = (from.max(c.start), to.min(c.end()));
+    if from >= to {
+        return None;
+    }
+    // (What a camera knows is one stretch: known at both ends, it is known between them.)
+    let ends = [from, (to - last).max(from)];
+    let inside = moments(p, c, &pieces).into_iter().filter(|t| ends[0] < *t && *t < ends[1]);
+    let says = |t| whose(p, &pieces, t).map_or_else(Some, |w| w.1);
+    let all: Vec<_> = ends.into_iter().chain(inside).filter_map(says).collect();
+    [GONE, BENT, AWAY, UNKNOWN].into_iter().find(|w| all.contains(w))
+}
+
+/// When clip `c`'s corners give no picture ([`FOLDED`]): from and to, in its own time.
+pub fn folded(p: &Project, c: &Clip) -> Vec<(Time, Time)> {
+    use splice_model::edit::curves::{Point, curve_value_ordered, ordered};
+    use splice_model::pin::{self, FIELDS};
+    if c.kind == ClipKind::Audio || !pin::is_on(c) {
+        return Vec::new();
+    }
+    let still = c.corner_pin.as_ref().map(|p| p.values()).unwrap_or_default();
+    let keys: [Vec<Point>; 8] = FIELDS.map(|f| {
+        let list = c.keyframes.as_ref().and_then(|k| k.get(&pin::key(f)));
+        ordered(&list.into_iter().flatten().map(Point::of).collect::<Vec<_>>())
+    });
+    let rate = p.frame_rate;
+    let (first, stop) = (rate.frame_ceil(c.start), rate.frame_ceil(c.end()));
+    let moves = keys.iter().any(|k| !k.is_empty());
+    let mut next = [0usize; 8];
+    let mut out: Vec<(Time, Time)> = Vec::new();
+    // (There can be a keyframe for each frame: each curve is gone along once.)
+    for frame in first..stop {
+        let local = rate.frames(frame) - c.start;
+        let t = local.as_secs_f64();
+        let values: [f64; 8] = std::array::from_fn(|i| {
+            let (k, n) = (&keys[i], &mut next[i]);
+            while *n + 1 < k.len() && k[*n + 1].time <= t {
+                *n += 1;
+            }
+            curve_value_ordered(&k[*n..k.len().min(*n + 2)], t, still[i])
+        });
+        let gives = pin::onto(&pin::corners(&values)).is_some();
+        let end = if moves { local + rate.frame() } else { c.duration };
+        match out.last_mut() {
+            _ if gives => {}
+            Some(l) if l.1 == local => l.1 = end,
+            _ => out.push((local, end)),
+        }
+        if !moves {
+            break;
+        }
+    }
+    out
+}
+
+/// Fractions of a clip's picture, as the camera took it, to the frame's, and back.
+pub type Maps = (Box<dyn Fn([f64; 2]) -> [f64; 2]>, Box<dyn Fn([f64; 2]) -> [f64; 2]>);
+
+/// How the picture of `u` lies on the frame, worked out from the project and the file.
+pub(crate) fn maps(p: &Project, u: &Under, files: &mut Files<'_>) -> Result<Maps, String> {
+    let seen = files.seen(p, &u.footage(""), "")?;
+    let t = files.taken(p, &u.transform, u.follow.as_deref())?;
+    let (w, h) = (p.width, p.height);
+    let (fw, fh) = (f64::from(w.max(1)), f64::from(h.max(1)));
+    let on = u.on_frame(&seen, &t, (w, h));
+    let off = u.off_frame(&seen, &t, (w, h)).ok_or("The clip below is too small there.")?;
+    let on = move |q| {
+        let [x, y] = on(q);
+        [x / fw, y / fh]
+    };
+    Ok((Box::new(on), Box::new(move |[x, y]| off([x * fw, y * fh]))))
+}
+
+/// The same for clip `id` at timeline `time`, or at the clip's nearest to it: for what is asked of
+/// another time than the monitor shows.
+pub fn footage_maps(p: &Project, id: &str, time: Time, files: &mut Files<'_>) -> Result<Maps, String> {
+    let c = p.clip(id).ok_or("That clip is gone.")?;
+    let (shown, media) = Shown::of(p, &c.id)?;
+    let (first, stop) = shown.frames;
+    let frame = p.frame_rate.frame_round(time).clamp(first, (stop - 1).max(first));
+    maps(p, &Under::of(p, c, &shown, &media.id, frame), files)
+}
+
+/// Where a clip is on the frame while it lies flat and follows nothing, at timeline `time` or at its
+/// nearest to that: the middle of its picture (a title's letters), and of its lower edge, fractions.
+pub fn rests(p: &Project, id: &str, time: Time, files: &mut Files<'_>) -> Result<[[f64; 2]; 2], String> {
+    let c = p.clip(id).ok_or("That clip is gone.")?;
+    let rate = p.frame_rate;
+    if c.kind == ClipKind::Title {
+        return Ok(letters(p, id, time).unwrap_or([[0.5; 2]; 2]));
+    }
+    let first = rate.frame_ceil(c.start);
+    let frame = rate.frame_round(time).clamp(first, (rate.frame_ceil(c.end()) - 1).max(first));
+    let t = plan::transform_at(c, (rate.frames(frame) - c.start).as_secs_f64());
+    let flat = crate::pin::flat(p, c, &t, false, files)?;
+    let on = |v: f64| {
+        let (x, y) = flat.apply(0.5, v);
+        [x / f64::from(p.width.max(1)), y / f64::from(p.height.max(1))]
+    };
+    Ok([on(0.5), on(1.0)])
 }
 
 impl Under {
     /// Clip `c` (it is `shown`, a file that is `media`'s) at a timeline frame it has.
-    pub(crate) fn of(p: &Project, c: &std::sync::Arc<Clip>, shown: &Shown, media: &MediaId, frame: i64) -> Under {
+    pub(crate) fn of(p: &Project, c: &Arc<Clip>, shown: &Shown, media: &MediaId, frame: i64) -> Under {
         let (time, before) = shown.source(frame);
         let step = p.frame_rate.frame().as_secs_f64();
         let local = (p.frame_rate.frames(frame) - c.start).as_secs_f64();
@@ -265,7 +398,11 @@ pub fn letters(p: &Project, clip: &str, time: Time) -> Option<[[f64; 2]; 2]> {
     let l = plan.layers().find(|l| l.clip == c.id)?;
     let (w, h) = (p.width, p.height);
     let [x0, y0, x1, y1] = match &l.content {
-        Content::Title(t) => crate::title::render_plan(t, w, h, std::time::Duration::ZERO)?.ink,
+        // (Finely, so that it is so for whatever size it is drawn at.)
+        Content::Title(t) => {
+            let fine = plan::TitlePlan { detail: 4, ..(**t).clone() };
+            crate::title::render_plan(&fine, w, h, std::time::Duration::ZERO)?.ink
+        }
         Content::Roll(..) => [0.0, 0.0, f64::from(w), f64::from(h)],
         _ => return None,
     };

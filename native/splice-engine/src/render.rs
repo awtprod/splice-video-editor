@@ -1540,7 +1540,32 @@ impl Engine {
     /// The scene a layer stands in, as its flat frame is seen on the output.
     fn scene_of(&self, plan: &FramePlan, l: &LayerPlan, ow: u32, oh: u32) -> Option<splice_render::Through> {
         let (w, h) = (plan.width, plan.height);
-        l.scene.as_ref()?.now.through((w, h), &output_map(w, h, ow, oh))
+        let (s, out) = (l.scene.as_ref()?, output_map(w, h, ow, oh));
+        let through = s.now.through((w, h), &out)?;
+        Some(if s.shift == [0.0; 2] {
+            through
+        } else {
+            crate::scene::then(&through, &crate::sweep::moved(s.shift, (w, h), &out))
+        })
+    }
+
+    /// How finely the text of a title is to be drawn: finer than its own size asks for where it is seen
+    /// larger, in a scene or by its corners. (In the same steps, and no finer than those go.)
+    fn detail(&self, plan: &FramePlan, l: &LayerPlan, own: u8) -> u8 {
+        let (w, h) = (plan.width, plan.height);
+        let placed = title_affine(w, h, &l.transform);
+        let mut through = self.scene_of(plan, l, w, h);
+        if let Some(pin) = &l.pin {
+            let lies = splice_render::Affine::scale(f64::from(w), f64::from(h)).then(placed);
+            through = Some(crate::scene::pinned(through, pin, &lies, 0.0));
+        }
+        let Some(through) = through else { return own };
+        let large = through.grows((w, h)) * (placed.a * placed.e - placed.b * placed.d).abs().sqrt();
+        own.max(match large {
+            s if s > 2.02 => 4,
+            s if s > 1.02 => 2,
+            _ => 1,
+        })
     }
 
     /// Where a layer lies flat on the output, from the fractions of its picture as it is seen (a
@@ -2157,6 +2182,10 @@ impl Engine {
             // The matte is of the frame, black where there is no text.
             Arc::make_mut(&mut title).framed = true;
         }
+        let detail = self.detail(plan, layer, title.detail);
+        if detail != title.detail {
+            Arc::make_mut(&mut title).detail = detail;
+        }
         let key = format!("{title:?}|{}x{}", plan.width, plan.height);
         let frame = self.frame.get();
         if !self.titles.kept.contains_key(&key) {
@@ -2217,6 +2246,10 @@ impl Engine {
         let mut roll = roll.clone();
         if self.drawing == Strictness::Monitor && self.matte_view.as_ref() == Some(&layer.clip) {
             Arc::make_mut(&mut roll).title.framed = true;
+        }
+        let detail = self.detail(plan, layer, roll.title.detail);
+        if detail != roll.title.detail {
+            Arc::make_mut(&mut roll).title.detail = detail;
         }
         let (w, h) = (plan.width, plan.height);
         let key = format!("{:?}|{:?}|{}|{:?}|{w}x{h}", roll.title, roll.toward, roll.gap, roll.head);

@@ -276,3 +276,193 @@ fn a_camera_that_only_turns_has_no_floor() {
     assert!(model::why_not(&p, p.clip("t").unwrap()).is_none());
     let _: &Project = &p;
 }
+
+/// The project of [`project`] as JSON, changed.
+fn changed(p: &ValidProject, change: impl FnOnce(&mut Value)) -> ValidProject {
+    let mut v: Value = serde_json::from_str(&splice_model::migrate::save_native(p)).unwrap();
+    change(&mut v);
+    ValidProject::check(open_any(&v.to_string()).unwrap().project).unwrap()
+}
+
+/// The clip with this id in a project's JSON.
+fn of<'a>(v: &'a mut Value, id: &str) -> &'a mut Value {
+    v["clips"].as_array_mut().unwrap().iter_mut().find(|c| c["id"] == id).unwrap()
+}
+
+#[test]
+fn of_two_copies_of_a_shot_the_one_that_is_seen_counts() {
+    // The shot again above, on tracks 3 and 4; "a" and "b" are on track 1.
+    let more = |v: &mut Value| {
+        for (id, track) in [("low", 3), ("high", 4)] {
+            let mut c = of(v, "a").clone();
+            (c["id"], c["track"]) = (json!(id), json!(track));
+            v["clips"].as_array_mut().unwrap().push(c);
+        }
+    };
+    let p = changed(&project(&camera(), None), more);
+    let who = |p: &Project, t: f64| footage(p, "cafe", at(t)).unwrap().id.to_string();
+    assert_eq!((who(&p, 0.5), who(&p, 1.5)), ("high".into(), "b".into()));
+    let off = changed(&p, |v| of(v, "high")["enabled"] = json!(false));
+    assert_eq!(who(&off, 0.5), "low");
+    let hidden = changed(&off, |v| {
+        v["trackState"] = json!({"video:3": {"hidden": true}});
+    });
+    assert_eq!(who(&hidden, 0.5), "a", "{:?}", hidden.track_state);
+    // A copy on a screen is not what others stand in.
+    let pinned = changed(&p, |v| of(v, "high")["cornerPin"] = json!({"x1": 9}));
+    assert_eq!(who(&pinned, 0.5), "low");
+}
+
+#[test]
+fn footage_with_something_in_its_scene_is_not_bent() {
+    let c = camera();
+    let placed = c.place(at(1.0), [0.5, 0.7], Stands::Faces, [0.5; 2]).unwrap();
+    let p = project(&c, Some(&placed));
+    let edit = |p: &ValidProject, id: &str, f: &dyn Fn(&mut splice_model::schema::Clip)| {
+        let mut next = p.to_project();
+        let i = next.clips.position(id).unwrap();
+        f(&mut next.clips.make_mut(i));
+        splice_model::edit::commit(p, next, CTX)
+    };
+    let pin = splice_model::pin::Pin { x1: Some(5.0), ..Default::default() };
+    let bend = |c: &mut splice_model::schema::Clip| c.corner_pin = Some(pin.clone());
+    let e = edit(&p, "b", &bend).unwrap_err();
+    assert!(e.message.contains("would not go along"), "{}", e.message);
+    // Switched off it bends nothing; nor does one on footage that nothing stands in.
+    let off = |c: &mut splice_model::schema::Clip| {
+        c.corner_pin = Some(splice_model::pin::Pin { enabled: Some(false), ..pin.clone() });
+    };
+    assert!(edit(&p, "b", &off).unwrap().is_some());
+    let free = project(&c, None);
+    let bent = edit(&free, "b", &bend).unwrap().unwrap();
+    let e = edit(&bent, "t", &|c| c.placed = Some(placed.clone())).unwrap_err();
+    assert!(e.message.contains("would not go along"), "{}", e.message);
+    // Footage in its own scene, or in another's that something stands in.
+    let e = edit(&p, "a", &|c| c.placed = Some(placed.clone())).unwrap_err();
+    assert!(e.message.contains("shows that scene itself"), "{}", e.message);
+    // What a file has already does not stop other edits.
+    let old = changed(&p, |v| of(v, "b")["cornerPin"] = json!({"x1": 5}));
+    assert!(edit(&old, "t", &|c| c.opacity = Some(50.0)).unwrap().is_some());
+}
+
+#[test]
+fn a_pin_is_pasted_with_its_keyframes() {
+    use splice_model::edit::attributes::{Attributes, paste_attributes};
+    use splice_model::edit::clipboard::copy_clips;
+    let key = |t: f64, v: f64| json!({"time": at(t), "value": v});
+    let p = changed(&project(&camera(), None), |v| {
+        let a = of(v, "a");
+        a["cornerPin"] = json!({"x1": 5, "y3": -4});
+        a["keyframes"] = json!({"pin.x1": [key(0.0, 5.0), key(0.5, 9.0)], "pin.found": [key(0.0, 1.0)],
+            "exposure": [key(0.0, 1.0)]});
+        of(v, "b")["keyframes"] = json!({"pin.y2": [key(0.0, 3.0), key(0.5, 1.0)]});
+    });
+    let motion = Attributes { motion: true, ..Default::default() };
+    let paste = |from: &str, to: &str| {
+        let set = copy_clips(&p, &[from.into()], false).unwrap();
+        paste_attributes(&p, &set, &[to.into()], motion, CTX).unwrap().unwrap().clip(to).unwrap().clone()
+    };
+    let b = paste("a", "b");
+    let names: Vec<&String> = b.keyframes.iter().flatten().map(|k| k.0).collect();
+    assert_eq!(names, ["pin.x1", "pin.found"]);
+    assert_eq!(b.keyframes.as_ref().unwrap()["pin.x1"], p.clip("a").unwrap().keyframes.as_ref().unwrap()["pin.x1"]);
+    assert_eq!(b.corner_pin, p.clip("a").unwrap().corner_pin);
+    // Without a pin there: none is left.
+    let set = copy_clips(&p, &["t".into()], false).unwrap();
+    let b = paste_attributes(&p, &set, &["b".into()], motion, CTX).unwrap().unwrap().clip("b").unwrap().clone();
+    assert!(b.keyframes.is_none() && b.corner_pin.is_none(), "{b:?}");
+}
+
+#[test]
+fn where_a_surface_was_not_found_is_kept_through_cuts() {
+    use splice_model::pin::{by_hand, stills};
+    let key = |t: f64, v: f64| json!({"time": at(t), "value": v});
+    let held = |t: f64, v: f64| json!({"time": at(t), "value": v, "interp": "hold"});
+    let frame = at(1.0 / 24.0);
+    // Found from its fourth frame to the end of its first half second.
+    let p = changed(&project(&camera(), None), |v| {
+        of(v, "t")["keyframes"] = json!({"pin.x1": [key(0.125, 5.0), key(0.5, 9.0)],
+            "pin.found": [held(0.0, 0.0), held(0.125, 1.0), held(0.5 + 1.0 / 24.0, 0.0)]});
+    });
+    let said = |c: &splice_model::schema::Clip| -> Vec<(i64, i64)> {
+        let n = |t: Time| (t.as_secs_f64() * 24.0).round() as i64;
+        stills(c, frame).into_iter().map(|(a, b)| (n(a), n(b))).collect()
+    };
+    let t = p.clip("t").unwrap();
+    assert_eq!(said(t), [(0, 3), (13, 48)]);
+    let ctx = Ctx { time: at(1.0), selected: Some("t"), linking: false, block: None };
+    let cut = splice_model::edit::ops::split(&p, ctx, &mut splice_model::edit::Ids::counter("s-")).unwrap().unwrap();
+    let titles: Vec<_> = cut.clips.iter().filter(|c| c.title.is_some()).map(|c| said(c)).collect();
+    assert_eq!(titles, [vec![(0, 3), (13, 24)], vec![(0, 24)]]);
+    // Corners given by hand there are as wanted; a pin that nothing was followed for says nothing.
+    let mut c = (**t).clone();
+    by_hand(&mut c, at(1.0));
+    c.keyframes.as_mut().unwrap()["pin.x1"].push(serde_json::from_value(key(2.0, 1.0)).unwrap());
+    assert_eq!(said(&c), [(0, 3)]);
+    c.keyframes.as_mut().unwrap().shift_remove("pin.found");
+    assert_eq!(said(&c), []);
+    let wrong = |v: Value| {
+        let mut p: Value = serde_json::from_str(&splice_model::migrate::save_native(&p)).unwrap();
+        of(&mut p, "t")["keyframes"] = json!({"pin.found": [{"time": at(0.0), "value": v}]});
+        open_any(&p.to_string()).is_err()
+    };
+    assert!(!wrong(json!(1)) && wrong(json!(2)) && wrong(json!("x")));
+}
+
+#[test]
+fn keyframes_outside_the_followed_time_stay() {
+    use splice_model::pin::{by_hand, go_along, stills};
+    let key = |t: f64, v: f64| json!({"time": at(t), "value": v});
+    let frame = at(1.0 / 24.0);
+    let p = changed(&project(&camera(), None), |v| {
+        of(v, "t")["keyframes"] = json!({"pin.x1": [key(0.0, 1.0), key(0.75, 2.0), key(1.75, 3.0)], "pin.y2": [key(0.75, 4.0), key(1.0, 5.0)],
+                "opacity": [key(1.0, 50.0)]});
+    });
+    let n = |t: Time| (t.as_secs_f64() * 24.0).round() as i64;
+    let said = |c: &splice_model::schema::Clip| -> Vec<(i64, i64)> {
+        stills(c, frame).into_iter().map(|(a, b)| (n(a), n(b))).collect()
+    };
+    let list = |c: &splice_model::schema::Clip, name: &str| -> Vec<(i64, f64)> {
+        c.keyframes.as_ref().unwrap()[name].iter().map(|k| (n(k.time), k.value)).collect()
+    };
+    let new = |v: f64, from: f64| {
+        let one = |t: f64| serde_json::from_value(key(t, v)).unwrap();
+        vec![("pin.x1".to_string(), vec![one(from), one(from + 23.0 / 24.0)])]
+    };
+    // Followed from half a second to one and a half, from the user's keyframe at three quarters.
+    let mut c = (**p.clip("t").unwrap()).clone();
+    assert_eq!(go_along(&mut c, new(7.0, 0.5), (at(0.5), at(1.5)), &[], at(0.75), frame), 1);
+    assert_eq!(list(&c, "pin.x1"), [(0, 1.0), (12, 7.0), (35, 7.0), (42, 3.0)]);
+    assert_eq!(list(&c, "opacity"), [(24, 50.0)]);
+    // The user's own on both sides: nothing stands still that was not wanted so.
+    assert_eq!(said(&c), []);
+    assert_eq!(list(&c, "pin.found"), [(0, 0.5), (12, 1.0), (36, 0.5)]);
+
+    // Nothing of the user's: outside of it the corners stand still, until they are put somewhere there.
+    let mut c = (**p.clip("t").unwrap()).clone();
+    c.keyframes = None;
+    assert_eq!(go_along(&mut c, new(7.0, 0.5), (at(0.5), at(1.5)), &[], at(0.75), frame), 0);
+    assert_eq!(said(&c), [(0, 12), (36, 48)]);
+    // Followed again from there on, over a part of what is there.
+    let mut more = c.clone();
+    assert_eq!(go_along(&mut more, new(8.0, 1.0), (at(1.0), at(2.0)), &[], at(1.75), frame), 1);
+    assert_eq!(said(&more), [(0, 12)]);
+    by_hand(&mut c, at(1.75));
+    assert_eq!(said(&c), [(0, 12)]);
+    // All of it was found; then the clip is made longer.
+    let mut c = (**p.clip("t").unwrap()).clone();
+    c.keyframes = None;
+    let ends = vec![(
+        "pin.x1".to_string(),
+        [0.0, 2.0 - 1.0 / 24.0].map(|t| serde_json::from_value(key(t, 1.0)).unwrap()).into(),
+    )];
+    go_along(&mut c, ends, (Time::ZERO, at(2.0)), &[], at(0.0), frame);
+    assert_eq!(said(&c), []);
+    c.duration = at(3.0);
+    assert_eq!(said(&c), [(48, 72)]);
+    // Something went before it for a quarter of a second.
+    let mut c = (**p.clip("t").unwrap()).clone();
+    c.keyframes = None;
+    go_along(&mut c, new(7.0, 0.5), (at(0.5), at(1.5)), &[(at(0.75), at(1.0))], at(0.5), frame);
+    assert_eq!(said(&c), [(0, 12), (18, 24), (36, 48)]);
+}

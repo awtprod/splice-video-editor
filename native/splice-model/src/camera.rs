@@ -509,9 +509,70 @@ impl Placed {
 
 /// The clip whose camera is `id` and that is shown at `time`; else the nearest in time.
 pub fn footage<'a>(p: &'a Project, id: &str, time: Time) -> Option<&'a Arc<Clip>> {
+    footage_of(p, &pieces(p, id), time)
+}
+
+/// The clips whose camera is `id`: the shot may have been cut, or be there more than once.
+pub fn pieces<'a>(p: &'a Project, id: &str) -> Vec<&'a Arc<Clip>> {
+    p.clips.iter().filter(|c| c.camera.as_ref().is_some_and(|c| c.id == id)).collect()
+}
+
+/// [`footage`] among `pieces`: of those that are there one that is seen, then one that lies flat (a
+/// copy may be pinned to a screen), then the topmost.
+pub fn footage_of<'a>(p: &Project, pieces: &[&'a Arc<Clip>], time: Time) -> Option<&'a Arc<Clip>> {
     let off = |c: &Clip| (c.start - time).max(time + Time::TICK - c.end()).max(Time::ZERO);
-    let has = |c: &&Arc<Clip>| c.camera.as_ref().is_some_and(|c| c.id == id);
-    p.clips.iter().filter(has).min_by_key(|c| off(c))
+    let unseen = |c: &Clip| !c.is_enabled() || p.track_hidden(&c.kind, c.track);
+    pieces.iter().copied().min_by_key(|c| (off(c), unseen(c), bent(c), std::cmp::Reverse(c.track.index())))
+}
+
+/// Whether a clip's picture is seen in perspective itself: what is placed in its scene cannot go
+/// along with that.
+pub fn bent(c: &Clip) -> bool {
+    c.placed.is_some() || crate::pin::is_on(c)
+}
+
+/// The times (frames' own) at which something else may be true of the scene clip `c` is placed in, of
+/// which these are the `pieces`: its first and last frame, and where one of them begins or ends.
+pub fn moments(p: &Project, c: &Clip, pieces: &[&Arc<Clip>]) -> Vec<Time> {
+    let last = p.frame_rate.frame();
+    let ends = pieces.iter().filter(|f| f.start <= c.end() && c.start <= f.end());
+    let ends = ends.flat_map(|f| [f.start - last, f.start, f.end() - last, f.end()]);
+    let inside = ends.filter(|t| *t > c.start && *t < c.end() - last);
+    let mut all: Vec<Time> = [c.start, (c.end() - last).max(c.start)].into_iter().chain(inside).collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+/// Why something placed cannot go along with its footage in `p`.
+fn tangled(p: &Project) -> Option<&'static str> {
+    if !p.clips.iter().any(|c| c.camera.is_some() && bent(c)) {
+        return None;
+    }
+    let of = |c: &Arc<Clip>| {
+        let id = &c.placed.as_ref()?.camera;
+        if c.camera.as_ref().is_some_and(|k| k.id == *id) {
+            return Some("This clip shows that scene itself: it cannot stand in it.");
+        }
+        let pieces = pieces(p, id);
+        let on = moments(p, c, &pieces).into_iter().filter_map(|t| footage_of(p, &pieces, t)).find(|f| bent(f))?;
+        Some(match on.placed.is_some() {
+            true => "A scene cannot stand in another scene.",
+            false => {
+                "Something stands in the scene of this footage, and would not go along when its corners are pinned. \
+                 Take that out of the scene, or the corner pin off the footage."
+            }
+        })
+    };
+    p.clips.iter().find_map(of)
+}
+
+/// Refuses an edit that bends footage something stands in the scene of.
+pub(crate) fn untangled(before: &Project, after: &Project) -> crate::error::Result<()> {
+    match tangled(after) {
+        Some(why) if tangled(before).is_none() => fail(Code::InvalidArgument, why),
+        _ => Ok(()),
+    }
 }
 
 /// Makes the plane through `picks` (points of clip `id`'s camera) its floor, with `origin`, one of its

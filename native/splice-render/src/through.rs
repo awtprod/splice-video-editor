@@ -60,6 +60,8 @@ pub(crate) struct Sheet {
     /// Its top left corner (output pixels of the flat layer), and its pixels to one of those.
     pub from: [f64; 2],
     pub fine: f64,
+    /// How many pixels one of the layer's becomes, where that is most.
+    pub grows: f64,
     pub size: (u32, u32),
     /// Where it is seen, output pixels.
     pub seen: Rect,
@@ -95,6 +97,12 @@ impl Through {
         let (x, y) = self.lens.map_or(Some((x, y)), |l| l.unbends((x, y)))?;
         let [a, b, w] = inverse(&self.rows)?.map(|r| r[0] * x + r[1] * y + r[2]);
         (w > 1e-12).then(|| (a / w, b / w))
+    }
+
+    /// How many times as large as it is flat it is seen in an output of `size`, where that is most (0:
+    /// nothing of it is seen).
+    pub fn grows(&self, size: (u32, u32)) -> f64 {
+        self.sheet(size, u32::MAX).map_or(0.0, |s| s.grows)
     }
 
     /// What is seen of it in an output of `size`. `most`: the largest texture. `None`: nothing.
@@ -161,6 +169,7 @@ impl Through {
             let [u, v] = [0, 1].map(|i| ((a[i] - x * c[i]) / z).hypot((b[i] - y * c[i]) / z));
             fine = fine.max(u).max(v);
         }
+        let grows = fine;
         // (In steps, and from a corner that stays: a picture that is not drawn again for each frame
         // a little finer and a little to the side does not shimmer.)
         let mut fine = 2f64.powf((2.0 * fine.clamp(0.4, 64.0).log2() + 0.5 - 1e-3).ceil() / 2.0);
@@ -183,6 +192,7 @@ impl Through {
         Some(Sheet {
             from,
             fine,
+            grows,
             size: (side(flat.x1, x).min(most), side(flat.y1, y).min(most)),
             seen: Rect {
                 x0: (shown.x0 - loose).floor().max(0.0),

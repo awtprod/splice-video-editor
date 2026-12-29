@@ -54,6 +54,7 @@ impl Attributes {
             "x" | "y" | "scale" | "rotation" => self.motion,
             "opacity" => self.opacity,
             "volume" | "pan" => self.sound,
+            n if n.starts_with(crate::pin::PREFIX) => self.motion,
             n if PRIMARY_COLOR_KEYS.contains(&n) || n.starts_with(crate::secondary::PREFIX) => self.colour,
             n => {
                 self.effects

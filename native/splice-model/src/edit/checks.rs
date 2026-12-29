@@ -222,6 +222,9 @@ pub fn commit(before: &ValidProject, mut after: Project, ctx: super::ops::Ctx) -
     }
     no_new_overlaps(&after, &delta)?;
     transition_handles(before, &after, &delta)?;
+    if !delta.changed.is_empty() {
+        crate::camera::untangled(before, &after)?;
+    }
     if delta.is_empty() && header_eq(before, &after) && media_same(before, &after) {
         return Ok(None);
     }

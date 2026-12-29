@@ -466,6 +466,10 @@ pub fn clip_keyframe_window(keys: &Keyframes, from: Time, to: Time, rate: FrameR
         if points.is_empty() {
             continue;
         }
+        if key == crate::pin::FOUND {
+            out.insert(key.clone(), crate::pin::found_window(points, from, to));
+            continue;
+        }
         let mut list: Vec<Point> = points.iter().map(Point::of).collect();
         list.sort_by(|a, b| a.time.partial_cmp(&b.time).expect("finite"));
         if PRIMARY_COLOR_KEYS.contains(&key.as_str()) {

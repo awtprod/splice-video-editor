@@ -19,8 +19,8 @@ use crate::camera_plane::{Lost, Plane};
 use crate::camera_points::Follower;
 use crate::follow::{Files, Seen, key, of_clip, on_frame, own_place, straightened};
 use crate::geometry::title_affine;
-use crate::plan::{self, Pick};
-use crate::scene::Under;
+use crate::plan::{self, Pick, TransformValues};
+use crate::scene::{Maps, Under};
 use crate::track::Shown;
 use crate::tracker::Luma;
 
@@ -69,6 +69,26 @@ impl Lies {
     }
 }
 
+/// Fractions of a clip's picture as it is seen (a title's is the frame) to the frame's pixels, when its
+/// place is `t`. `moves`: it goes along with something.
+pub(crate) fn flat(
+    p: &Project,
+    c: &Clip,
+    t: &TransformValues,
+    moves: bool,
+    files: &mut Files<'_>,
+) -> Result<Affine, String> {
+    let (w, h) = (p.width, p.height);
+    if c.kind == ClipKind::Title {
+        return Ok(Affine::scale(f64::from(w), f64::from(h)).then(title_affine(w, h, t)));
+    }
+    let item = c.media_id.as_deref().and_then(|m| p.media_by_id(m)).ok_or("This clip shows no picture.")?;
+    let (size, par) = files.shape(p, item)?;
+    let seen = Seen { size, par, held: None };
+    let on = on_frame(t, [false; 2], &seen, (w, h), moves);
+    Ok(Affine::scale(f64::from(size.0), f64::from(size.1)).then(on))
+}
+
 /// How clip `id` lies at `time` of the timeline, or why that cannot be said.
 pub fn lies(p: &Project, id: &str, time: Time, files: &mut Files<'_>) -> Result<Lies, String> {
     let c = p.clip(id).ok_or("That clip is gone.")?;
@@ -79,20 +99,7 @@ pub fn lies(p: &Project, id: &str, time: Time, files: &mut Files<'_>) -> Result<
     let own = own_place(p, c, (time - c.start).as_secs_f64());
     let follow = of_clip(p, c, frame);
     let t = files.taken(p, &own, follow.as_deref())?;
-    let flat = if c.kind == ClipKind::Title {
-        Affine::scale(f64::from(w), f64::from(h)).then(title_affine(w, h, &t))
-    } else {
-        let item = c.media_id.as_deref().and_then(|m| p.media_by_id(m)).ok_or("This clip shows no picture.")?;
-        let (size, par) = files.shape(p, item)?;
-        let seen = Seen { size, par, held: None };
-        Affine::scale(f64::from(size.0), f64::from(size.1)).then(on_frame(
-            &t,
-            [false; 2],
-            &seen,
-            (w, h),
-            follow.is_some(),
-        ))
-    };
+    let flat = flat(p, c, &t, follow.is_some(), files)?;
     let mut scene = None;
     if let Some(s) = c.placed.as_ref().and_then(|s| crate::scene::plan(p, s, time).0) {
         let at = files.taken(p, &s.under.transform, s.under.follow.as_deref())?;
@@ -137,28 +144,22 @@ pub struct Keys {
     /// The timeline frames that they are for (the last one included), and those that there were.
     pub frames: (i64, i64),
     pub all: (i64, i64),
+    /// Those between the first and the last that they are not for (the ends not included): it was not
+    /// found there, and the corners go evenly over them.
+    pub gaps: Vec<(i64, i64)>,
+    /// The clip's own, all of them.
+    pub clip: (i64, i64),
 }
 
-/// What the picture of a clip below shows where: its places on the frame, in fractions, and back.
-type Maps = (Box<dyn Fn([f64; 2]) -> [f64; 2]>, Box<dyn Fn([f64; 2]) -> [f64; 2]>);
-
 impl Job {
+    /// The timeline frame the corners were put on the surface at.
+    pub fn at(&self) -> i64 {
+        self.at
+    }
+
     /// The footage at a timeline frame.
     fn maps(&self, p: &Project, frame: i64, files: &mut Files<'_>) -> Result<Maps, String> {
-        let u = Under::of(p, &self.under, &self.shown, &self.media, frame);
-        let seen = files.seen(p, &u.footage(""), "")?;
-        let t = files.taken(p, &u.transform, u.follow.as_deref())?;
-        let (w, h) = (p.width, p.height);
-        let (fw, fh) = (f64::from(w.max(1)), f64::from(h.max(1)));
-        let on = u.on_frame(&seen, &t, (w, h));
-        let off = u.off_frame(&seen, &t, (w, h)).ok_or("The clip below is too small there.")?;
-        Ok((
-            Box::new(move |q| {
-                let [x, y] = on(q);
-                [x / fw, y / fh]
-            }),
-            Box::new(move |[x, y]| off([x * fw, y * fh])),
-        ))
+        crate::scene::maps(p, &Under::of(p, &self.under, &self.shown, &self.media, frame), files)
     }
 }
 
@@ -364,10 +365,14 @@ pub fn keys(p: &Project, job: &Job, found: &Found, files: &mut Files<'_>) -> Res
         return Err("The corners cannot go there: the clip would have to be stretched too far.".into());
     };
     let frames = (first.0, last.0);
+    let gaps = rows.windows(2).map(|w| (w[0].0 + 1, w[1].0)).filter(|g| g.0 < g.1).collect();
     let list = |i: usize| -> Vec<Keyframe> {
         let all: Vec<(Time, f64)> = rows.iter().map(|(f, v)| (rate.frames(*f) - c.start, v[i])).collect();
-        straightened(&all, STRAIGHT).into_iter().map(|(t, v)| key(t, v)).collect()
+        let mut few = straightened(&all, STRAIGHT);
+        // (Where they do not move, the last one says until when that is known.)
+        few.extend(all.last().filter(|_| few.len() == 1 && all.len() > 1));
+        few.into_iter().map(|(t, v)| key(t, v)).collect()
     };
     let keys = FIELDS.iter().enumerate().map(|(i, f)| (model::key(f), list(i))).collect();
-    Ok(Keys { keys, frames, all: job.frames })
+    Ok(Keys { keys, frames, gaps, all: job.frames, clip: (rate.frame_ceil(c.start), rate.frame_ceil(c.end())) })
 }
