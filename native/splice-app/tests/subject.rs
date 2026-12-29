@@ -17,12 +17,15 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use serde_json::{Value, json};
 use splice_app::app::SpliceApp;
+use splice_app::clipboard::ClipEdit;
 use splice_app::commands::{Command, SelectMode};
+use splice_app::export::{ExportSettings, Span};
 use splice_app::keymap::Action;
 use splice_app::program::Drawn;
 use splice_app::subject::{SubjectEdit, Use};
 use splice_engine::maps::{Made, Map};
 use splice_engine::subject::{Asked, Finder, Outlined, about};
+use splice_model::edit::clipboard::PasteMode;
 use splice_model::edit::ops::PlaceMode;
 use splice_model::schema::{Clip, ClipKind, Mask};
 use splice_model::track::Target;
@@ -99,11 +102,11 @@ impl Finder for ByColour {
                 std::thread::sleep(Duration::from_millis(5));
             }
             let mut map = self.map(a, &mut frames, n)?;
-            if n >= LOSES.load(Ordering::SeqCst) {
+            let lost = n >= LOSES.load(Ordering::SeqCst);
+            if lost {
                 map.data = splice_engine::maps::Data::Subject(vec![0; 160 * 90]);
-                a.maps.not_found(&about.id()).add(n as u64, 1)?;
             }
-            w.put(n as u64, frames.span(n), &map)?;
+            w.put_found(n as u64, frames.span(n), &map, u8::from(lost))?;
             MADE.fetch_add(1, Ordering::SeqCst);
         }
         Ok(Made { id: about.id(), source: a.shows.range(), frames: w.written(), stopped: false })
@@ -647,6 +650,11 @@ fn the_assistant_s_places_are_those_of_the_frame_it_saw() {
     let [l, r, t, b, share] = words[..5] else { panic!("{answer}") };
     assert!(((l + r) / 200.0 - at.0).abs() < 0.015 && ((t + b) / 200.0 - at.1).abs() < 0.015, "{answer}: {at:?}");
     assert!((share / 100.0 / at.2 - 1.0).abs() < 0.2, "{answer}: {at:?}");
+    // It saw another picture there than the clip shows once it is slipped: it has to look again.
+    let again = json!({ "clip": clip.as_str(), "clicks": [{ "x": at.0 * 100.0, "y": at.1 * 100.0, "at": 0.5 }] });
+    change(&mut h, &clip, json!({ "in": rate().frames(6), "duration": rate().frames(36) }));
+    let e = common::stand::try_call(h.state_mut(), "magic_mask", &again).unwrap_err();
+    assert!(e.contains("Look at 0.500 s first"), "{e}");
 }
 
 /// The assistant clicks, is told where the outline is, follows, and makes something of it.
@@ -730,10 +738,15 @@ fn the_assistant_makes_one_by_what_it_sees() {
 
 /// Exports the sequence; or why that is refused.
 fn export(h: &mut App<'_>, dir: &Path) -> Result<(), String> {
-    let mut s = splice_app::export::ExportSettings::new("out", dir);
+    export_as(h, dir, |_| ())
+}
+
+fn export_as(h: &mut App<'_>, dir: &Path, set: impl FnOnce(&mut ExportSettings)) -> Result<(), String> {
+    let mut s = ExportSettings::new("out", dir);
     let out = dir.join("out.mov");
     let _ = std::fs::remove_file(&out);
     (s.path, s.mixdown) = (out.clone(), splice_app::export::Mixdown::None);
+    set(&mut s);
     if let Err(e) = h.state_mut().run(Command::Export(Box::new(s))) {
         assert!(!out.exists(), "refused, and yet written");
         return Err(e);
@@ -847,6 +860,192 @@ fn where_it_was_lost_is_said_and_an_export_that_would_show_it_asks() {
     common::stand::try_call(&mut app, "export_video", &to(true)).unwrap();
 }
 
+/// Followed, and not found from frame 30 on.
+fn lost_there<'a>(name: &str) -> Option<(App<'a>, ClipId, Value)> {
+    let (mut h, clip) = opened(name, true)?;
+    LOSES.store(30, Ordering::SeqCst);
+    run(&mut h, SubjectEdit::Mask(clip.clone()));
+    click_in(&mut h, (0.27, 0.5), Modifiers::NONE);
+    follow(&mut h, "Follow through the clip for mask 1");
+    run(&mut h, SubjectEdit::Tool(None));
+    let mask = serde_json::to_value(mask(&h, &clip)).unwrap();
+    Some((h, clip, mask))
+}
+
+/// Whether a mask hides the thing and shows it when it is lost is decided by what is drawn: every way in which
+/// the mask, a correction's window and the correction itself can be turned round, with a mosaic, a blur, both
+/// and neither, is looked at in a frame where the thing was found and in one where it was lost.
+#[test]
+fn what_would_be_seen_when_it_is_lost_is_what_is_drawn_then() {
+    let _serial = serial();
+    let Some((mut h, clip, mask)) = lost_there("subject-turned") else { return };
+    let turned = |on: bool| {
+        let mut m = mask.clone();
+        m["invert"] = on.into();
+        m
+    };
+    let maps = h.state_mut().shared_maps();
+    // The disc's own pixels in the clip as it is, in both frames.
+    let picture = |h: &mut App<'_>, frame: i64| {
+        h.state_mut().run(Command::Seek(rate().frames(frame))).unwrap();
+        settle(h);
+        let (_, _, px) = h.state().program.view.read_display(&h.state().gpu.clone().unwrap()).unwrap();
+        px.as_chunks::<4>().0.to_vec()
+    };
+    let show = |h: &mut App<'_>, own: Option<bool>, window: Option<bool>, invert: bool, amount: &Value| {
+        let own: Vec<Value> = own.into_iter().map(turned).collect();
+        let s = json!({ "id": 1, "invert": invert, "window": window.map(turned), "correction": amount });
+        change(h, &clip, json!({ "effects": { "masks": own }, "color": { "secondaries": [s] } }));
+    };
+    let frames = [20, 40];
+    show(&mut h, None, None, false, &json!({}));
+    let plain = frames.map(|f| picture(&mut h, f));
+    let ways = [None, Some(false), Some(true)];
+    let amounts = [json!({}), json!({ "mosaic": 12 }), json!({ "blur": 25 }), json!({ "mosaic": 12, "blur": 25 })];
+    let (mut asked, mut wrong) = (0, Vec::new());
+    for (own, window) in ways.into_iter().flat_map(|o| ways.map(|w| (o, w))) {
+        for (invert, amount) in [false, true].into_iter().flat_map(|i| amounts.iter().map(move |a| (i, a))) {
+            show(&mut h, own, window, invert, amount);
+            let hidden = [0, 1].map(|i| {
+                let now = picture(&mut h, frames[i]);
+                let disc =
+                    plain[i].iter().zip(&now).filter(|(p, _)| p[0] > 40 && f32::from(p[0]) > 1.3 * f32::from(p[2]));
+                let off = |(p, q): (&[u8; 4], &[u8; 4])| (0..3).map(|c| u32::from(p[c].abs_diff(q[c]))).sum::<u32>();
+                let all: Vec<u32> = disc.map(off).collect();
+                assert!(all.len() > 3000);
+                all.iter().sum::<u32>() as f32 / all.len() as f32 / 3.0
+            });
+            // (The edge of the outline changes a little of what is seen as it was.)
+            assert!(hidden.iter().all(|d| !(4.0..40.0).contains(d)), "neither hidden nor seen: {hidden:?}");
+            let uncovers = hidden[0] > 40.0 && hidden[1] < 4.0;
+            let asks = !splice_engine::subject::uncovered(h.state().doc.project(), &maps, (0, 48)).is_empty();
+            asked += usize::from(asks);
+            if asks != uncovers {
+                wrong.push(format!(
+                    "mask {own:?}, window {window:?}, correction {invert} {amount}: {hidden:?}, asks {asks}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // Six where a correction alone hides it (three amounts, turned round twice or not at all), and where the mask
+    // takes it away all that do not cover everything else.
+    assert_eq!(asked, 21);
+}
+
+/// "Hide background", and then the correction's own Invert: that hides the thing, and where it is lost the
+/// export asks. The user's yes is to the frames that were named, there: a longer range, another sequence and
+/// another clip ask again, and say what is new.
+#[test]
+fn a_yes_is_to_the_frames_that_were_named() {
+    let _serial = serial();
+    let Some((mut h, clip, _)) = lost_there("subject-agreed") else { return };
+    let dir = common::scratch("subject-agreed-out");
+    run(&mut h, SubjectEdit::Use(clip.clone(), 0, Use::Hide));
+    assert_eq!(export(&mut h, &dir), Ok(()), "where it is lost all is hidden");
+    let mut color = serde_json::to_value(clip_of(&h, &clip).color).unwrap();
+    color["secondaries"][0]["invert"] = true.into();
+    change(&mut h, &clip, json!({ "color": color }));
+    let agreed = |s: &mut ExportSettings| s.lost = true;
+    let e = export_as(&mut h, &dir, agreed).unwrap_err();
+    assert!(e.contains("not found in 18 frames") && e.ends_with("Export it like this?"), "nobody was asked: {e}");
+    // A marked part with one of them.
+    h.state_mut().focus = splice_app::app::Focus::Program;
+    for (frame, mark) in [(10, Action::MarkIn), (30, Action::MarkOut)] {
+        h.state_mut().run(Command::Seek(rate().frames(frame))).unwrap();
+        h.state_mut().run(Command::Action(mark)).unwrap();
+    }
+    let part = |lost: bool| move |s: &mut ExportSettings| (s.span, s.lost) = (Span::InOut, lost);
+    // (What was said of the whole was not agreed to.)
+    let one = export_as(&mut h, &dir, part(false)).unwrap_err();
+    assert!(one.contains("not found in one frame (") && one.contains("00:01:06)"), "{one}");
+    assert_eq!(export_as(&mut h, &dir, part(true)), Ok(()));
+    assert_eq!(export_as(&mut h, &dir, part(false)), Ok(()), "that is agreed to");
+    let rest = export(&mut h, &dir).unwrap_err();
+    assert!(rest.contains("not found in 17 frames (") && rest.contains("00:01:07 to "), "{rest}");
+    assert_eq!(export_as(&mut h, &dir, agreed), Ok(()));
+    assert_eq!(export(&mut h, &dir), Ok(()));
+    // The same clip in another sequence, and the clip once more in this one.
+    let whole = h.state().doc.project().clone();
+    let mut p = whole.to_project();
+    p.name = "Another".into();
+    h.state_mut().doc.editor.replace_current(splice_model::ValidProject::check(p).unwrap());
+    let e = export(&mut h, &dir).unwrap_err();
+    assert!(e.contains("not found in 18 frames"), "{e}");
+    h.state_mut().doc.editor.replace_current(whole);
+    h.state_mut().run(Command::Seek(rate().frames(60))).unwrap();
+    h.state_mut().run(Command::Clip(ClipEdit::Copy(vec![clip.clone()]))).unwrap();
+    h.state_mut().run(Command::Clip(ClipEdit::Paste(PasteMode::Overwrite))).unwrap();
+    settle(&mut h);
+    let e = export(&mut h, &dir).unwrap_err();
+    assert!(e.matches("was not found").count() == 1 && e.contains("walk.mov at 0:02.5"), "only the new one: {e}");
+}
+
+/// The assistant's question to the user names the clip and the frames that would be seen, whatever the user
+/// said about changes, and a yes is to that. What was never asked is not agreed to for them.
+#[test]
+fn the_assistant_s_question_names_what_would_be_seen() {
+    let _serial = serial();
+    let Some((mut h, clip, mask)) = lost_there("subject-agreed-chat") else { return };
+    let dir = common::scratch("subject-agreed-chat-out");
+    let mut out = mask.clone();
+    out["invert"] = true.into();
+    change(&mut h, &clip, json!({ "effects": { "masks": [out] } }));
+    // Another program has no question of Splice's: the first call is refused with it.
+    let to = |name: &str| json!({ "path": dir.join(name), "format": "prores", "lost_agreed": true });
+    let e = common::stand::try_call(h.state_mut(), "export_video", &to("mcp.mov")).unwrap_err();
+    assert!(e.contains("was not found in 18 frames") && h.state().queue.jobs.is_empty(), "{e}");
+    let stand = Stand::start(
+        Form::Claude,
+        vec![
+            Says::Answer("", vec![("export_video", to("chat.mov"))]),
+            Says::Answer("It is made.", vec![]),
+            Says::Answer("", vec![("export_video", to("again.mov"))]),
+            Says::Answer("That too.", vec![]),
+        ],
+    );
+    talk_to(h.state_mut(), &stand, Form::Claude);
+    h.state_mut().prefs.assistant.at_once = true;
+    let asked = common::stand::asks(&mut h, "Export it.");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let named =
+        ["chat.mov", "walk.mov at 0:00.0", "was not found in 18 frames", "00:01:06 to ", "is seen if it is there"];
+    assert!(named.iter().all(|n| asked[0].contains(n)), "{asked:?}");
+    did(&stand, 0, 0);
+    step_until(&mut h, "the export", |a| a.queue.unfinished() == 0);
+    assert!(dir.join("chat.mov").exists());
+    // Agreed to, there is nothing to name any more.
+    let asked = common::stand::asks(&mut h, "Once more.");
+    assert!(asked.iter().all(|a| !a.contains("not found")), "{asked:?}");
+    step_until(&mut h, "the export", |a| a.queue.unfinished() == 0);
+}
+
+/// A title behind a thing is deleted, and nothing else with it; that the copy is left is said.
+#[test]
+fn who_deletes_the_title_keeps_the_shot() {
+    let _serial = serial();
+    let Some((mut h, clip)) = opened("subject-untitled", true) else { return };
+    run(&mut h, SubjectEdit::Mask(clip.clone()));
+    click_in(&mut h, (0.27, 0.5), Modifiers::NONE);
+    let clips = h.state().doc.project().clips.len();
+    run(&mut h, SubjectEdit::TextBehind(clip.clone(), "HELLO".into()));
+    // (It is what is selected then.)
+    press(&mut h, Modifiers::NONE, Key::Delete);
+    settle(&mut h);
+    let p = h.state().doc.project().clone();
+    assert!(p.clip(&clip).is_some() && p.clips.len() == clips + 1, "the shot and its copy are there");
+    assert!(!p.clips.iter().any(|c| c.kind == ClipKind::Title));
+    let said = h.state().status.as_ref().unwrap().text.clone();
+    assert!(
+        said.contains("The title is gone") && said.contains("walk.mov") && said.contains("Linked selection"),
+        "{said}"
+    );
+    shoot(&mut h, "subject-15-untitled");
+    // The shot takes its copy along.
+    h.state_mut().run(Command::Delete { ids: vec![clip.clone()], ripple: false }).unwrap();
+    assert!(!h.state().doc.project().clips.iter().any(|c| c.kind == ClipKind::Video));
+}
+
 /// The nets and the film are let go of when nobody has clicked for a while, and with the project.
 #[test]
 fn the_nets_are_not_kept_for_ever() {
@@ -861,6 +1060,11 @@ fn the_nets_are_not_kept_for_ever() {
     h.state_mut().subject.keeps = Duration::from_secs(300);
     click_in(&mut h, (0.28, 0.5), Modifiers::NONE);
     assert!(h.state().subject.holds() && mask(&h, &clip).clicks.unwrap().len() == 2);
+    // (A model that is open cannot be deleted everywhere. Here it is not there to be deleted.)
+    let _ = h.state_mut().run(Command::Models(splice_app::models_ui::Do::Remove(splice_app::subject::PACK)));
+    assert!(!h.state().subject.holds());
+    click_in(&mut h, (0.29, 0.5), Modifiers::NONE);
+    assert!(h.state().subject.holds());
     h.state_mut().run(Command::NewProject { name: "Next".into(), width: 640, height: 360, rate: rate() }).unwrap();
     assert!(!h.state().subject.holds());
 }

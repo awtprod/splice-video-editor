@@ -9,6 +9,7 @@
 //! From the mask: the background blurred, hidden or graded, as a correction with the mask turned round;
 //! and a title behind the thing ([`splice_model::edit::behind`]).
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -22,7 +23,7 @@ use splice_model::maps::{Click, MapRef, SUBJECT};
 use splice_model::schema::{ClipKind, Mask};
 use splice_model::secondary::{self, Correction, Secondary};
 use splice_model::track::Target;
-use splice_model::{ClipId, Project, Time, ValidProject};
+use splice_model::{ClipId, MediaId, Project, Time, ValidProject};
 use splice_models::subject::Subject;
 use splice_models::subject::shot::OBJECTS;
 
@@ -95,8 +96,7 @@ const RESTS: Duration = Duration::from_millis(250);
 /// How often the monitor goes along while a thing is followed.
 const SHOWS: Duration = Duration::from_millis(400);
 /// What is to be known of a clip and its copy.
-pub(crate) const COPY_TOO: &str =
-    "The copy above the title shows only the thing: what you change on the clip, change on the copy as well.";
+pub(crate) const COPY_TOO: &str = "The copy above the title shows only the thing: what you change on the clip, change on the copy as well. The copy goes with the clip, the title does not: it is yours to move, trim or delete.";
 /// A new title's text behind something.
 pub const TEXT: &str = "YOUR TITLE";
 
@@ -116,6 +116,8 @@ pub struct InFrame {
     pub frame: i64,
     /// Which of the file's pictures that is ([`click_time`]).
     pub time: i64,
+    /// And of which file.
+    of: MediaId,
     map: PictureMap,
 }
 
@@ -127,18 +129,27 @@ pub(crate) fn remember(seen: &Seen, p: &ValidProject, frame: i64, placed: &[spli
     let whole = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0));
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
     for pl in placed {
-        let times = splice_engine::maps::Shows::of(p, &pl.clip).ok().map(|s| s.0);
-        let time = times.and_then(|s| s.times(Some((frame, frame + 1))).next());
-        if let (Some(time), Some(map)) = (time, PictureMap::of_file(pl, whole)) {
+        if let (Some((of, time)), Some(map)) = (picture_of(p, &pl.clip, frame), PictureMap::of_file(pl, whole)) {
             seen.retain(|s| s.clip != pl.clip || s.frame != frame);
-            seen.push(InFrame { clip: pl.clip.clone(), frame, time: click_time(time), map });
+            seen.push(InFrame { clip: pl.clip.clone(), frame, time, of, map });
         }
     }
     let over = seen.len().saturating_sub(SEEN);
     seen.drain(..over);
 }
 
+/// Which picture of which file a clip shows in a frame of `p`.
+fn picture_of(p: &Project, clip: &ClipId, frame: i64) -> Option<(MediaId, i64)> {
+    let (shows, media) = splice_engine::maps::Shows::of(p, clip).ok()?;
+    Some((media.id.clone(), click_time(shows.times(Some((frame, frame + 1))).next()?)))
+}
+
 impl InFrame {
+    /// The clip shows the same picture there still. (It may have been moved, slipped or replaced.)
+    pub fn holds(&self, p: &Project) -> bool {
+        picture_of(p, &self.clip, self.frame).is_some_and(|(of, time)| (&of, time) == (&self.of, self.time))
+    }
+
     /// A click at a place of the frame, percent.
     pub fn click(&self, (x, y): (f64, f64), keep: bool, object: u8) -> Option<Click> {
         click_on(&self.map, Pos2::new(x as f32, y as f32), self.time, keep, object)
@@ -148,6 +159,10 @@ impl InFrame {
     pub fn picture(&self, x: f64, y: f64) -> Option<(f64, f64)> {
         self.map.seen(Pos2::new(x as f32, y as f32))
     }
+}
+
+fn told(u: &engine::Uncovered) -> impl Iterator<Item = (String, String, u64, u8)> {
+    u.what.iter().map(|(n, what)| (u.map.clone(), u.place.clone(), *n, *what))
 }
 
 /// A time to wait in words.
@@ -201,6 +216,9 @@ pub struct SubjectPanel {
     /// What the assistant asked for last, and why its outline could not be found.
     pub(crate) asked: Option<Wanted>,
     pub(crate) failed: Option<String>,
+    /// What the user was told that an export would show of what is hidden: by map, place, the file's frame,
+    /// and which things. A yes is to that.
+    told: BTreeSet<(String, String, u64, u8)>,
 }
 
 /// The playhead goes to the newest frame a few times a second, until the user takes it elsewhere.
@@ -272,6 +290,7 @@ impl Default for SubjectPanel {
             seen: Default::default(),
             asked: None,
             failed: None,
+            told: BTreeSet::new(),
         }
     }
 }
@@ -415,11 +434,21 @@ impl SpliceApp {
         Ok(())
     }
 
-    /// The user agrees that an export of these frames shows what was to be hidden and was lost there. It is
-    /// kept with the map.
+    /// What an export of these frames would show though it was to be hidden, which the user has not agreed to.
+    /// They are told of it now.
+    pub(crate) fn tell_lost(&mut self, p: &Project, frames: (i64, i64)) -> Vec<engine::Uncovered> {
+        let lost = engine::uncovered(p, &self.shared_maps(), frames);
+        self.subject.told.extend(lost.iter().flat_map(told));
+        lost
+    }
+
+    /// The user agrees that an export of these frames shows what was to be hidden and was lost there: what they
+    /// were told of, and no other frame ([`Self::tell_lost`]). It is kept with the map.
     pub(crate) fn agree_lost(&mut self, p: &Project, frames: (i64, i64)) -> Result<(), String> {
         let maps = self.shared_maps();
-        engine::uncovered(p, &maps, frames).iter().try_for_each(|u| maps.agree(&u.map))
+        let mut lost = engine::uncovered(p, &maps, frames);
+        lost.retain(|u| told(u).all(|one| self.subject.told.contains(&one)));
+        lost.iter().try_for_each(|u| maps.agree(&u.map, &u.place, &u.what))
     }
 
     /// The row that says where something was not found, and goes there.
@@ -579,7 +608,8 @@ impl SpliceApp {
     }
 
     /// Where the picture of the clip's file is on the monitor: there clicks go through, and what is laid over
-    /// it, for a mask of any shape.
+    /// it, for a mask of any shape that reads a map. (A drawn one lies on the steadied picture, as its handles do:
+    /// [`PictureMap::of`].)
     pub(crate) fn file_map(&self, clip: &ClipId, rect: Rect) -> Option<PictureMap> {
         PictureMap::of_file(&self.program.renderer.placement(clip)?, rect)
     }
@@ -840,6 +870,17 @@ impl SpliceApp {
         let whole = if made.whole { "The clip is whole again. " } else { "" };
         self.notify(format!("{whole}{COPY_TOO}"));
         Ok(Some(made))
+    }
+
+    /// Says after an edit that took away a title behind something that the clip's copy is still there.
+    pub(crate) fn note_untitled(&mut self, before: &ValidProject) {
+        let p = self.doc.project();
+        let left = behind::untitled(before, p, |m| m.shape == SUBJECT);
+        let Some(copy) = left.first().and_then(|id| p.clip(id)) else { return };
+        let of = crate::agent::tools::clip_name(p, copy);
+        self.notify(format!(
+            "The title is gone. The copy it was behind, {of}, stays with its clip and does no harm: to delete it alone, switch Linked selection off first."
+        ));
     }
 
     /// Says after an edit that a magic mask has no clicks any more, as they were made in another film than

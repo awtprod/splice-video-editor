@@ -146,7 +146,7 @@ impl Engine {
 
     /// An error for an export of timeline frames `first` to `stop` that needs what was not worked out.
     pub(crate) fn check_maps(&self, seq: &Project, first: i64, stop: i64) -> Result<()> {
-        crate::maps::check(seq, self.maps.as_deref(), &|m| self.original_of(m), (first, stop))
-            .map_err(EngineError::Plan)
+        let check = if self.options.lost_too { crate::maps::lacks } else { crate::maps::check };
+        check(seq, self.maps.as_deref(), &|m| self.original_of(m), (first, stop)).map_err(EngineError::Plan)
     }
 }

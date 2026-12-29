@@ -51,7 +51,7 @@ const USAGE: &str = "usage:
   splice validate <project> [--sequence ID]
   splice probe <media>
   splice render-frame <project> <out.png|out.exr|out.rgba16f> --at <time> [--size WxH]
-  splice export <project> <out> [--codec NAME] [--container mov|mp4|mxf|mkv] [--range START:END] [--bitrate BPS] [--quality CRF] [--alpha] [--no-timecode] [--no-audio] [--audio-layout stereo|5.1|5.1-downmix|mono] [--loudness LUFS] [--ceiling DBTP|off] [--audio-bitrate BPS] [--hw-device PATH] [--ffmpeg PATH|off] [--color-space source|rec709|pq|hlg] [--burn-captions] [--separated DIR]
+  splice export <project> <out> [--codec NAME] [--container mov|mp4|mxf|mkv] [--range START:END] [--bitrate BPS] [--quality CRF] [--alpha] [--no-timecode] [--no-audio] [--audio-layout stereo|5.1|5.1-downmix|mono] [--loudness LUFS] [--ceiling DBTP|off] [--audio-bitrate BPS] [--hw-device PATH] [--ffmpeg PATH|off] [--color-space source|rec709|pq|hlg] [--burn-captions] [--separated DIR] [--lost-agreed]
   splice convert <reference.splice.json> <out.json>
   splice plan <project> --at <time>
   splice codecs
@@ -63,13 +63,17 @@ const USAGE: &str = "usage:
   splice raw check <braw> [--report FILE]
   splice raw develop <dng> <out.rgb48> [--settings JSON] [--defaults JSON] [--format ID] [--scale 1|2|4|8] [--cpu] [--json]
   splice raw bench <dng> [--frames N] [--scale 1|2|4|8] [--settings JSON]
-options: --sequence ID, --media-root DIR, --blend signal|linear, --json, --report FILE";
+options: --sequence ID, --media-root DIR, --blend signal|linear, --json, --report FILE
+--lost-agreed: export also the frames where a magic mask lost what it is to hide, which is seen in them (without it such an export is refused, and names them)";
 
 struct Fail(u8, String);
 
 impl From<splice_engine::EngineError> for Fail {
     fn from(e: splice_engine::EngineError) -> Self {
         match e {
+            splice_engine::EngineError::Plan(m) if m.ends_with(splice_engine::subject::LIKE_THIS) => {
+                Fail(1, format!("{m} Then add --lost-agreed."))
+            }
             splice_engine::EngineError::Plan(m) => Fail(1, m),
             other => Fail(1, other.to_string()),
         }
@@ -86,7 +90,8 @@ struct Args {
     options: Vec<(String, Option<String>)>,
 }
 
-const FLAGS: &[&str] = &["--json", "--no-audio", "--alpha", "--no-timecode", "--cpu", "--burn-captions"];
+const FLAGS: &[&str] =
+    &["--json", "--no-audio", "--alpha", "--no-timecode", "--cpu", "--burn-captions", "--lost-agreed"];
 
 impl Args {
     fn parse(raw: &[String]) -> Result<Args, Fail> {
@@ -273,7 +278,7 @@ fn engine_options(args: &Args) -> Result<EngineOptions, Fail> {
         Some("linear") => BlendSpace::Linear,
         Some(other) => return Err(usage(&format!("--blend {other}: signal or linear"))),
     };
-    Ok(EngineOptions { media_root: media_root(args), blend, ..Default::default() })
+    Ok(EngineOptions { media_root: media_root(args), blend, lost_too: args.flag("lost-agreed"), ..Default::default() })
 }
 
 fn gpu() -> Result<Gpu, Fail> {

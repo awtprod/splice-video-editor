@@ -70,6 +70,62 @@ fn what_is_put_there_is_read_again_by_another_program() {
     }
 }
 
+/// What was not found stands with the frame, whatever its number; the newest one of a frame counts.
+#[test]
+fn what_was_not_found_is_in_the_frame_s_record() {
+    let f = Folder::new("lost");
+    let maps = Maps::new(&f.0);
+    let (id, far) = (about(Kind::Subject).id(), 100_000_000_000);
+    let mut w = maps.write(&about(Kind::Subject)).unwrap();
+    for (n, lost) in [(1, 0), (2, 0b1000_0001), (far, 4)] {
+        w.put_found(n, span(n.min(9)), &subject(3), lost).unwrap();
+    }
+    let read = |maps: &Maps| (maps.frames(&id, ..), maps.lost(&id));
+    let there = (vec![1, 2, far], [(2, 0b1000_0001), (far, 4)].into());
+    assert_eq!((read(&maps), read(&Maps::new(&f.0))), (there.clone(), there));
+    w.put(2, span(2), &subject(3)).unwrap();
+    assert_eq!(maps.lost(&id), [(far, 4)].into());
+    assert_eq!(maps.lost_at(&id, [(7, (time(1.5 / 25.0), false)), (8, (time(2.5 / 25.0), false))].into_iter()), []);
+}
+
+/// What is kept for the next run is not there once it is damaged: neither for the run that has it, nor for
+/// the next.
+#[test]
+fn what_is_kept_beside_and_is_damaged_is_not_there() {
+    use splice_models::subject::shelf::{Kept, Shelf as _};
+    let f = Folder::new("beside");
+    let maps = Maps::new(&f.0);
+    let id = about(Kind::Subject).id();
+    maps.write(&about(Kind::Subject)).unwrap();
+    let part = |frame| Kept::Part { object: 1, frame };
+    let way = Kept::Way { object: 1, back: true, frame: 5 };
+    let mut b = maps.beside(&id, &|_| false);
+    let bytes: Vec<u8> = (0..200).map(|n| (n % 7) as u8).collect();
+    for what in [part(3), part(4), way] {
+        b.put(what, &bytes).unwrap();
+        assert_eq!(b.get(what).as_ref(), Some(&bytes));
+    }
+    for path in files(&f.0.join(&id)).map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == KEPT)) {
+        let (was, mut missed) = (std::fs::read(&path).unwrap(), 0);
+        // (Every byte: the head of a part as well, or it would be taken for another frame's.)
+        for n in 0..was.len() {
+            let mut now = was.clone();
+            now[n] ^= 1;
+            std::fs::write(&path, now).unwrap();
+            let mut next = maps.beside(&id, &|_| false);
+            let there = [part(3), part(4), way].map(|w| next.has(w).then(|| next.get(w)));
+            assert!(there.contains(&None), "byte {n} of {}", path.display());
+            assert!(there.iter().flatten().all(|b| b.as_ref() == Some(&bytes)));
+            let now = [part(3), part(4), way].map(|w| b.get(w));
+            assert!(now.iter().flatten().all(|b| *b == bytes), "byte {n} of {}, while it goes on", path.display());
+            missed += usize::from(now.contains(&None));
+        }
+        // (The run knows itself where its parts are: their heads it does not read again.)
+        assert!(missed + 2 * 17 >= was.len(), "{missed} of {}", was.len());
+        std::fs::write(path, was).unwrap();
+    }
+}
+
 #[test]
 fn an_analysis_that_was_stopped_goes_on_where_it_was() {
     let f = Folder::new("on");
@@ -123,7 +179,7 @@ fn a_cut_off_or_damaged_frame_is_not_there() {
     }
     // A picture that says it is larger than it is.
     let mut lies = whole[..ends[0]].to_vec();
-    lies.splice(..HEAD, head(0, span(0), (4096, 4096), &whole[HEAD..ends[0]]));
+    lies.splice(..HEAD, head(0, span(0), (4096, 4096), &whole[HEAD..ends[0]], 0));
     assert_eq!(read(&lies), [false; 3]);
     // And one whose description is gone.
     std::fs::write(f.0.join(&id).join(ABOUT), "{").unwrap();

@@ -277,7 +277,7 @@ pub fn follow<E: Eyes>(
             let mut found = None;
             for &n in objects {
                 let o = &plan.objects[n];
-                let Steady { cells, lost, .. } = match (o.way(f), see) {
+                let steady = match (o.way(f), see) {
                     (None, _) => &anchors[n][&f].steady,
                     (Some(_), None) => return Err(Error::Model("a picture was not looked at".into())),
                     (Some(way), Some(see)) => {
@@ -295,7 +295,7 @@ pub fn follow<E: Eyes>(
                                 let Some(walk) = walk else {
                                     // (Then it is not there the next time.)
                                     shelf.drop(what);
-                                    return Err(Error::Model("what was kept of it is damaged. Follow it again".into()));
+                                    return Err(Error::Gone);
                                 };
                                 // (It may still be needed if this frame is only passed through.)
                                 OnWay { kept: wanted(f).then_some(before(f)), ..OnWay::new(way, walk) }
@@ -313,23 +313,24 @@ pub fn follow<E: Eyes>(
                 if !wanted(f) || over.contains(&f) {
                     continue;
                 }
+                let (cells, lost) = (&steady.cells, steady.nowhere());
                 if plan.objects.len() == 1 {
-                    found = Some(Found { cells: cells.clone(), lost: u8::from(*lost) << o.id });
+                    found = Some(Found { cells: cells.clone(), lost: u8::from(lost) << o.id });
                     continue;
                 }
-                let part = Part::new(cells, *lost);
+                let part = Part::new(cells, lost);
                 let what = |o: &Object| Kept::Part { object: o.id, frame: f };
                 let others = || plan.objects.iter().enumerate().filter(|(m, _)| *m != n).map(|(_, o)| o);
                 if !others().all(|o| shelf.has(what(o))) {
                     shelf.put(what(o), &part.bytes())?;
                     continue;
                 }
-                let mut all = Found { cells: vec![f32::MIN; CELLS * CELLS], lost: u8::from(*lost) << o.id };
+                let mut all = Found { cells: vec![f32::MIN; CELLS * CELLS], lost: u8::from(lost) << o.id };
                 part.onto(&mut all.cells);
                 for o in others() {
                     let Some(part) = shelf.get(what(o)).and_then(|b| Part::read(&b)) else {
                         shelf.drop(what(o));
-                        return Err(Error::Model("what was kept of it is damaged. Follow it again".into()));
+                        return Err(Error::Gone);
                     };
                     part.onto(&mut all.cells);
                     all.lost |= u8::from(part.lost) << o.id;
@@ -462,6 +463,11 @@ impl Steady {
         Steady { small: small(picture), cells: outline.cells, lost: outline.there <= 0.0 }
     }
 
+    /// Nothing of it is in the outline: it was not found, or nothing is inside.
+    fn nowhere(&self) -> bool {
+        self.lost || empty(&self.cells)
+    }
+
     pub fn next(&mut self, picture: &Picture, outline: Outline) {
         let Steady { small, mut cells, lost } = Steady::new(picture, outline);
         // (What is gone is gone, and what comes back is there at once.)
@@ -498,6 +504,10 @@ impl Steady {
         let cells = cells.as_chunks().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
         Some((Steady { small: small.as_chunks().0.to_vec(), cells, lost: *lost != 0 }, rest))
     }
+}
+
+fn empty(cells: &[f32]) -> bool {
+    cells.iter().all(|c| *c <= 0.0)
 }
 
 /// Numbers of an outline beyond this mean nothing more.
@@ -548,7 +558,7 @@ pub fn here<E: Eyes>(
             kept.push((o.first, Arc::new(eyes.remember(&see, &outline, true)?)));
         }
         let outline = Trail::new(kept, frame < o.first).look(eyes, &*seen(frame)?, frame, clicks)?;
-        found.lost |= u8::from(outline.there <= 0.0) << o.id;
+        found.lost |= u8::from(outline.there <= 0.0 || empty(&outline.cells)) << o.id;
         if plan.objects.len() == 1 {
             found.cells = outline.cells;
         } else {

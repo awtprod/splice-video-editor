@@ -798,7 +798,9 @@ impl SpliceApp {
                 if ids.is_empty() {
                     return Err("Select clips to delete.".into());
                 }
+                let before = self.doc.project().clone();
                 self.edit(|p, c, i| ops::delete_clips(p, &ids, ripple, c, i))?;
+                self.note_untitled(&before);
             }
             Command::TrackLock(t, on) => self.track_state(t, TrackPatch { locked: Some(on), ..Default::default() })?,
             Command::TrackSync(t, on) => {

@@ -85,16 +85,14 @@ fn maker(kind: Kind) -> Maker {
                 }
                 let rgb = frames.read(*n, 160, 90)?;
                 let lost = kind == Kind::Subject && *n as u64 >= LOSES.load(Ordering::SeqCst);
-                if lost {
-                    a.maps.not_found(&of.id()).add(*n as u64, 1)?;
-                }
                 let is = |p: &[u8]| !lost && f32::from(p[0]) > 1.3 * f32::from(p[2]);
                 let px = rgb.data.chunks(3);
                 let data = match kind {
                     Kind::Subject => Data::Subject(px.map(|p| if is(p) { 255 } else { 0 }).collect()),
                     Kind::Depth => Data::Depth(px.map(|p| depth_value(if is(p) { 20.0 } else { 80.0 })).collect()),
                 };
-                w.put(*n as u64, frames.span(*n), &Map { width: rgb.width, height: rgb.height, data })?;
+                let map = Map { width: rgb.width, height: rgb.height, data };
+                w.put_found(*n as u64, frames.span(*n), &map, u8::from(lost))?;
                 MADE.fetch_add(1, Ordering::SeqCst);
             }
             Ok(done(false, left.len()))

@@ -41,6 +41,9 @@ pub enum Error {
     Model(String),
     /// The caller stopped it.
     Stopped,
+    /// What was kept of a run is damaged, or another run has thrown it away: it can go on from what is
+    /// still there.
+    Gone,
 }
 
 impl std::fmt::Display for Error {
@@ -53,6 +56,7 @@ impl std::fmt::Display for Error {
             }
             Error::Model(e) => write!(f, "the model did not work: {e}"),
             Error::Stopped => write!(f, "it was stopped"),
+            Error::Gone => write!(f, "what was kept of it is damaged or gone. Follow it again"),
         }
     }
 }

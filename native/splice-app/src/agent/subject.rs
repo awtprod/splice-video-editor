@@ -168,8 +168,9 @@ fn nothing_to_go_by(p: &Project, clip: &ClipId) -> Result<(), String> {
 }
 
 /// The frame the assistant was shown at `at` (seconds, or none: the playhead's), and where `clip` was in it.
-/// Whatever takes a place from the assistant, for a mask of any shape, turns it with this
-/// ([`InFrame::picture`]).
+/// Whatever takes a place from the assistant for a mask that reads a map (or for what a map says there) turns it
+/// with this ([`InFrame::picture`]). Not for a drawn mask: that lies on the steadied picture
+/// ([`PictureMap::of`](crate::effects::PictureMap::of)).
 pub(super) fn shown(app: &SpliceApp, clip: &ClipId, at: &Value) -> Result<InFrame, String> {
     let p = app.doc.project();
     let t = time_of(p, at)?.unwrap_or(app.doc.editor.time);
@@ -180,7 +181,7 @@ pub(super) fn shown(app: &SpliceApp, clip: &ClipId, at: &Value) -> Result<InFram
     // (Its times have three decimals: that may be the frame before.)
     let frame = p.frame_rate.frame_floor(t);
     let seen = app.subject.seen.lock().unwrap_or_else(|e| e.into_inner());
-    let there = seen.iter().filter(|s| s.clip == *clip && (s.frame - frame).abs() <= 1);
+    let there = seen.iter().filter(|s| s.clip == *clip && (s.frame - frame).abs() <= 1 && s.holds(p));
     there.min_by_key(|s| (s.frame - frame).abs()).cloned().ok_or_else(|| {
         format!("Look at {:.3} s first: x and y are counted in the frame you were shown.", t.as_secs_f64())
     })

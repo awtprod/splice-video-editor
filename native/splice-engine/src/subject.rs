@@ -25,20 +25,22 @@ use splice_models::subject::shot::{self, Found, OBJECTS, Picture, Plan, here};
 use splice_models::subject::{Eyes, Point};
 
 use crate::maps::{
-    About, Beside, CANCELLED, Content, Control, Data, Frames, Go, Made, Map, Maps, Notes, Of, Shows, Upright, Writer,
+    About, Beside, CANCELLED, Content, Control, Data, Frames, Go, Made, Map, Maps, Of, Shows, Upright, Writer,
     click_time,
 };
 
-/// What works it out, and the version of that and of how its edge is laid: with another one, all maps are
-/// made anew.
+/// What works it out, and the version of that, of how its edge is laid and of what is remembered on the way
+/// ([`Beside`]: nothing else says which a file of it is): with another one, all maps are made anew.
 const BY: &str = "EdgeTAM";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// The longer side of a map at most, samples.
 const LONGEST: u32 = 1920;
 /// Pictures looked at side by side.
 const SIDE: usize = 3;
 /// Going backwards, so many pictures are read at once: a file is read forwards only.
 const BLOCK: usize = 12;
+/// So often it is begun again when something kept of it is gone in the middle.
+const TRIES: usize = 3;
 
 /// What is to be found, and where.
 pub struct Asked {
@@ -100,7 +102,7 @@ pub fn check(clicks: &[Click]) -> Result<(), String> {
 }
 
 pub(crate) use lost::asked;
-pub use lost::{LIKE_THIS, Lost, Uncovered, lost, uncovered};
+pub use lost::{LIKE_THIS, Lost, Uncovered, lost, told, uncovered};
 
 /// Milliseconds a picture took when something was followed last. Until then what it took on the machine
 /// this was made on (1920 wide, 20 processor cores).
@@ -204,8 +206,7 @@ where
                 let about = about(&a.clicks, &a.file);
                 if a.maps.frames(&about.id(), n as u64..=n as u64).is_empty() {
                     let mut writer = a.maps.write(&about)?;
-                    a.maps.not_found(writer.id()).add(n as u64, found.lost)?;
-                    writer.put(n as u64, looked.frames.span(n), &map)?;
+                    writer.put_found(n as u64, looked.frames.span(n), &map, found.lost)?;
                 }
             }
             Ok(Outlined { frame: n as u64, map, kept: whole, lost: found.lost })
@@ -219,16 +220,32 @@ where
         let about = about(&a.clicks, &a.file);
         let id = about.id();
         let (first, last) = frames.shown(&a.shows);
-        let have = a.maps.frames(&id, first as u64..=last as u64);
-        let mut left: BTreeSet<i64> = (first as i64..=last as i64).filter(|n| !have.contains(&(*n as u64))).collect();
         let mut writer = a.maps.write(&about)?;
-        let there: BTreeSet<u64> = a.maps.frames(&id, ..).into_iter().collect();
-        let (mut beside, mut lost) = (a.maps.beside(&id, &|n| there.contains(&n)), a.maps.not_found(&id));
-        let to = Place { writer: &mut writer, beside: &mut beside, lost: &mut lost };
-        let went = self.run(a, &plan, &mut frames, &mut left, to, control);
+        let mut beside: Option<Beside> = None;
+        let mut tries = 0;
+        let went = loop {
+            let have: BTreeSet<u64> = a.maps.frames(&id, ..).into_iter().collect();
+            let mut left = (first as i64..=last as i64).filter(|n| !have.contains(&(*n as u64))).collect();
+            let there = |n| have.contains(&n);
+            let beside = match &mut beside {
+                Some(b) => {
+                    b.again(&a.maps, &id, &there);
+                    b
+                }
+                none => none.insert(a.maps.beside(&id, &there)),
+            };
+            tries += 1;
+            match self.run(a, &plan, &mut frames, &mut left, (&mut writer, beside), control) {
+                // (Another window has followed the same thing, and thrown away what it needs no more.)
+                Ok(None) if tries < TRIES => {}
+                Ok(None) => break Err(said(Error::Gone)),
+                Ok(Some(word)) => break Ok(word),
+                Err(e) => break Err(e),
+            }
+        };
+        let beside = beside.expect("made in the loop");
         if let Ok(Go::Cancel) = went {
             beside.forget();
-            lost.forget();
             writer.forget()?;
             return Err(CANCELLED.into());
         }
@@ -237,30 +254,23 @@ where
     }
 }
 
-/// Where a run puts what it finds.
-struct Place<'a> {
-    writer: &'a mut Writer,
-    beside: &'a mut Beside,
-    lost: &'a mut Notes,
-}
-
 impl<E: Eyes, F: Fn() -> Result<E, String>> Finding<E, F> {
     /// Puts all that is `left` to do into the map: what earlier clicks made and these do not change, then
-    /// what has to be looked for.
+    /// what has to be looked for. `None`: something kept of it was gone, and another go is needed.
     fn run(
         &self,
         a: &Asked,
         plan: &Plan,
         frames: &mut Frames,
         left: &mut BTreeSet<i64>,
-        Place { writer, beside, lost }: Place,
+        (writer, beside): (&mut Writer, &mut Beside),
         control: &Control,
-    ) -> Result<Go, String> {
-        let of = left.len();
+    ) -> Result<Option<Go>, String> {
+        let of = writer.written() + left.len();
         for before in (1..a.clicks.len()).rev() {
             let Ok(was) = self::plan(frames, &a.clicks[..before]) else { continue };
             let old = about(&a.clicks[..before], &a.file).id();
-            let (Some(first), Some(last)) = (left.first(), left.last()) else { return Ok(Go::On) };
+            let (Some(first), Some(last)) = (left.first(), left.last()) else { return Ok(Some(Go::On)) };
             let not = a.maps.lost(&old);
             for n in a.maps.frames(&old, *first as u64..=*last as u64) {
                 if !left.contains(&(n as i64)) || !plan.same(&was, n as i64) {
@@ -268,18 +278,18 @@ impl<E: Eyes, F: Fn() -> Result<E, String>> Finding<E, F> {
                 }
                 match control.step(writer.written(), of) {
                     Go::On => {}
-                    word => return Ok(word),
+                    word => return Ok(Some(word)),
                 }
                 if let Some(map) = a.maps.frame(&old, n) {
-                    lost.add(n, not.get(&n).copied().unwrap_or(0))?;
-                    writer.put(n, frames.span(n as usize), &map)?;
+                    let lost = not.get(&n).copied().unwrap_or(0);
+                    writer.put_found(n, frames.span(n as usize), &map, lost)?;
                     left.remove(&(n as i64));
                 }
             }
             beside.take_over(&a.maps.beside(&old, &|_| true), &|object, n| plan.same_way(&was, object, n));
         }
         if left.is_empty() {
-            return Ok(Go::On);
+            return Ok(Some(Go::On));
         }
         let eyes = (self.open)()?;
         // (How far it is counts the pictures, also those that only lie on the way.)
@@ -308,18 +318,17 @@ impl<E: Eyes, F: Fn() -> Result<E, String>> Finding<E, F> {
         };
         let mut keep = |n: i64, picture: &Picture, found: &Found| {
             let map = laid(picture, &found.cells, upright);
-            lost.add(n as u64, found.lost)
-                .and_then(|()| writer.put(n as u64, spans[&n], &map))
-                .map_err(Error::Model)?;
+            writer.put_found(n as u64, spans[&n], &map, found.lost).map_err(Error::Model)?;
             done.set(writer.written());
             Ok(if ask() { shot::Go::On } else { shot::Go::Stop })
         };
         let went = shot::follow(&eyes, plan, SIDE, &wanted, &mut picture, beside, &mut keep);
         paced(read.get(), begun.elapsed().saturating_sub(waited.get()));
         match (word.get(), went) {
-            (Go::Cancel, _) => Ok(Go::Cancel),
-            (Go::Stop, _) => Ok(if writer.written() < of { Go::Stop } else { Go::On }),
-            (Go::On, went) => went.map(|_| Go::On).map_err(said),
+            (Go::Cancel, _) => Ok(Some(Go::Cancel)),
+            (Go::Stop, _) => Ok(Some(if writer.written() < of { Go::Stop } else { Go::On })),
+            (Go::On, Err(Error::Gone)) => Ok(None),
+            (Go::On, went) => went.map(|_| Some(Go::On)).map_err(said),
         }
     }
 }
