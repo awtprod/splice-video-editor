@@ -1,24 +1,19 @@
 //! follow PACKS_DIR FRAMES.rgb WxH OUT START FRAMES x,y,keep[,frame[,object]]...
 //! A shot from its clicks. Writes OUT.bin (for each frame: its number, 0, 256x256 numbers) and OUT.a8 (for
-//! each frame from START on the share of each pixel). For measuring; SIDE, THREADS, PLAIN=1 (no edge).
+//! each frame from START on the share of each pixel). For measuring; SIDE, CORES.
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use splice_models::subject::edge::{Edge, lay};
 use splice_models::subject::shot::*;
 use splice_models::subject::*;
-use splice_models::{Net, packs};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let stop = AtomicBool::new(false);
-    let pack = packs::named("subject").unwrap();
-    let threads = env("THREADS", 4.0) as usize;
     let t = Instant::now();
-    let nets =
-        Subject::new(FILES.map(|f| Net::open(&pack.checked(a[1].as_ref(), f, &stop).unwrap(), threads).unwrap()));
-    let nets = nets.unwrap();
+    let nets = Subject::open(a[1].as_ref(), env("CORES", 20.0) as usize, &stop).unwrap();
     println!("open {:?}", t.elapsed());
     let (w, h) = a[3].split_once('x').map(|(w, h)| (w.parse::<usize>().unwrap(), h.parse::<usize>().unwrap())).unwrap();
     let (start, n): (i64, i64) = (a[5].parse().unwrap(), a[6].parse().unwrap());

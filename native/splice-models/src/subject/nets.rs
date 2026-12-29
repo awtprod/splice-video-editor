@@ -1,9 +1,13 @@
 //! The nets that outline and remember: EdgeTAM's four graphs, and what goes round each of them.
 
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
 use super::shot::Picture;
 use super::{CELLS, Eyes, Outline, Point, REMEMBERED};
 use crate::Error;
 use crate::net::{In, Net, Out};
+use crate::packs;
 
 /// The nets see every picture as a square this wide.
 pub const SIDE: usize = 1024;
@@ -64,6 +68,21 @@ pub struct Memory {
 }
 
 impl Subject {
+    /// Opens the pack's files in `folder`, for a machine with `cores`. Each is checked first.
+    ///
+    /// Pictures are looked at side by side ([`super::shot::follow`]), everything else is one step after
+    /// the other: so that gets more of the processor. (The nets' threads are as urgent as the one that
+    /// opens them.)
+    pub fn open(folder: &Path, cores: usize, stop: &AtomicBool) -> Result<Subject, Error> {
+        let pack = packs::named("subject").ok_or(Error::NoModel)?;
+        let threads = [cores / 5, cores * 2 / 5, cores * 2 / 5, cores * 2 / 5];
+        let mut nets = Vec::with_capacity(4);
+        for (file, threads) in FILES.iter().zip(threads) {
+            nets.push(Net::open(&pack.checked(folder, file, stop)?, threads.clamp(1, 8))?);
+        }
+        Subject::new(nets.try_into().map_err(|_| odd())?)
+    }
+
     pub fn new([encoder, decoder, attention, memory]: [Net; 4]) -> Result<Subject, Error> {
         // Both are the same for every picture.
         let picture = vec![0.0; 3 * SIDE * SIDE];
