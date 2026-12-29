@@ -370,6 +370,41 @@ fn first_play_of_a_slow_source() -> Option<(f64, String)> {
     Some((worst, format!("{worst:.0} ms, {slowest}")))
 }
 
+/// The process ends right after the application, and the graphics driver's libraries with it: a
+/// thread still drawing then crashes in them.
+#[test]
+fn nothing_is_drawn_any_more_once_the_application_is_gone() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let _serial = serial();
+    let dir = common::scratch("int-gone");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m, 2);
+    let inner = splice_app::engine::resolver(Default::default());
+    // The first look-up of a file takes a while: 1 while it does, 2 when it is over.
+    let frame = std::sync::Arc::new(AtomicU8::new(0));
+    let state = frame.clone();
+    let slow: splice_engine::MediaResolver = std::sync::Arc::new(move |media| {
+        if state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            std::thread::sleep(Duration::from_millis(1500));
+            state.store(2, Ordering::Release);
+        }
+        inner(media)
+    });
+    app.program.renderer = Box::new(splice_app::engine::EngineRenderer::with_resolver(256, slow));
+    app.program_force = true;
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let started = Instant::now();
+    while frame.load(Ordering::Acquire) == 0 {
+        assert!(started.elapsed() < Duration::from_secs(30), "a frame is asked for");
+        h.step();
+    }
+    drop(h);
+    assert_eq!(frame.load(Ordering::Acquire), 2, "the frame that was being drawn is over");
+    // (What finds files for the thread is held by it to its end.)
+    assert_eq!(std::sync::Arc::strong_count(&frame), 1, "the thread that draws has ended");
+}
+
 #[test]
 fn export_dialog_cancel_leaves_the_file_then_an_export_ffprobe_reads() {
     let _serial = serial();
