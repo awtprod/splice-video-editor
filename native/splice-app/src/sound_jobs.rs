@@ -57,6 +57,15 @@ pub enum Window {
     Duck,
 }
 
+impl Window {
+    fn title(self) -> &'static str {
+        match self {
+            Window::Normalise => "Normalise volume",
+            Window::Duck => "Duck music under speech",
+        }
+    }
+}
+
 /// What was asked for, for when it has been listened to.
 enum Asked {
     Normalise { clips: Vec<ClipId>, to: Target },
@@ -116,6 +125,11 @@ impl State {
     /// Stops listening; whether it was. What would be found is not of the sequence open now.
     pub(crate) fn forget(&mut self) -> bool {
         self.job.take().is_some()
+    }
+
+    /// The title of the window that is open, unless something is being listened to for it.
+    pub(crate) fn title(&self) -> Option<&'static str> {
+        self.window.filter(|_| self.job.is_none()).map(Window::title)
     }
 
     /// How much has been listened to, while something is.
@@ -434,10 +448,10 @@ impl SpliceApp {
         match self.sound_jobs.window {
             None => return,
             Some(Window::Normalise) => {
-                window("Normalise volume").open(&mut open).show(ctx, |ui| self.normalise_ui(ui));
+                window(Window::Normalise.title()).open(&mut open).show(ctx, |ui| self.normalise_ui(ui));
             }
             Some(Window::Duck) => {
-                window("Duck music under speech").open(&mut open).show(ctx, |ui| self.duck_ui(ui));
+                window(Window::Duck.title()).open(&mut open).show(ctx, |ui| self.duck_ui(ui));
             }
         }
         if !open {

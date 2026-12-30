@@ -4,8 +4,8 @@
 //! [`ByHand::by_hand`] shows such a value and leaves it alone.
 //!
 //! What is typed may have a comma for the point (`1,5`), and the unit given to
-//! [`ByHand::by_hand`] with it (`3200K`). Escape takes back what was typed where a field takes its
-//! text only when it is left (`update_while_editing(false)`); the others take every key.
+//! [`ByHand::by_hand`] with it (`3200K`). It is taken once, when the field is left: taken with
+//! every key, `150` would be three steps to undo (1, 15 and 150). Escape takes it back.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -98,7 +98,8 @@ pub trait ByHand: Sized {
 }
 
 /// [`ByHand::by_hand`] for a field that writes its number in its own way (decibels, `L30`): `read`
-/// is asked only for a text that is not the one it shows.
+/// is asked only for a text that is not the one it shows. Whoever stores its value asks
+/// [`left_with_escape`] first.
 pub(crate) fn shown_as<'a>(
     field: egui::DragValue<'a>,
     show: impl Fn(f64) -> String + 'a,
@@ -108,6 +109,7 @@ pub(crate) fn shown_as<'a>(
     let shown = shows.clone();
     field
         .clamp_existing_to_range(false)
+        .update_while_editing(false)
         .custom_formatter(move |v, _| {
             let text = show(v);
             shows.borrow_mut().clone_from(&text);
@@ -137,7 +139,7 @@ macro_rules! by_hand {
             fn telling(self, ui: &Ui, unit: &'static str, typed: &Rc<Typed>) -> Self {
                 let (format, left) = (ui.style().number_formatter.clone(), left_with_escape(ui.ctx()));
                 let (shows, reads) = (typed.clone(), typed.clone());
-                let me = self.$keep($how);
+                let me = self.$keep($how).update_while_editing(false);
                 let me = if unit.is_empty() { me } else { me.suffix(unit) };
                 me.custom_formatter(move |v, decimals| {
                     shows.whole.set(*decimals.end() == 0);
@@ -196,10 +198,10 @@ mod tests {
                     let mut out = ctx.run_ui(raw, |ui| {
                         let r = if field {
                             let w = egui::DragValue::new(&mut v).range(-4.0..=4.0).max_decimals(2);
-                            ui.add(w.by_hand(ui, " EV").update_while_editing(false))
+                            ui.add(w.by_hand(ui, " EV"))
                         } else {
                             let w = egui::Slider::new(&mut v, -4.0..=4.0).max_decimals(2);
-                            ui.add(w.by_hand(ui, " EV").update_while_editing(false))
+                            ui.add(w.by_hand(ui, " EV"))
                         };
                         (changed, rect) = (r.changed(), r.rect);
                         note_escape(ui.ctx());

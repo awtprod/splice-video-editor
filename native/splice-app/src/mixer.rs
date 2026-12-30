@@ -17,7 +17,7 @@ use splice_model::schema::TrackKind;
 use crate::app::SpliceApp;
 use crate::automation::Curve;
 use crate::commands::Command;
-use crate::number::{ByHand as _, number, shown_as};
+use crate::number::{ByHand as _, left_with_escape, number, shown_as};
 use crate::sound_fx::FxTarget;
 use crate::theme;
 
@@ -111,10 +111,11 @@ impl SpliceApp {
                         .on_hover_text(format!("A{t} pan"))
                         .on_disabled_hover_text(automated_text(t, Curve::Pan));
                     pr.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, format!("A{t} pan")));
-                    if pr.changed() {
+                    let changed = pr.changed() && !left_with_escape(ui.ctx());
+                    if changed {
                         self.preview_mix(t, MixPatch { pan: Some(pan), ..Default::default() });
                     }
-                    if pr.drag_stopped() || (pr.changed() && !pr.dragged()) {
+                    if pr.drag_stopped() || (changed && !pr.dragged()) {
                         self.pending.push(Command::TrackPan(t, pan));
                     }
                     // Fader and meter side by side.

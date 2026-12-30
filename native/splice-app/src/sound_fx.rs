@@ -95,7 +95,7 @@ pub(crate) fn field(
 ) -> Field {
     let held: Option<f64> = ui.data(|d| d.get_temp(id));
     let mut v = held.unwrap_or(now);
-    let r = ui.add(build(egui::DragValue::new(&mut v).by_hand(ui, "")).update_while_editing(false));
+    let r = ui.add(build(egui::DragValue::new(&mut v).by_hand(ui, "")));
     if r.dragged() && !r.drag_stopped() {
         ui.data_mut(|d| d.insert_temp(id, v));
     } else if held.is_some() {

@@ -16,6 +16,7 @@ use splice_model::schema::{Clip, ClipKind};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
+use crate::number::ByHand as _;
 use crate::roll_text;
 use crate::theme;
 use crate::title_ui::Field;
@@ -178,8 +179,8 @@ impl SpliceApp {
             let mut v = self.inspector.title.number.filter(|(k, _)| *k == KEY).map_or(saved, |(_, v)| v);
             // (The arrow keys go by whole numbers, the only ones that are kept.)
             let step = if ui.memory(|m| m.has_focus(ui.next_auto_id())) { 1.0 } else { 0.1 };
-            let field = egui::DragValue::new(&mut v).range(1.0..=9999.0).clamp_existing_to_range(false);
-            let r = ui.add(field.speed(step).max_decimals(2).suffix(" pixels a frame")).labelled_by(l.id);
+            let field = egui::DragValue::new(&mut v).range(1.0..=9999.0).by_hand(ui, " pixels a frame");
+            let r = ui.add(field.speed(step).max_decimals(2)).labelled_by(l.id);
             let r = r.on_hover_text(
                 "Whole numbers move evenly. The clip is made as long as the speed takes; no other clip is moved.",
             );

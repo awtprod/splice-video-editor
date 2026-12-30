@@ -117,6 +117,20 @@ pub enum Window {
     DeleteAll,
 }
 
+impl Window {
+    fn title(self) -> &'static str {
+        match self {
+            Window::Model => "Speech model",
+            Window::Fillers => "Remove fillers",
+            Window::Repeats => "Remove repeats",
+            Window::Pauses => "Shorten pauses",
+            Window::Captions => "Captions from speech",
+            Window::Delete => "Delete this transcript",
+            Window::DeleteAll => "Delete all transcripts",
+        }
+    }
+}
+
 /// What of it is kept in the preferences.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -189,6 +203,11 @@ pub struct State {
 }
 
 impl State {
+    /// The title of the window that is open.
+    pub(crate) fn title(&self) -> Option<&'static str> {
+        self.window.map(Window::title)
+    }
+
     pub fn new(config: &std::path::Path) -> State {
         State {
             models: config.join("speech"),

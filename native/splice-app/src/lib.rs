@@ -36,6 +36,7 @@ pub mod export_ui;
 pub mod finish_ui;
 pub mod flows;
 pub mod following;
+mod front_window;
 pub mod full_screen;
 pub mod grade;
 pub mod grade_looks;

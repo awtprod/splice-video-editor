@@ -990,16 +990,18 @@ impl SpliceApp {
                     .on_hover_text(format!("{name} pan"))
                     .on_disabled_hover_text(crate::mixer::automated_text(n, Curve::Pan));
                 use splice_model::edit::project_ops::MixPatch;
-                if g.changed() {
+                let escaped = crate::number::left_with_escape(ui.ctx());
+                let (gained, panned) = (g.changed() && !escaped, p.changed() && !escaped);
+                if gained {
                     self.preview_mix(n, MixPatch { gain: Some(gain), ..Default::default() });
                 }
-                if p.changed() {
+                if panned {
                     self.preview_mix(n, MixPatch { pan: Some(pan), ..Default::default() });
                 }
-                if g.drag_stopped() || (g.changed() && !g.dragged()) {
+                if g.drag_stopped() || (gained && !g.dragged()) {
                     self.pending.push(Command::TrackGain(n, gain));
                 }
-                if p.drag_stopped() || (p.changed() && !p.dragged()) {
+                if p.drag_stopped() || (panned && !p.dragged()) {
                     self.pending.push(Command::TrackPan(n, pan));
                 }
             }
