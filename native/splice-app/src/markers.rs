@@ -13,7 +13,6 @@ use splice_model::{ClipId, Time};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
-use crate::number::ByHand as _;
 use crate::system_clipboard::{Limited, field_limit};
 use crate::theme;
 
@@ -381,7 +380,7 @@ impl SpliceApp {
                 }
                 ui.label(RichText::new(if r.clip.is_some() { "clip" } else { "sequence" }).small().color(theme::MUTED));
                 let mut frames = r.duration.map_or(0, |d| rate.frame_round(d));
-                let resp = ui.add(egui::DragValue::new(&mut frames).range(0..=86_400).by_hand(ui, " fr").speed(0.2));
+                let resp = ui.add(egui::DragValue::new(&mut frames).range(0..=86_400).suffix(" fr").speed(0.2));
                 if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                     let patch = MarkerPatch { duration: Some(rate.frames(frames)), ..Default::default() };
                     self.pending.push(Command::EditMarker(r.id.clone(), Some(Box::new(patch))));

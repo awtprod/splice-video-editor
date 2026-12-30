@@ -172,13 +172,18 @@ fn place_of(galley: &Galley, letters: &Range<usize>) -> Rect {
 }
 
 impl SpliceApp {
+    /// Whether keys are for words selected in the Text panel, which was clicked in last.
+    pub(crate) fn words_selected(&self) -> bool {
+        let p = &self.speech.panel;
+        p.active && p.selected.is_some() && self.visible.contains(&crate::app::Tab::Text)
+    }
+
     /// The keys that are for the Text panel while it was clicked in last.
     pub(crate) fn text_key(&mut self, key: Key, mods: Modifiers) -> Option<Command> {
-        let p = &mut self.speech.panel;
-        let selected = p.active && p.selected.is_some() && self.visible.contains(&crate::app::Tab::Text);
-        if !selected || mods.any() {
+        if !self.words_selected() || mods.any() {
             return None;
         }
+        let p = &mut self.speech.panel;
         match key {
             Key::Delete | Key::Backspace if p.of == Of::Sequence => Some(Command::Speech(Do::CutSelected)),
             Key::Escape => {

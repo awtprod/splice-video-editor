@@ -21,6 +21,17 @@ pub struct Typing {
     left: Option<Id>,
     /// The keys pressed in this frame, for the next: meanwhile they are nobody's.
     held: Vec<Event>,
+    /// The field that is typed in, and how many there have been: a field that is left and entered
+    /// again is another.
+    field: Option<Id>,
+    fields: u64,
+}
+
+impl Typing {
+    /// Which visit to a field this is, while one is typed in.
+    pub(crate) fn visit(&self) -> Option<u64> {
+        self.field.map(|_| self.fields)
+    }
 }
 
 /// Whether the project can be saved with this dialog open: it stays as it is then.
@@ -106,6 +117,11 @@ impl SpliceApp {
         let left = self.typing.left.is_some();
         self.typing.keyboard = left || ctx.egui_wants_keyboard_input();
         self.typing.text = left || ctx.text_edit_focused();
+        let field = ctx.memory(egui::Memory::focused).filter(|_| ctx.text_edit_focused());
+        if field != self.typing.field {
+            self.typing.field = field;
+            self.typing.fields += 1;
+        }
         crate::number::note_escape(ctx);
     }
 }

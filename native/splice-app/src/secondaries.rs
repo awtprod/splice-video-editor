@@ -221,7 +221,8 @@ fn number(
         .speed(0.25)
         .max_decimals(1)
         .prefix(prefix)
-        .by_hand(ui, suffix);
+        .by_hand(ui, suffix)
+        .update_while_editing(false);
     let r = ui.add_sized([width, 18.0], edit);
     say(&r, egui::Role::SpinButton, v, name);
     (r.changed() || r.drag_stopped()).then(|| (v, !r.dragged() || r.drag_stopped()))
@@ -544,7 +545,8 @@ impl SpliceApp {
                     .range(prop.min..=prop.max)
                     .speed((range.1 - range.0) / 400.0)
                     .max_decimals(2)
-                    .by_hand(ui, prop.suffix),
+                    .by_hand(ui, prop.suffix)
+                    .update_while_editing(false),
             );
             say(&number, egui::Role::SpinButton, v, &text);
             let r = bar | number;

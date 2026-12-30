@@ -1076,7 +1076,8 @@ impl SpliceApp {
                             egui::DragValue::new(&mut v).range(prop.min..=prop.max).by_hand(ui, prop.suffix).speed(0.5),
                         )
                         .labelled_by(l.id);
-                    r.drag_stopped() || (r.lost_focus() && !r.dragged()) || (r.changed() && !r.dragged())
+                    // (Not when it is only left: at another time that would be another keyframe.)
+                    r.drag_stopped() || (r.changed() && !r.dragged())
                 };
                 if !animated {
                     match prop.name {

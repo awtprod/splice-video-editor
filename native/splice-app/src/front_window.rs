@@ -10,7 +10,8 @@ use crate::commands::Command;
 impl SpliceApp {
     /// At the start of a frame: whether Escape was pressed for the window in front, which is then
     /// closed as by its own button. Not while something is typed (that is left first), dragged or
-    /// chosen from a list; nor while a tool is in hand, which is put away first.
+    /// chosen from a list; nor in trim mode, with words selected in the Text panel or with a tool in
+    /// hand, which Escape ends first.
     pub(crate) fn escape_closes(&mut self, ctx: &Context) -> bool {
         let escape = ctx.input(|i| {
             let plain = |e: &egui::Event| {
@@ -25,6 +26,9 @@ impl SpliceApp {
             || egui::Popup::is_any_open(ctx)
             || ctx.dragged_id().is_some()
             || ctx.drag_stopped_id().is_some()
+            || self.trim.is_some()
+            || self.words_selected()
+            || self.effects.picking
             || self.depth_picking()
             || self.subject.in_hand().is_some()
             || self.secondary_picking().is_some()
@@ -43,7 +47,8 @@ impl SpliceApp {
         ];
         let layers: Vec<LayerId> = ctx.memory(|m| m.layer_ids().collect());
         let height = |title: &str| {
-            let layer = LayerId::new(Order::Middle, Id::unique(title));
+            // (As egui names it: by the text a title may have.)
+            let layer = LayerId::new(Order::Middle, Id::unique(Some(title)));
             layers.iter().position(|l| *l == layer)
         };
         let Some((_, close)) = open.into_iter().flatten().max_by_key(|(title, _)| height(title)) else { return false };

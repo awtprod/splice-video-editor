@@ -432,8 +432,7 @@ fn typing_goes_on_after_a_save() {
     fill(&mut h, "Size", "5");
     press(&mut h, Modifiers::COMMAND, Key::S);
     type_text(&mut h, "3");
-    press(&mut h, Modifiers::NONE, Key::Enter);
-    steps(&mut h, 2);
+    leave(&mut h);
     let style = h.state().doc.project().clip(&one).unwrap().title_style.clone().unwrap();
     assert_eq!(style["fontSize"].as_f64(), Some(53.0));
 
@@ -735,37 +734,37 @@ fn number_at(h: &mut App<'_>, i: usize) -> Pos2 {
 }
 
 /// Types into every number field there is: `12` is one step to undo, not one for the `1` as well,
-/// and with Escape it is taken back. How many of them made one, of how many.
+/// and typing in the same field again is another. How many of them made steps, of how many.
 fn type_in_all(h: &mut App<'_>, id: &ClipId, tab: Tab) -> (usize, usize) {
     let fields = h.get_all_by_role(Role::SpinButton).count();
     let mut all = 0;
     for i in 0..fields {
-        for (key, most) in [(Key::Escape, 0), (Key::Enter, 1)] {
-            let was = h.state().doc.project().clone();
-            let before = depth(h);
+        let was = h.state().doc.project().clone();
+        let before = depth(h);
+        for (n, (text, key)) in [("12", Key::Enter), ("23", Key::Escape)].into_iter().enumerate() {
             let at = number_at(h, i);
             click_at(h, at);
             let what = h.get_all_by_role(Role::SpinButton).nth(i).unwrap().accesskit_node().label();
-            let what = format!("{tab:?} {i} {what:?}, {key:?}");
+            let what = format!("{tab:?} {i} {what:?}, {text}");
             if !h.ctx.text_edit_focused() {
                 continue; // (Cannot be changed here.)
             }
             press(h, Modifiers::COMMAND, Key::A);
-            type_text(h, "1");
-            type_text(h, "2");
-            assert_eq!(depth(h), before, "{what}: nothing yet");
+            for letter in text.chars() {
+                type_text(h, &letter.to_string());
+            }
             press(h, Modifiers::NONE, key);
             steps(h, 3);
-            let made = depth(h) - before;
-            assert!(made <= most, "{what}: {made} steps");
+            assert!(depth(h) <= before + n + 1, "{what}: {} steps", depth(h) - before);
             assert!(h.state().selection.contains(id), "{what}: still selected");
-            all += made;
-            if made > 0 {
-                h.state_mut().run(Command::Action(Action::Undo)).unwrap();
-                steps(h, 2);
-            }
-            assert_eq!(**h.state().doc.project(), *was, "{what}: undone");
         }
+        let made = depth(h) - before;
+        all += usize::from(made > 0);
+        for _ in 0..made {
+            h.state_mut().run(Command::Action(Action::Undo)).unwrap();
+        }
+        steps(h, 2);
+        assert_eq!(**h.state().doc.project(), *was, "{tab:?} {i}: undone");
     }
     (all, fields)
 }
@@ -808,36 +807,52 @@ fn a_number_typed_in_the_effects_is_one_step() {
     assert!(fields >= before + 12 && all >= fields - 2, "{all} of {fields}, {before} before");
 }
 
-/// It is taken for the clip it was typed for, also where the next one shows the same number.
+/// On the ruler, at `secs`.
+fn on_ruler(h: &App<'_>, secs: i64) -> Pos2 {
+    let t = &h.state().timeline;
+    t.rect.min + egui::vec2(t.x_of(Time::from_secs(secs)), 10.0)
+}
+
+/// An animated value typed at 1 s is a keyframe there and nowhere else, also when the playhead is
+/// moved without Enter; what is then done to the clip is a step of its own.
 #[test]
-fn a_number_is_kept_when_another_clip_is_clicked() {
-    for (tab, label) in [(Tab::Inspector, "Scale"), (Tab::Colour, "Exposure"), (Tab::Colour, "Y ")] {
-        let (mut h, one, two) = two_titles("typing-number-clip", tab);
-        let was = h.state().doc.project().clone();
-        let before = depth(&h);
-        let named = |n: Option<String>| n.is_some_and(|n| n == label.trim());
-        let i = h.get_all_by_role(Role::SpinButton).position(|n| named(n.accesskit_node().label())).unwrap();
-        let at = number_at(&mut h, i);
-        click_at(&mut h, at);
-        press(&mut h, Modifiers::COMMAND, Key::A);
-        type_text(&mut h, "0.3");
-        let at = on_timeline(&h, &two);
-        h.event(Event::PointerMoved(at));
-        // (The press alone: a clip that is dragged is never clicked.)
-        for pressed in [true, false] {
-            h.event(Event::PointerButton {
-                pos: at,
-                button: PointerButton::Primary,
-                pressed,
-                modifiers: Modifiers::NONE,
-            });
+fn a_number_typed_is_a_keyframe_where_it_was_typed() {
+    for (tab, label, prop) in [(Tab::Inspector, "Scale", "scale"), (Tab::Colour, "Exposure", "exposure")] {
+        for (secs, enter) in [(3, true), (3, false), (8, false)] {
+            let what = format!("{label}, to {secs} s, Enter {enter}");
+            let (mut h, one, _) = two_titles("typing-key", tab);
+            h.state_mut().run(Command::Seek(Time::from_secs(1))).unwrap();
+            let animate = splice_app::commands::KeyEdit::Animate(true);
+            h.state_mut().run(Command::Key { clip: one.clone(), prop, edit: animate }).unwrap();
             steps(&mut h, 3);
-            let now = h.state().doc.project().clone();
-            assert_eq!(depth(&h), before + 1, "{label}: one step");
-            assert_ne!(now.clip(&one), was.clip(&one), "{label}");
-            assert_eq!(now.clip(&two), was.clip(&two), "{label}: the other one is as it was");
+            let (was, before) = (h.state().doc.project().clone(), depth(&h));
+            let named = |n: Option<String>| n.is_some_and(|n| n == label);
+            let i = h.get_all_by_role(Role::SpinButton).position(|n| named(n.accesskit_node().label())).unwrap();
+            let at = number_at(&mut h, i);
+            click_at(&mut h, at);
+            press(&mut h, Modifiers::COMMAND, Key::A);
+            for letter in ["2", ".", "5"] {
+                type_text(&mut h, letter);
+            }
+            if enter {
+                press(&mut h, Modifiers::NONE, Key::Enter);
+            }
+            let at = on_ruler(&h, secs);
+            click_at(&mut h, at);
+            assert!(h.state().doc.editor.time > Time::from_secs(2), "{what}: the playhead moved");
+            let clip = h.state().doc.project().clip(&one).unwrap().clone();
+            let keys: Vec<_> = clip.keyframes.as_ref().unwrap()[prop].iter().map(|k| (k.time, &k.value)).collect();
+            assert_eq!(keys.len(), 1, "{what}: {keys:?}");
+            assert_eq!(keys[0].0, Time::from_secs(1), "{what}");
+            assert_ne!(Some(&clip), was.clip(&one), "{what}");
+            assert_eq!(depth(&h), before + 1, "{what}: one step");
+            h.state_mut().run(Command::SetEnabled(one.clone(), false)).unwrap();
+            assert_eq!(depth(&h), before + 2, "{what}: another one");
+            for _ in 0..2 {
+                h.state_mut().run(Command::Action(Action::Undo)).unwrap();
+            }
+            assert_eq!(**h.state().doc.project(), *was, "{what}: undone");
         }
-        assert!(h.state().selection.contains(&two));
     }
 }
 
@@ -884,4 +899,33 @@ fn escape_closes_the_window_in_front() {
     assert!(!open(&h, "Models") && h.state().selection.contains(&one));
     escape(&mut h);
     assert!(h.state().selection.is_empty());
+
+    // In front is the one that was clicked in last, whichever was opened first.
+    h.state_mut().run(Command::Select(vec![one.clone()], SelectMode::Replace)).unwrap();
+    h.state_mut().run(Command::Models(splice_app::models_ui::Do::Show)).unwrap();
+    h.state_mut().open_proxies();
+    steps(&mut h, 3);
+    let front = |h: &App<'_>, title: &str| {
+        let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique(Some(title)));
+        h.ctx.memory(|m| m.layer_ids().filter(|l| l.order == egui::Order::Middle).last()) == Some(layer)
+    };
+    assert!(front(&h, "Proxies"));
+    let [models, proxies] = ["Models", "Proxies"].map(|t| h.get_by_role_and_label(Role::Window, t).rect());
+    let free = [models.left_top(), models.right_top(), models.left_bottom(), models.right_bottom()]
+        .map(|c| c + (models.center() - c).normalized() * 8.0)
+        .into_iter()
+        .find(|p| !proxies.contains(*p))
+        .expect("a corner of it can be seen");
+    click_at(&mut h, free);
+    assert!(front(&h, "Models"));
+    escape(&mut h);
+    assert!(!open(&h, "Models") && open(&h, "Proxies"));
+
+    // Trim mode ends first.
+    h.state_mut().run(Command::TrimMode(true)).unwrap();
+    steps(&mut h, 2);
+    escape(&mut h);
+    assert!(h.state().trim.is_none() && open(&h, "Proxies"));
+    escape(&mut h);
+    assert!(!open(&h, "Proxies") && h.state().selection.contains(&one));
 }

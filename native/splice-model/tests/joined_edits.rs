@@ -117,3 +117,40 @@ fn a_change_taken_back_costs_no_step_when_the_history_is_full() {
     assert!(!std::sync::Arc::ptr_eq(&state, e.state()));
     assert_eq!((steps, markers(&e)), (full, 60 - full));
 }
+
+/// What is typed in a field, key by key, is one step; the next field's, and anything between, is
+/// another; and it is nobody's joined edit.
+#[test]
+fn what_is_typed_in_one_field_is_one_step() {
+    let mut e = editor();
+    let typed = |e: &mut Editor, field: &str, t: i64| {
+        e.typing(Some(field.into()));
+        mark(e, t);
+        e.typing(None);
+    };
+    typed(&mut e, "1 scale", 1);
+    typed(&mut e, "1 scale", 2);
+    // (What a file says of itself does not end it.)
+    assert!(e.revise_media(&|m| Some(Media { name: "B".into(), ..m.clone() })));
+    typed(&mut e, "1 scale", 3);
+    assert_eq!((markers(&e), e.undo_depth()), (3, 1));
+    assert!(!e.at_joined());
+    typed(&mut e, "2 scale", 4);
+    assert_eq!(e.undo_depth(), 2);
+    mark(&mut e, 5);
+    typed(&mut e, "2 scale", 6);
+    assert_eq!(e.undo_depth(), 4);
+    let depths: Vec<usize> = std::iter::from_fn(|| e.undo().then(|| markers(&e))).collect();
+    assert_eq!(depths, [5, 4, 3, 0]);
+    // After an undo it begins again, and what was undone is gone.
+    e.redo();
+    assert!(e.undo());
+    typed(&mut e, "2 scale", 7);
+    assert_eq!((markers(&e), e.undo_depth(), e.redo_depth()), (1, 1, 0));
+    // The assistant's edits, joined, go on with none that is typed, nor it with theirs.
+    e.join(true);
+    mark(&mut e, 8);
+    e.join(false);
+    typed(&mut e, "2 scale", 9);
+    assert_eq!(e.undo_depth(), 3);
+}

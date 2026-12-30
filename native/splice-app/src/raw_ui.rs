@@ -391,7 +391,8 @@ fn dial(
         .smallest_positive(d.range.0.max(0.01))
         .smart_aim(false)
         .max_decimals(d.decimals)
-        .telling(ui, d.suffix, typed);
+        .telling(ui, d.suffix, typed)
+        .update_while_editing(false);
     let r = ui.add(slider).labelled_by(label);
     let let_go = r.drag_stopped();
     if !r.dragged() && !let_go {
