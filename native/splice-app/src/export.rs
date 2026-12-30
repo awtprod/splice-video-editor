@@ -709,7 +709,7 @@ pub fn start(
         rx,
         started: Instant::now(),
     };
-    let base_lock: crate::engine::SharedBase = Arc::new(std::sync::RwLock::new(base));
+    let base_lock: crate::engine::SharedBase = Arc::new(std::sync::RwLock::new(base.clone()));
     std::thread::Builder::new()
         .name("splice-export".into())
         .spawn(move || {
@@ -717,6 +717,7 @@ pub fn start(
             let result = (|| -> Result<ExportOutcome, String> {
                 let resolver = crate::engine::resolver(base_lock);
                 // (It may have waited since the user was told.)
+                let its = resolver.clone();
                 let (store, find) = (parts.clone().filter(|_| settings.delivery().is_some()), resolver.clone());
                 let lacks = || {
                     store.as_ref().map(|s| splice_audio::parts::not_ready(s, &seq, range, &*find)).unwrap_or_default()
@@ -757,8 +758,15 @@ pub fn start(
                 if let Ok(mut st) = stage.lock() {
                     *st = "Checking the footage and the masks…".into();
                 }
-                splice_engine::export::check_footage(&mut engine, &seq, (first, stop), Some(&cancel))
-                    .map_err(|e| e.to_string())?;
+                // (Here and not before it began: a drive may be slow, or a file there again only now.)
+                let file = |m: &splice_model::schema::Media| its(m).filter(|_| !cancel.load(Ordering::Acquire));
+                let stands = splice_engine::upright::told_now(&seq, base.as_deref(), (first, stop), &file);
+                let ready = splice_engine::export::check_footage(&mut engine, &seq, (first, stop), Some(&cancel))
+                    .map_err(|e| e.to_string());
+                if cancel.load(Ordering::Acquire) {
+                    return Err(splice_engine::EngineError::Cancelled.to_string());
+                }
+                crate::standing::asks_too(ready, stands)?;
                 let (mut audio_report, mut handed) = (None, None);
                 let pictures = pictures(&settings.preset);
                 options.alpha = pictures == Some(Picture::Png { alpha: true });

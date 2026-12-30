@@ -492,7 +492,7 @@ impl SpliceApp {
     pub(crate) fn export_maps_ready(&mut self, s: &ExportSettings) -> Result<(), String> {
         let Some((p, frames)) = self.export_draws(s) else { return Ok(()) };
         let base = self.doc.base_dir().map(Path::to_path_buf);
-        self.know_upright(&p, base.as_deref())?;
+        self.know_upright(&p, base.as_deref());
         if s.lost {
             self.agree_lost(&p, frames)?;
         }
@@ -503,13 +503,14 @@ impl SpliceApp {
     /// The same for the one at `i` in the render queue, of its own project. `agreed`: to what was lost.
     /// (What lost its place in it was agreed to when it was added, and it is as it was then.)
     pub(crate) fn job_maps_ready(&mut self, i: usize, agreed: bool) -> Result<(), String> {
-        self.know_job(i)?;
+        self.know_job(i);
         let job = &self.queue.jobs[i];
         let Some((p, frames)) = job.drawn() else { return Ok(()) };
         let base = job.base().map(Path::to_path_buf);
         // (To what they were told of: a file may have been there again only since.)
-        if self.not_agreed(&p, base.as_deref(), frames, agreed).is_empty() {
-            self.queue.jobs[i].right_upright();
+        if agreed && self.not_agreed(&p, base.as_deref(), frames, true).is_empty() {
+            let yes = self.told_upright(&p, base.as_deref());
+            self.queue.jobs[i].right_upright(&yes);
         }
         let stands = self.job_stands(i);
         if agreed {

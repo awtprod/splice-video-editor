@@ -61,8 +61,7 @@ fn said(p: &Project, base: Option<&Path>, c: &Clip, frames: (i64, i64)) -> Vec<S
     let span = (p.frame_rate.frames(frames.0), p.frame_rate.frames(frames.1));
     let mut out = Vec::new();
     if splice_engine::upright::stands(p, base, c) {
-        let says = format!("{}, then choose “{}” in its menu", splice_engine::upright::STANDS, crate::upright::RIGHT);
-        out.push(Said { says, dated: true, when: Vec::new() });
+        out.push(Said { says: stands_now(), dated: true, when: Vec::new() });
     }
     if model::any(c) {
         let all = model::all_of(c);
@@ -265,10 +264,19 @@ fn lefts(
     said(seq, base, c, frames).into_iter().map(|Said { says, dated, when }| {
         let at = times(seq, &when).filter(|_| !dated).map(|t| format!(" ({t})")).unwrap_or_default();
         let line = format!("“{}” on {}: {says}{at}.", clip_name(seq, c), c.track);
-        let when: Vec<_> = when.iter().map(|w| [w.0.ticks(), w.1.ticks()]).collect();
-        let is = serde_json::json!([p.name, seq.name, c.id, says, when]).to_string();
-        Left { line, is }
+        Left { line, is: is_of(p, seq, c, &says, &when) }
     })
+}
+
+/// [`Left::is`].
+fn is_of(p: &Project, seq: &Project, c: &Clip, says: &str, when: &[Span]) -> String {
+    let when: Vec<_> = when.iter().map(|w| [w.0.ticks(), w.1.ticks()]).collect();
+    serde_json::json!([p.name, seq.name, c.id, says, when]).to_string()
+}
+
+/// What is said of a clip that stands since ([`splice_engine::upright`]).
+fn stands_now() -> String {
+    format!("{}, then choose “{}” in its menu", splice_engine::upright::STANDS, crate::upright::RIGHT)
 }
 
 /// The same, as the user reads it.
@@ -315,6 +323,20 @@ impl SpliceApp {
     ) -> Vec<String> {
         let (all, new) = self.told_left(p, base, frames);
         if agreed && !new { Vec::new() } else { all }
+    }
+
+    /// Which clips of `p` and of the sequences in it stand now, as the user was told.
+    pub(crate) fn told_upright(
+        &self,
+        p: &ValidProject,
+        base: Option<&Path>,
+    ) -> impl Fn(&Project, &Clip) -> bool + use<> {
+        let (p, base) = (p.clone(), base.map(Path::to_path_buf));
+        let told = self.timeline.marks.told.clone();
+        move |seq, c| {
+            splice_engine::upright::stands(seq, base.as_deref(), c)
+                && told.contains(&is_of(&p, seq, c, &stands_now(), &[]))
+        }
     }
 
     /// The lines, and whether there is something new among them.

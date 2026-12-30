@@ -164,7 +164,7 @@ fn an_export_whose_file_was_away_asks_when_it_is_there_again() {
     common::settle(&mut app);
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     steps(&mut h, 5);
-    h.state_mut().queue_export(settings(&dir, "one")).unwrap();
+    h.state_mut().queue_export(ExportSettings { size: Some((320, 180)), ..settings(&dir, "one") }).unwrap();
     let tried = |h: &mut App| {
         steps(h, 3);
         step_until(h, "it is tried", |a| a.queue.unfinished() == 0 && a.export.is_none());

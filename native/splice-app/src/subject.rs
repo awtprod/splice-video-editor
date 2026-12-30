@@ -448,12 +448,12 @@ impl SpliceApp {
     /// The user agrees to what the row of the render queue's export `i` says, and to nothing else that they were
     /// told of. If something else is asked by now, they agree to nothing.
     pub(crate) fn agree_row(&mut self, i: usize) -> Result<(), String> {
-        self.know_job(i)?;
+        self.know_job(i);
         let stands = self.job_stands(i);
-        let job = &mut self.queue.jobs[i];
+        let (job, lines) = (&mut self.queue.jobs[i], stands.clone());
         // (As the row says it: of many it names some.)
         if !stands.is_empty() && job.why().is_some_and(|said| said.contains(&crate::standing::named(stands))) {
-            job.right_upright();
+            job.right_upright(&|seq, c| lines.contains(&splice_engine::upright::line(seq, c)));
         }
         let (maps, job) = (self.shared_maps(), &self.queue.jobs[i]);
         let (Some((p, frames)), Some(said)) = (job.drawn(), job.why()) else { return Ok(()) };

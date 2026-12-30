@@ -502,8 +502,10 @@ fn render_frame(args: &Args) -> Result<ExitCode, Fail> {
         }
     }
     let root = media_root(args);
-    splice_engine::upright::look_at_all(seq, None, &|m| splice_engine::resolve_media(m, root.as_deref()));
-    splice_engine::upright::told(seq, None, (frame, frame + 1)).iter().for_each(|l| eprintln!("warning: {l}"));
+    let find = |m: &splice_model::schema::Media| splice_engine::resolve_media(m, root.as_deref());
+    splice_engine::upright::told_now(seq, None, (frame, frame + 1), &find)
+        .iter()
+        .for_each(|l| eprintln!("warning: {l}"));
     let out = Path::new(out);
     let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
@@ -649,11 +651,10 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     let parts = splice_audio::parts::Store::new(args.get("separated").unwrap_or_default());
     let (sound, range) = (!options.picture_only, options.range);
     let find = |m: &splice_model::schema::Media| splice_engine::resolve_media(m, root.as_deref());
-    splice_engine::upright::look_at_all(seq, None, &find);
     let stand = if args.flag("lost-agreed") {
         Vec::new()
     } else {
-        splice_engine::upright::told(seq, None, splice_engine::export::export_range(seq, options.range)?)
+        splice_engine::upright::told_now(seq, None, splice_engine::export::export_range(seq, options.range)?, &find)
     };
     if !stand.is_empty() {
         let asks = format!("{}\n{}", stand.join("\n"), splice_engine::subject::LIKE_THIS);

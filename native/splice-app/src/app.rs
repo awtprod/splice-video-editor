@@ -780,6 +780,19 @@ impl SpliceApp {
         self.status = Some(Status { text: text.into(), error: false, refusal: false, at: Instant::now() });
     }
 
+    /// The same beside what was said a moment ago: what is found when Splice starts comes from several places.
+    pub(crate) fn notify_too(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        match &mut self.status {
+            Some(s) if !s.refusal && s.at.elapsed() < Duration::from_secs(10) => {
+                // (A long line is cut short: a failure comes first.)
+                let all = if s.error { format!("{} {text}", s.text) } else { format!("{text} {}", s.text) };
+                (s.text, s.at) = (all, Instant::now());
+            }
+            _ => self.notify(text),
+        }
+    }
+
     /// Shows a refusal in the status bar, until the next edit.
     pub fn notify_error(&mut self, text: impl Into<String>) {
         self.status = Some(Status { text: text.into(), error: true, refusal: true, at: Instant::now() });

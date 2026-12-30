@@ -7,44 +7,29 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use splice_engine::upright as engine;
-use splice_model::schema::Media;
-use splice_model::{ClipId, ValidProject, upright as model};
+use splice_model::schema::{Clip, Media};
+use splice_model::{ClipId, Project, ValidProject, upright as model};
 
 use crate::app::SpliceApp;
-
-/// A look at all files that a project needs for this.
-struct Look {
-    of: ValidProject,
-    base: Option<PathBuf>,
-    done: Receiver<()>,
-}
-
-impl Look {
-    fn is_of(&self, p: &ValidProject, base: Option<&Path>) -> bool {
-        ValidProject::ptr_eq(&self.of, p) && self.base.as_deref() == base
-    }
-
-    /// Whether it is over within `wait`.
-    fn is_over(&self, wait: Duration) -> bool {
-        self.done.recv_timeout(wait) != Err(RecvTimeoutError::Timeout)
-    }
-}
 
 /// The looking at files.
 #[derive(Default)]
 pub struct Looking {
     /// The project, and its folder, whose files were looked for.
     of: Option<(ValidProject, Option<PathBuf>)>,
-    running: Option<Look>,
-    /// Those for exports, which wait for them.
-    exports: Vec<Look>,
+    /// Ends when a look does.
+    running: Option<Receiver<()>>,
     /// The user was told of this project's clips.
     told: bool,
     ctx: Option<egui::Context>,
 }
 
-/// How long the interface waits for files that an export needs.
-pub(crate) const WAIT: Duration = Duration::from_millis(500);
+/// How long the interface waits for files before an export.
+const WAIT: Duration = Duration::from_millis(500);
+
+fn is_over(look: &Receiver<()>, wait: Duration) -> bool {
+    look.recv_timeout(wait) != Err(RecvTimeoutError::Timeout)
+}
 
 /// The name of the button that says that a clip is right.
 pub(crate) const RIGHT: &str = "Right as it stands";
@@ -56,7 +41,7 @@ impl SpliceApp {
         let (p, base) = (self.doc.project().clone(), self.doc.base_dir().map(Path::to_path_buf));
         self.timeline.marks.stand_in(base.as_deref());
         if let Some(look) = &self.upright.running {
-            if !look.is_over(Duration::ZERO) {
+            if !is_over(look, Duration::ZERO) {
                 return;
             }
             self.upright.running = None;
@@ -74,10 +59,9 @@ impl SpliceApp {
 
     /// Looks at the files of `p`, a project in the folder `base`, on a thread of its own: a drive may be slow, or
     /// not answer at all.
-    fn look_for_upright(&self, p: ValidProject, base: Option<PathBuf>) -> Option<Look> {
+    fn look_for_upright(&self, p: ValidProject, base: Option<PathBuf>) -> Option<Receiver<()>> {
         let (view, ctx) = (self.proxies.view().clone(), self.upright.ctx.clone());
         let (tx, done) = channel();
-        let look = Look { of: p.clone(), base: base.clone(), done };
         let work = move || {
             let find = |m: &Media| view.find(m, base.as_deref())?.original().map(Path::to_path_buf);
             engine::look_at_all(&p, base.as_deref(), &find);
@@ -86,31 +70,7 @@ impl SpliceApp {
                 ctx.request_repaint();
             }
         };
-        std::thread::Builder::new().name("upright".into()).spawn(work).ok().map(|_| look)
-    }
-
-    /// Whether the files of `p`, which an export is to draw, are looked at as they are now, within `wait`. If
-    /// not: the next time it is asked it may be so.
-    fn is_known(&mut self, p: &ValidProject, base: Option<&Path>, wait: Duration) -> bool {
-        if !model::any(p) {
-            return true;
-        }
-        let began = Instant::now();
-        let all = &mut self.upright.exports;
-        let look = match all.iter().position(|l| l.is_of(p, base)) {
-            Some(i) => all.swap_remove(i),
-            None => match self.look_for_upright(p.clone(), base.map(Path::to_path_buf)) {
-                Some(look) => look,
-                None => return false,
-            },
-        };
-        let over = look.is_over(wait.saturating_sub(began.elapsed()));
-        if !over {
-            // (Those of projects that nobody exports any more end by themselves.)
-            self.upright.exports.retain(|l| !l.is_over(Duration::ZERO));
-            self.upright.exports.push(look);
-        }
-        over
+        std::thread::Builder::new().name("upright".into()).spawn(work).ok().map(|_| done)
     }
 
     /// Another project is open: of that one nothing was told.
@@ -121,38 +81,46 @@ impl SpliceApp {
 
     /// Says once how many clips of the project stand now.
     fn tell_upright(&mut self) {
-        let (p, base) = (self.doc.project(), self.doc.base_dir());
-        let n = p.clips.iter().filter(|c| engine::stands(p, base, c)).count();
-        if n == 0 || std::mem::replace(&mut self.upright.told, true) {
+        if self.upright.told {
             return;
         }
+        let (p, base) = (self.doc.project(), self.doc.base_dir());
+        let n = p.clips.iter().filter(|c| engine::stands(p, base, c)).count();
+        if n == 0 {
+            return;
+        }
+        self.upright.told = true;
         let what = if n == 1 { "1 clip stands".into() } else { format!("{n} clips stand") };
-        self.notify(format!(
+        self.notify_too(format!(
             "{what} upright now that lay on the side when this project was last saved. Look at them: each says on the \
              timeline what to look at."
         ));
     }
 
-    /// Makes sure before an export of `p` that it is known which of its clips stand now, or says why it is not.
-    pub(crate) fn know_upright(&mut self, p: &ValidProject, base: Option<&Path>) -> Result<(), String> {
-        match self.is_known(p, base, WAIT) {
-            true => Ok(()),
-            false => Err("Splice is still looking at the files of this project. Try again in a moment.".into()),
+    /// Before the question about an export of `p`: looks which of its clips stand now, for a moment. What is not
+    /// known by then the export asks about itself, when it reads the files ([`engine::told_now`]).
+    pub(crate) fn know_upright(&mut self, p: &ValidProject, base: Option<&Path>) {
+        if !model::any(p) {
+            return;
         }
+        let began = Instant::now();
+        // (One at a time: on a drive that does not answer none comes to an end.)
+        if self.upright.running.as_ref().is_some_and(|look| !is_over(look, WAIT)) {
+            return;
+        }
+        if self.upright.running.take().is_some() {
+            // (What it found of the open project is still to be told.)
+            self.upright.of = None;
+        }
+        let look = self.look_for_upright(p.clone(), base.map(Path::to_path_buf));
+        self.upright.running = look.filter(|look| !is_over(look, WAIT.saturating_sub(began.elapsed())));
     }
 
     /// The same for the render queue's export `i`.
-    pub(crate) fn know_job(&mut self, i: usize) -> Result<(), String> {
+    pub(crate) fn know_job(&mut self, i: usize) {
         let job = &self.queue.jobs[i];
         let (p, base) = (job.project().clone(), job.base().map(Path::to_path_buf));
-        self.know_upright(&p, base.as_deref())
-    }
-
-    /// Whether it is known for that one, within `wait`.
-    pub(crate) fn job_looked(&mut self, i: usize, wait: Duration) -> bool {
-        let job = &self.queue.jobs[i];
-        let (p, base) = (job.project().clone(), job.base().map(Path::to_path_buf));
-        self.is_known(&p, base.as_deref(), wait)
+        self.know_upright(&p, base.as_deref());
     }
 
     /// Which of `ids` stand now, and nobody has said that they are right.
@@ -175,38 +143,35 @@ impl SpliceApp {
         .map(|_| ())
     }
 
-    /// What is to be asked of the render queue's export `i`, a line for each clip, as far as its files are known
-    /// ([`Self::job_looked`]): one that an earlier Splice left there, or a file was not there when it was added.
+    /// What is to be asked of the render queue's export `i`, a line for each clip, as far as its files are known.
     pub(crate) fn job_stands(&self, i: usize) -> Vec<String> {
         let job = &self.queue.jobs[i];
         job.drawn().map(|(p, frames)| engine::told(&p, job.base(), frames)).unwrap_or_default()
     }
 }
 
-/// `p`, in the folder `base`, as one agreed to: whatever was asked about it, and no more.
-pub(crate) fn agreed(p: &ValidProject, base: Option<&Path>) -> ValidProject {
+/// `p` when the user has said that its clips `yes` are right as they stand ([`engine::agreed`]).
+pub(crate) fn agreed(p: &ValidProject, yes: &dyn Fn(&Project, &Clip) -> bool) -> ValidProject {
     if !model::any(p) {
         return p.clone();
     }
     let mut next = p.to_project();
-    engine::agreed(&mut next, base);
+    engine::agreed(&mut next, yes);
     ValidProject::check(next).unwrap_or_else(|_| p.clone())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc::Sender;
-
     use splice_engine::upright::STANDS;
 
     use super::*;
     use crate::commands::Command;
     use crate::export::ExportSettings;
-    use crate::queue::State;
 
-    /// A drive that does not answer holds up the export and nothing else, and no export goes past it.
+    /// A drive that does not answer does not hold up the interface, and nobody is taken to have agreed to what
+    /// could not be asked: the export asks that itself (tests/upright.rs).
     #[test]
-    fn an_export_waits_for_files_and_the_interface_does_not() {
+    fn an_export_is_asked_about_as_far_as_the_files_are_known() {
         let dir = splice_testmedia::scratch("upright-slow");
         let (flat, phone, file) = (dir.join("flat.mov"), dir.join("phone.mov"), dir.join("p.splice"));
         let of = ["-f", "lavfi", "-i", "testsrc2=s=64x36:r=25:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p"];
@@ -230,48 +195,36 @@ mod tests {
         app.run(Command::Open(file)).unwrap();
         app.wait_background(Duration::from_secs(60));
         let settings = |name: &str| ExportSettings { preset: "prores_proxy".into(), ..ExportSettings::new(name, &dir) };
-        // Its file is not there when it is queued: nobody can be asked about it.
-        app.queue_export(settings("one")).unwrap();
-        // The drive is there again, and slow.
-        let slow = |app: &mut SpliceApp, p: ValidProject| -> Sender<()> {
-            let (tx, done) = channel();
-            let base = app.doc.base_dir().map(Path::to_path_buf);
-            app.upright.exports.push(Look { of: p, base, done });
-            tx
-        };
-        let of = app.queue.jobs[0].project().clone();
-        let answers = slow(&mut app, of);
-        let began = Instant::now();
-        (0..20).for_each(|_| app.take_export());
-        assert!(app.queue.jobs[0].state == State::Waiting && began.elapsed() < WAIT, "{:?}", began.elapsed());
-        answers.send(()).unwrap();
-        app.take_export();
-        // (Without a GPU it goes no further.)
-        assert!(matches!(&app.queue.jobs[0].state, State::Failed(why, _) if why.contains("needs a GPU")));
-
-        // The one that is started now does not wait for long, whatever was agreed to.
+        let small = Some((32, 18));
+        // The file is not there yet, and a look at the files goes on and on.
+        let (_answers, look) = channel();
+        app.upright.running = Some(look);
+        for (name, size) in [("one", None), ("two", small)] {
+            let began = Instant::now();
+            app.queue_export(ExportSettings { lost: true, size, ..settings(name) }).unwrap();
+            assert!(began.elapsed() < WAIT * 6, "{:?}", began.elapsed());
+        }
         let turn = ["-display_rotation", "-90", "-i", flat.to_str().unwrap(), "-c", "copy", phone.to_str().unwrap()];
         splice_testmedia::ffmpeg(&turn);
-        for lost in [false, true] {
-            app.upright.exports.clear();
-            let p = app.doc.project().clone();
-            let _answers = slow(&mut app, p);
-            let began = Instant::now();
-            let why = app.queue_export(ExportSettings { lost, ..settings("two") }).unwrap_err();
-            assert!(why.contains("still looking at the files") && began.elapsed() < WAIT * 6, "{why}");
-        }
-        // Then it asks: a yes before is to nothing that was said.
-        app.upright.exports.clear();
-        for lost in [true, false] {
-            app.timeline.marks.told.clear();
-            let why = app.queue_export(ExportSettings { lost, ..settings("two") }).unwrap_err();
-            assert!(why.contains(STANDS), "{why}");
-        }
-        app.queue_export(ExportSettings { lost: true, ..settings("two") }).unwrap();
-        // The same of the one in the queue, whose file nobody could be asked about.
-        app.timeline.marks.told.clear();
+        app.upright.running = None;
+        app.know_job(0);
+        assert_eq!([0, 1].map(|i| app.job_stands(i).len()), [1, 1], "neither is agreed to");
+        // The assistant's yes is to nothing that was said yet, and the next one is to that.
         assert!(app.job_maps_ready(0, true).unwrap_err().contains(STANDS));
         assert_eq!((app.job_maps_ready(0, true), app.job_stands(0)), (Ok(()), Vec::new()));
+        // The same of new ones, at any size.
+        for (name, size) in [("three", None), ("four", small)] {
+            app.timeline.marks.told.clear();
+            let s = || ExportSettings { lost: true, size, ..settings(name) };
+            assert!(app.queue_export(s()).unwrap_err().contains(STANDS));
+            app.queue_export(s()).unwrap();
+            assert_eq!(app.job_stands(app.queue.jobs.len() - 1), [""; 0]);
+        }
+        // Both things that are found at the start can be read.
+        app.notify("An export from last time not finished: see the render queue.");
+        app.tell_upright();
+        let said = app.status.as_ref().unwrap().text.clone();
+        assert!(said.starts_with("1 clip stands upright now") && said.contains("An export from last time"), "{said}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

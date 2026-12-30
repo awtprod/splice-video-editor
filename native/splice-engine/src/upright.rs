@@ -5,7 +5,7 @@
 //! What a file says of itself is read once ([`look`]) and kept by where its media item says that it is: whoever
 //! only wants to know what is known ([`lies`]) touches no file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -115,35 +115,68 @@ pub fn stands(p: &Project, base: Option<&Path>, c: &Clip) -> bool {
 }
 
 /// The items of `p` whose files matter for that, those of nested sequences and every angle too.
-pub fn before(p: &Project) -> Vec<Media> {
-    fn each(p: &Project, all: &mut Vec<Media>) {
+pub fn before(p: &Project) -> Vec<&Media> {
+    fn each<'a>(p: &'a Project, seen: &mut HashSet<Places>, all: &mut Vec<&'a Media>) {
         let clicked =
             |c: &Clip| splice_model::maps::masks(c).filter_map(|m| m.clicks.as_ref()).flatten().any(model::click_lay);
-        // (Many clips show one item.)
-        let mut asked = std::collections::HashSet::new();
-        let before = p.clips.iter().filter(|c| c.kind == ClipKind::Video && (model::lay(c) || clicked(c)));
-        for m in before.filter(|c| asked.insert(&c.media_id)).filter_map(|c| root(p, c.media_id.as_deref()?)) {
-            let angles = m.multicam.iter().flat_map(|c| &c.angles).filter_map(|a| root(p, &a.media_id));
-            for m in angles.chain([m]).filter(is_filmed) {
-                if !all.iter().any(|a| places(a, None) == places(m, None)) {
-                    all.push(m.clone());
+        // (Many clips show one item, and the interface asks this after every edit.)
+        let shown = p.clips.iter().filter(|c| c.kind == ClipKind::Video && (model::lay(c) || clicked(c)));
+        let shown: HashSet<&str> = shown.filter_map(|c| c.media_id.as_deref()).collect();
+        if !shown.is_empty() {
+            let items: HashMap<&str, &'a Media> = p.media.iter().map(|m| (&*m.id, &**m)).collect();
+            let root = |id: &str| -> Option<&'a Media> {
+                let mut m = *items.get(id)?;
+                for _ in 0..64 {
+                    let Some(parent) = m.parent_media_id.as_deref() else { return Some(m) };
+                    m = items.get(parent)?;
                 }
+                None
+            };
+            // (In the order of the project's items.)
+            for m in p.media.iter().filter(|m| shown.contains(&*m.id)).filter_map(|m| root(&m.id)) {
+                let angles = m.multicam.iter().flat_map(|c| &c.angles).filter_map(|a| root(&a.media_id));
+                all.extend(angles.chain([m]).filter(is_filmed).filter(|m| seen.insert(places(m, None))));
             }
         }
-        p.media.iter().filter_map(|m| m.nested_project.as_deref()).for_each(|nest| each(nest, all));
+        p.media.iter().filter_map(|m| m.nested_project.as_deref()).for_each(|nest| each(nest, seen, all));
     }
     let mut all = Vec::new();
-    each(p, &mut all);
+    each(p, &mut HashSet::new(), &mut all);
     all
 }
 
 /// Looks at all files of `p` that were not looked at as they are. `find` gives an item's own file.
 pub fn look_at_all(p: &Project, base: Option<&Path>, find: &dyn Fn(&Media) -> Option<PathBuf>) {
     for m in before(p) {
-        if let Some(file) = find(&m).filter(|f| !is_looked_at(&m, base, f)) {
-            look(&m, base, &file);
+        if let Some(file) = find(m).filter(|f| !is_looked_at(m, base, f)) {
+            look(m, base, &file);
         }
     }
+}
+
+/// What is said of clip `c` of `seq` before an export.
+pub fn line(seq: &Project, c: &Clip) -> String {
+    format!("{}: {STANDS}.", crate::maps::named_in(seq, &c.id))
+}
+
+/// [`told`] of the files as they are now: those that these frames show are looked at first, as far as they were not.
+/// For the export itself: it reads them next.
+pub fn told_now(
+    p: &Project,
+    base: Option<&Path>,
+    frames: (i64, i64),
+    find: &dyn Fn(&Media) -> Option<PathBuf>,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    crate::maps::each_seen(p, frames, &mut |seq, c, _| {
+        if model::lay(c)
+            && let Some(m) = film(seq, c).filter(|m| seen.insert(places(m, base)))
+            && let Some(file) = find(m).filter(|f| !is_looked_at(m, base, f))
+        {
+            look(m, base, &file);
+        }
+    });
+    told(p, base, frames)
 }
 
 /// A line for each clip of which it is to be said between these frames of `p`, its nested sequences' too.
@@ -151,7 +184,7 @@ pub fn told(p: &Project, base: Option<&Path>, frames: (i64, i64)) -> Vec<String>
     let mut out: Vec<String> = Vec::new();
     crate::maps::each_seen(p, frames, &mut |seq, c, _| {
         if stands(seq, base, c) {
-            let line = format!("{}: {STANDS}.", crate::maps::named_in(seq, &c.id));
+            let line = line(seq, c);
             if !out.contains(&line) {
                 out.push(line);
             }
@@ -160,15 +193,14 @@ pub fn told(p: &Project, base: Option<&Path>, frames: (i64, i64)) -> Vec<String>
     out
 }
 
-/// The user said that all is right as it stands: of the clips whose files are known, those of nested sequences too.
-/// (Nobody could ask about one whose file is not there: that is still to come.)
-pub fn agreed(p: &mut Project, base: Option<&Path>) {
-    let asked = |c: &Clip| model::lay(c) && film(p, c).is_none_or(|m| lies(m, base).is_some());
-    let right: Vec<usize> = (0..p.clips.len()).filter(|i| asked(&p.clips[*i])).collect();
+/// The user said of the clips `yes` that they are right as they stand, of those of nested sequences too. (`yes` gets
+/// the sequence and the clip. One whose file nobody could look at is still to be asked about.)
+pub fn agreed(p: &mut Project, yes: &dyn Fn(&Project, &Clip) -> bool) {
+    let right: Vec<usize> = (0..p.clips.len()).filter(|i| model::lay(&p.clips[*i]) && yes(p, &p.clips[*i])).collect();
     right.into_iter().for_each(|i| model::looked_at(&mut p.clips.make_mut(i)));
     for m in p.media.iter_mut().filter(|m| m.nested_project.as_deref().is_some_and(model::any)) {
         if let Some(nest) = std::sync::Arc::make_mut(m).nested_project.as_mut() {
-            agreed(nest, base);
+            agreed(nest, yes);
         }
     }
 }

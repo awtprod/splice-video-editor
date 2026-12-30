@@ -301,7 +301,7 @@ impl SpliceApp {
         }
         if !said.is_empty() {
             let all = said.join(" ");
-            if found.damaged.is_empty() { self.notify(all) } else { self.notify_failure(all) }
+            if found.damaged.is_empty() { self.notify_too(all) } else { self.notify_failure(all) }
         }
         if kept {
             self.show_tab(crate::app::Tab::Queue);

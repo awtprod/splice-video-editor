@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use splice_engine::upright::{STANDS, agreed, before as files_of, click, lies, look_at_all, stands, told};
+use splice_engine::upright::{STANDS, agreed, before as files_of, click, lies, look_at_all, stands, told, told_now};
 use splice_model::Project;
 use splice_model::migrate::{open_any, save_native};
 use splice_testmedia as tm;
@@ -87,17 +87,13 @@ fn clips_whose_film_stands_now_are_named_and_no_others() {
     c.extra.insert(splice_model::upright::LAY.into(), true.into());
     assert_eq!((click(&c, stored), click(&c, Default::default())), ((50.0, 0.0), (0.0, 50.0)));
 
-    // Agreed to is what could be asked, in the nest too: not the one whose file is away. When that is there
-    // again it is asked about.
-    agreed(&mut p, None);
-    let left = |p: &Project| -> Vec<String> {
-        p.clips.iter().filter(|c| splice_model::upright::lay(c)).map(|c| c.id.to_string()).collect()
-    };
-    let within = |p: &Project| p.media.iter().filter_map(|m| m.nested_project.as_deref()).map(|n| left(n).len()).sum();
-    assert_eq!((left(&p), within(&p)), (vec!["of-gone".to_string()], 0usize));
+    // Agreed to is what was asked, in the nest too: not the one whose file is away. When that is there again it is
+    // asked about.
+    agreed(&mut p, &|seq, c| stands(seq, None, c));
+    assert_eq!((named(&p), told(&p, None, (0, 7 * 25))), (vec![], vec![]));
     std::fs::copy(&phone, &gone).unwrap();
-    look_at_all(&p, None, &find);
-    assert_eq!((named(&p).len(), told(&p, None, (0, 7 * 25)).len()), (1, 1));
+    assert_eq!((told_now(&p, None, (0, 3 * 25), &find).len(), unknown(&p)), (0, 1), "it is not shown there");
+    assert_eq!((told_now(&p, None, (0, 7 * 25), &find).len(), named(&p)), (1, vec!["of-gone".to_string()]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -131,13 +127,16 @@ fn a_file_is_known_by_where_it_is_and_looked_at_again_when_it_has_changed() {
 
     let copied = dir.join("copied.mov");
     std::fs::write(&copied, vec![0; 5000]).unwrap();
-    let mut p = project(&s(&copied));
+    let p = project(&s(&copied));
     let find = |m: &splice_model::schema::Media| Some(PathBuf::from(&m.src));
-    look_at_all(&p, None, &find);
-    agreed(&mut p, None);
-    assert_eq!(told(&p, None, (0, 25)).len(), 0, "nobody can say yet");
+    assert_eq!(told_now(&p, None, (0, 25), &find).len(), 0, "nobody can say yet");
     std::fs::copy(&phone, &copied).unwrap();
+    assert_eq!(told_now(&p, None, (0, 25), &find).len(), 1);
+    std::fs::copy(&flat, &copied).unwrap();
+    // (As long as the one before, and written in the same moment.)
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    std::fs::File::options().write(true).open(&copied).unwrap().set_modified(later).unwrap();
     look_at_all(&p, None, &find);
-    assert_eq!(told(&p, None, (0, 25)).len(), 1);
+    assert_eq!(told(&p, None, (0, 25)).len(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

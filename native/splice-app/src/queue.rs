@@ -91,9 +91,9 @@ impl Job {
         &self.project
     }
 
-    /// The user said that its clips are right as they stand ([`crate::upright`]).
-    pub(crate) fn right_upright(&mut self) {
-        self.project = crate::upright::agreed(&self.project, self.base.as_deref());
+    /// The user said of the clips `yes` that they are right as they stand ([`crate::upright::agreed`]).
+    pub(crate) fn right_upright(&mut self, yes: &dyn Fn(&Project, &Clip) -> bool) {
+        self.project = crate::upright::agreed(&self.project, yes);
     }
 
     /// The folder its project's relative names are against.
@@ -304,12 +304,16 @@ impl SpliceApp {
         crate::export::check(&project, &selection, &settings)?;
         self.export_maps_ready(&settings)?;
         splice_media::redact::remember(&settings.path);
+        // (What stands upright now is agreed to if it was asked about. The rest the export asks about itself.)
+        let project = match settings.lost {
+            true => crate::upright::agreed(&project, &self.told_upright(&project, self.doc.base_dir())),
+            false => project,
+        };
         let job = Job {
             id: self.queue.next_id(),
             settings,
             state: State::Waiting,
-            // (What stands upright now was asked about: it is agreed to.)
-            project: crate::upright::agreed(&project, self.doc.base_dir()),
+            project,
             base: self.doc.base_dir().map(Path::to_path_buf),
             selection,
             guard,
@@ -345,7 +349,6 @@ impl SpliceApp {
         let i = self.queue.jobs.len() - 1;
         self.look_for_noise();
         if self.noise_before(i) == 0
-            && self.job_looked(i, crate::upright::WAIT)
             && let Err(r) = self.launch(i)
         {
             self.queue.jobs.remove(i);
@@ -376,7 +379,6 @@ impl SpliceApp {
 
     /// Starts job `i`, checking its files once more (it may have waited for hours).
     fn launch(&mut self, i: usize) -> Result<(), Refusal> {
-        crate::standing::asks_too(Ok(()), self.job_stands(i))?;
         let gpu = self
             .gpu
             .as_ref()
@@ -471,7 +473,6 @@ impl SpliceApp {
         if self.export.is_none()
             && let Some(i) = self.next_export()
             && self.noise_before(i) == 0
-            && self.job_looked(i, Duration::ZERO)
             && let Err(r) = self.launch(i)
         {
             self.notify_failure(format!("Export: {}", r.reason));

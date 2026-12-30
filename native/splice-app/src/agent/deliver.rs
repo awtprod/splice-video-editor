@@ -172,7 +172,7 @@ pub(super) fn lost_too(
 ) -> Option<String> {
     let (p, frames) = drawn?;
     // (What is not known in time is not told, and so not agreed to: the export asks.)
-    let _ = app.know_upright(&p, base);
+    app.know_upright(&p, base);
     let lost = if masks { splice_engine::subject::told(&app.tell_lost(&p, frames)) } else { String::new() };
     let left = crate::standing::named(app.tell_left(&p, base, frames));
     let all: Vec<_> = [lost, left].into_iter().filter(|s| !s.is_empty()).collect();
