@@ -93,7 +93,7 @@ impl Job {
 
     /// The user said that its clips are right as they stand ([`crate::upright`]).
     pub(crate) fn right_upright(&mut self) {
-        self.project = crate::upright::agreed(&self.project);
+        self.project = crate::upright::agreed(&self.project, self.base.as_deref());
     }
 
     /// The folder its project's relative names are against.
@@ -309,7 +309,7 @@ impl SpliceApp {
             settings,
             state: State::Waiting,
             // (What stands upright now was asked about: it is agreed to.)
-            project: crate::upright::agreed(&project),
+            project: crate::upright::agreed(&project, self.doc.base_dir()),
             base: self.doc.base_dir().map(Path::to_path_buf),
             selection,
             guard,
@@ -345,6 +345,7 @@ impl SpliceApp {
         let i = self.queue.jobs.len() - 1;
         self.look_for_noise();
         if self.noise_before(i) == 0
+            && self.job_looked(i, crate::upright::WAIT)
             && let Err(r) = self.launch(i)
         {
             self.queue.jobs.remove(i);
@@ -470,6 +471,7 @@ impl SpliceApp {
         if self.export.is_none()
             && let Some(i) = self.next_export()
             && self.noise_before(i) == 0
+            && self.job_looked(i, Duration::ZERO)
             && let Err(r) = self.launch(i)
         {
             self.notify_failure(format!("Export: {}", r.reason));

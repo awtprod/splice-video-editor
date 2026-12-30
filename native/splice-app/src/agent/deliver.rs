@@ -4,6 +4,8 @@
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
 
+use std::path::Path;
+
 use serde_json::{Value, json};
 use splice_model::edit::captions::CaptionFile;
 
@@ -165,11 +167,14 @@ const LOST_TOO: &str = "as it is, though something in it was lost or is not wher
 pub(super) fn lost_too(
     app: &mut SpliceApp,
     drawn: Option<(splice_model::ValidProject, (i64, i64))>,
+    base: Option<&Path>,
     masks: bool,
 ) -> Option<String> {
     let (p, frames) = drawn?;
+    // (What is not known in time is not told, and so not agreed to: the export asks.)
+    let _ = app.know_upright(&p, base);
     let lost = if masks { splice_engine::subject::told(&app.tell_lost(&p, frames)) } else { String::new() };
-    let left = crate::standing::named(app.tell_left(&p, frames));
+    let left = crate::standing::named(app.tell_left(&p, base, frames));
     let all: Vec<_> = [lost, left].into_iter().filter(|s| !s.is_empty()).collect();
     (!all.is_empty()).then(|| format!(", {LOST_TOO}. {}", one_line(&all.join(" "))))
 }
@@ -473,8 +478,9 @@ pub(super) fn queue_question(app: &mut SpliceApp, a: &Value) -> Option<String> {
     // (What was agreed to when they were added is said again: that may be a while ago.)
     let starts = matches!(a["action"].as_str(), Some("start" | "retry"));
     let jobs = app.queue.jobs.iter().filter(|j| starts && meant.contains(&j.id));
-    let drawn: Vec<_> = jobs.map(Job::drawn).collect();
-    let lost: String = drawn.into_iter().filter_map(|d| lost_too(app, d, a["lost_agreed"] == true)).collect();
+    let drawn: Vec<_> = jobs.map(|j| (j.drawn(), j.base().map(Path::to_path_buf))).collect();
+    let masks = a["lost_agreed"] == true;
+    let lost: String = drawn.into_iter().filter_map(|(d, base)| lost_too(app, d, base.as_deref(), masks)).collect();
     let app = &*app;
     let at = |j: &Job| {
         let of = one_line(&j.project().name);

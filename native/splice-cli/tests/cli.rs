@@ -794,13 +794,19 @@ fn an_export_of_a_film_that_stands_since_asks_first() {
     std::fs::remove_file(&out).unwrap();
     // As 0.2.0-alpha.3 saved it.
     let mut old: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-    old.as_object_mut().unwrap().retain(|k, _| k != "picturesUpright");
+    old["writtenBy"] = "0.2.0-alpha.3".into();
     std::fs::write(&p, old.to_string()).unwrap();
     let (done, err) = export(&[]);
     assert!(!done && !out.exists() && err.contains("It stands upright now"), "{err}");
     assert!(err.trim_end().ends_with("Export it like this? Then add --lost-agreed."), "{err}");
     let (done, err) = export(&["--lost-agreed"]);
     assert!(done && frames(&out) == 25, "{err}");
+    // One picture is written all the same, with a word of it.
+    let png = dir.join("one.png");
+    let o = splice(&["render-frame", &s(&p), &s(&png), "--at", "f:3"]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.success() && png.exists() && err.contains("warning: "), "{err}");
+    assert!(err.contains("It stands upright now"), "{err}");
 }
 
 /// `splice export` writes the samples every export writes (`splice_audio::deliver`; the

@@ -210,15 +210,18 @@ pub struct VideoInfo {
     pub threads: usize,
 }
 
-/// Whether the pictures of the file at `path` lie otherwise than the decoder gives them, by what the file
-/// says of them all: none of them is read. `false` too if it cannot be opened.
-pub fn is_turned(path: &Path) -> bool {
+/// How the pictures of the file at `path` lie in it, by what the file says of them all: none of them is read.
+/// `None`: it cannot be opened, or has no pictures.
+pub fn stored(path: &Path) -> Option<Orientation> {
     crate::init();
-    let stored = |input: MediaInput| {
-        let stream = input.streams().best(ff::media::Type::Video)?.index();
-        Some(ffi::orientation(ffi::stream_props(&input, stream).display_matrix.as_ref()?))
-    };
-    crate::input::open(path, &InputOptions::default()).ok().and_then(stored).is_some_and(Orientation::is_turned)
+    let input = crate::input::open(path, &InputOptions::default()).ok()?;
+    let stream = input.streams().best(ff::media::Type::Video)?.index();
+    Some(ffi::stream_props(&input, stream).display_matrix.as_ref().map(ffi::orientation).unwrap_or_default())
+}
+
+/// Whether they lie otherwise than the decoder gives them ([`stored`]). `false` too if it cannot be opened.
+pub fn is_turned(path: &Path) -> bool {
+    stored(path).is_some_and(Orientation::is_turned)
 }
 
 impl VideoInfo {

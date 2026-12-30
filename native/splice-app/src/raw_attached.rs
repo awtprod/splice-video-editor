@@ -402,6 +402,30 @@ mod tests {
         assert_eq!((write("none.mp4", 0, 0).len(), print(&dir.join("gone.mp4"))), (20, None));
     }
 
+    /// A film that stands, attached while Splice showed those on their side too: it rests now.
+    #[test]
+    fn a_film_that_stands_rests_though_it_is_the_attached_one() {
+        let dir = splice_testmedia::scratch("raw-attached-stands");
+        let spec = splice_raw::fixtures::DngSpec { width: 48, height: 32, ..Default::default() };
+        let original = splice_raw::fixtures::write_sequence(&dir, "A_", 2, &spec).unwrap().remove(0);
+        let (lies, stands) = (dir.join("lies.mp4"), dir.join("stands.mp4"));
+        let [from, to] = [&lies, &stands].map(|p| p.to_str().unwrap());
+        splice_testmedia::ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=48x32:r=24:d=1", "-c:v", "libx264", from]);
+        splice_testmedia::ffmpeg(&["-display_rotation", "180", "-i", from, "-c", "copy", to]);
+        let m = serde_json::json!({"id": "r", "name": "A", "src": original.to_str(), "type": "video",
+            "duration": "1", "raw": true, "rawFormat": "cinemadng"});
+        let mut m: Media = serde_json::from_value(m).unwrap();
+        let mut state = |film: &Path| {
+            let a = Attachment::new(&m, None, Some(&original), film).unwrap();
+            m.extra.insert(KEY.into(), serde_json::to_value(&a).unwrap());
+            look(&a, &Names::of(&m, None), &mut |p| print(p))
+        };
+        assert_eq!(state(&lies), State::Here(plain(&lies)));
+        let State::Rests(r) = state(&stands) else { panic!("shown") };
+        assert!(r.why.contains("stands.mp4 stands upright") && r.again.is_none(), "{}", r.why);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A clip of frames is told by its first, its middle and its last one, and by how many there are.
     #[test]
     fn a_clip_of_frames_is_told_by_more_than_its_first() {

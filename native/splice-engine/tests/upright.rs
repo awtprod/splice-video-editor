@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use splice_engine::upright::{STANDS, click, lies, look_at_all, stands, told, unknown};
+use splice_engine::upright::{STANDS, agreed, before as files_of, click, lies, look_at_all, stands, told};
 use splice_model::Project;
 use splice_model::migrate::{open_any, save_native};
 use splice_testmedia as tm;
@@ -13,7 +13,7 @@ use splice_testmedia as tm;
 fn before(p: Value) -> Project {
     let now = save_native(&open_any(&p.to_string()).unwrap().project);
     let mut old: Value = serde_json::from_str(&now).unwrap();
-    old.as_object_mut().unwrap().retain(|k, _| k != "picturesUpright");
+    old["writtenBy"] = "0.2.0-alpha.3".into();
     open_any(&old.to_string()).unwrap().project
 }
 
@@ -56,28 +56,88 @@ fn clips_whose_film_stands_now_are_named_and_no_others() {
     let project = json!({"name": "p", "width": 64, "height": 36, "fps": 25, "media": all, "clips": clips});
 
     let find = |m: &splice_model::schema::Media| m.path.as_ref().map(PathBuf::from).filter(|p| p.is_file());
-    let named =
-        |p: &Project| -> Vec<String> { p.clips.iter().filter(|c| stands(p, c)).map(|c| c.id.to_string()).collect() };
-    let p = before(project.clone());
-    assert_eq!((named(&p), unknown(&p).len()), (vec![], 4), "nobody has looked yet");
-    look_at_all(&p, &find);
-    assert_eq!(named(&p), ["of-phone", "of-photo", "of-sub", "of-cam"]);
+    let named = |p: &Project| -> Vec<String> {
+        p.clips.iter().filter(|c| stands(p, None, c)).map(|c| c.id.to_string()).collect()
+    };
+    let unknown = |p: &Project| files_of(p).iter().filter(|m| lies(m, None).is_none()).count();
+    let mut p = before(project.clone());
+    assert_eq!((named(&p), unknown(&p)), (vec![], 4), "nobody has looked yet");
+    look_at_all(&p, None, &find);
+    // (The multicam clip shows its first angle, which lies.)
+    assert_eq!(named(&p), ["of-phone", "of-photo", "of-sub"]);
     // (The file that is not there is still asked for.)
-    assert_eq!(unknown(&p).len(), 1);
-    let lines = told(&p, (0, 7 * 25));
+    assert_eq!(unknown(&p), 1);
+    let lines = told(&p, None, (0, 7 * 25));
     assert!(lines.iter().all(|l| l.contains(STANDS)));
-    // The phone's film is in the nest as well. (The multicam clip shows its first angle, which lies.)
+    // The phone's film is in the nest as well.
     assert_eq!(lines.len(), 4, "{lines:?}");
-    assert_eq!(told(&p, (0, 25)), [""; 0]);
+    assert_eq!(told(&p, None, (0, 25)), [""; 0]);
+    // Its other angle: that is the one that stands, on the timeline and for an export.
+    let cam = p.clips.iter().position(|c| *c.id == *"of-cam").unwrap();
+    p.clips.make_mut(cam).multicam_angle = Some(1);
+    assert_eq!((named(&p).last().unwrap().as_str(), told(&p, None, (5 * 25, 6 * 25)).len()), ("of-cam", 1));
     // One that is made or saved now has nothing to be asked.
     let new = open_any(&save_native(&open_any(&project.to_string()).unwrap().project)).unwrap().project;
-    assert_eq!((named(&new), unknown(&new).len()), (vec![], 0));
+    assert_eq!((named(&new), files_of(&new).len()), (vec![], 0));
 
     // A click that was made on the picture as it lay: at its left edge, which is up now.
-    let stored = lies(p.media_by_id("phone").unwrap()).unwrap();
+    let stored = lies(p.media_by_id("phone").unwrap(), None).unwrap();
     let mut c = splice_model::maps::Click { x: 0.0, y: 50.0, ..Default::default() };
     assert_eq!(click(&c, stored), (0.0, 50.0));
     c.extra.insert(splice_model::upright::LAY.into(), true.into());
     assert_eq!((click(&c, stored), click(&c, Default::default())), ((50.0, 0.0), (0.0, 50.0)));
+
+    // Agreed to is what could be asked, in the nest too: not the one whose file is away. When that is there
+    // again it is asked about.
+    agreed(&mut p, None);
+    let left = |p: &Project| -> Vec<String> {
+        p.clips.iter().filter(|c| splice_model::upright::lay(c)).map(|c| c.id.to_string()).collect()
+    };
+    let within = |p: &Project| p.media.iter().filter_map(|m| m.nested_project.as_deref()).map(|n| left(n).len()).sum();
+    assert_eq!((left(&p), within(&p)), (vec!["of-gone".to_string()], 0usize));
+    std::fs::copy(&phone, &gone).unwrap();
+    look_at_all(&p, None, &find);
+    assert_eq!((named(&p).len(), told(&p, None, (0, 7 * 25)).len()), (1, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What is known is of the file, not of its name: another project's of the same name is another film, and one
+/// that was still being copied is looked at again.
+#[test]
+fn a_file_is_known_by_where_it_is_and_looked_at_again_when_it_has_changed() {
+    let dir = tm::scratch("before-upright-files");
+    let (flat, phone) = (dir.join("a/film.mov"), dir.join("b/film.mov"));
+    for d in ["a", "b"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    let of = ["-f", "lavfi", "-i", "testsrc2=s=64x36:r=25:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p"];
+    tm::ffmpeg(&[&of[..], &[&s(&flat)]].concat());
+    tm::ffmpeg(&["-display_rotation", "-90", "-i", &s(&flat), "-c", "copy", &s(&phone)]);
+    let project = |src: &str| {
+        before(json!({"name": "p", "width": 64, "height": 36, "fps": 25,
+            "media": [{"id": "m", "name": "m", "src": src, "type": "video", "duration": 1}],
+            "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]}))
+    };
+    let p = project("film.mov");
+    let asks = |d: &str| {
+        let base = dir.join(d);
+        look_at_all(&p, Some(&base), &|m| Some(base.join(&m.src)));
+        told(&p, Some(&base), (0, 25)).len()
+    };
+    assert_eq!((asks("a"), asks("b")), (0, 1));
+    // (Without another look: both are known now.)
+    let said = |d: &str| told(&p, Some(&dir.join(d)), (0, 25)).len();
+    assert_eq!((said("a"), said("b")), (0, 1));
+
+    let copied = dir.join("copied.mov");
+    std::fs::write(&copied, vec![0; 5000]).unwrap();
+    let mut p = project(&s(&copied));
+    let find = |m: &splice_model::schema::Media| Some(PathBuf::from(&m.src));
+    look_at_all(&p, None, &find);
+    agreed(&mut p, None);
+    assert_eq!(told(&p, None, (0, 25)).len(), 0, "nobody can say yet");
+    std::fs::copy(&phone, &copied).unwrap();
+    look_at_all(&p, None, &find);
+    assert_eq!(told(&p, None, (0, 25)).len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }

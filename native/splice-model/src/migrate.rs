@@ -1442,8 +1442,8 @@ pub fn is_newer(version: &str) -> bool {
 pub fn save_native(project: &Project) -> String {
     let mut p = project.clone();
     p.schema_version = SCHEMA_VERSION;
-    p.extra.insert(WRITTEN_BY.into(), env!("CARGO_PKG_VERSION").into());
-    p.extra.insert(crate::upright::UPRIGHT.into(), env!("CARGO_PKG_VERSION").into());
+    let version = [env!("CARGO_PKG_VERSION"), crate::upright::SINCE].concat();
+    p.extra.insert(WRITTEN_BY.into(), version.into());
     serde_json::to_string_pretty(&p).expect("serializable")
 }
 
@@ -1551,8 +1551,9 @@ pub fn open_native(text: &str) -> Result<Project> {
         Some(v) if e.code != Code::NewerProject => ModelError::new(
             Code::NewerProject,
             format!(
-                "This project was made with a newer Splice ({v}) and uses something this one ({}) does not have. \
+                "This project was made with a newer Splice ({}) and uses something this one ({}) does not have. \
                  Update Splice to open it. ({})",
+                v.split('+').next().unwrap_or(v),
                 env!("CARGO_PKG_VERSION"),
                 e.message
             ),

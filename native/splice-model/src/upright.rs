@@ -12,9 +12,9 @@ use crate::schema::Clip;
 
 /// On a clip and on a click: from such a project.
 pub const LAY: &str = "lay";
-/// What a project is saved with since then: the version that saved it, as in `writtenBy`. (An older Splice
-/// keeps what it does not know and writes its own version beside it: then the two are not the same.)
-pub(crate) const UPRIGHT: &str = "picturesUpright";
+/// What a project saved since then adds to the version in its `writtenBy`. (An older Splice writes its own
+/// version there, without: what it did to the project was done to the pictures that lay.)
+pub(crate) const SINCE: &str = "+upright";
 
 /// Whether the clip is from a project that showed films as they lie, and nobody has looked at it since.
 pub fn lay(c: &Clip) -> bool {
@@ -36,24 +36,9 @@ pub fn any(p: &Project) -> bool {
     p.clips.iter().any(|c| lay(c)) || p.media.iter().filter_map(|m| m.nested_project.as_deref()).any(any)
 }
 
-/// The user has looked at them all.
-pub fn all_looked_at(p: &mut Project) {
-    for i in 0..p.clips.len() {
-        if lay(&p.clips[i]) {
-            looked_at(&mut p.clips.make_mut(i));
-        }
-    }
-    for m in p.media.iter_mut().filter(|m| m.nested_project.as_deref().is_some_and(any)) {
-        if let Some(nest) = std::sync::Arc::make_mut(m).nested_project.as_mut() {
-            all_looked_at(nest);
-        }
-    }
-}
-
-/// Marks what a saved project has of this, if it was saved (by the version `written`) before that.
+/// Marks what a saved project has of this, if it was saved (`written`) before that.
 pub(crate) fn mark(project: &mut Map<String, Value>, written: Option<&Value>) {
-    let since = project.shift_remove(UPRIGHT);
-    if since.is_none() || since.as_ref() != written {
+    if !written.and_then(Value::as_str).is_some_and(|w| w.ends_with(SINCE)) {
         mark_all(project);
     }
 }
@@ -117,20 +102,17 @@ mod tests {
         let p = opened(&project().to_string());
         assert_eq!(marked(&p), [0, 0]);
         let now = save_native(&p);
-        let again = opened(&now);
-        assert_eq!((marked(&again), again.extra.contains_key(UPRIGHT)), ([0, 0], false));
-        // As 0.2.0-alpha.3 saves it, and as it does one that a newer Splice saved: it keeps what it does not know.
-        for since in [None, Some("0.2.0-alpha.99")] {
+        assert_eq!(marked(&opened(&now)), [0, 0]);
+        // As an earlier one saves it, also of this very version and what a newer one had saved; and one from
+        // before that was written at all.
+        for by in [Some("0.2.0-alpha.3"), Some(env!("CARGO_PKG_VERSION")), None] {
             let mut old: Value = serde_json::from_str(&now).unwrap();
-            old["writtenBy"] = "0.2.0-alpha.3".into();
-            old.as_object_mut().unwrap().shift_remove(UPRIGHT);
-            old.as_object_mut().unwrap().extend(since.map(|v| (UPRIGHT.to_string(), v.into())));
-            let mut old = opened(&old.to_string());
-            assert_eq!(marked(&old), [2, 4], "{since:?}");
+            old.as_object_mut().unwrap().shift_remove("writtenBy");
+            old.as_object_mut().unwrap().extend(by.map(|v| ("writtenBy".to_string(), v.into())));
+            let old = opened(&old.to_string());
+            assert_eq!((marked(&old), any(&old)), ([2, 4], true), "{by:?}");
             // That stays until somebody has looked: a click is of the picture that lay for good.
             assert_eq!(marked(&opened(&save_native(&old))), [2, 4]);
-            all_looked_at(&mut old);
-            assert_eq!((marked(&old), any(&old)), ([0, 4], false));
         }
     }
 
@@ -147,5 +129,14 @@ mod tests {
         let mut now = Clip { media_id: Some("o".into()), ..was.clone() };
         crate::maps::let_go(&p, &was, &mut now);
         assert!(!lay(&now) && lay(&was));
+        // Another angle of the same cameras: what was drawn on the clip is still there, and its place too.
+        let cam = json!({"id": "cam", "name": "cam", "src": "", "type": "video", "duration": "4",
+            "multicam": {"angles": [{"mediaId": "m"}, {"mediaId": "o"}]}});
+        p.media.push(std::sync::Arc::new(serde_json::from_value(cam).unwrap()));
+        let was = Clip { media_id: Some("cam".into()), ..was };
+        let mut now = Clip { multicam_angle: Some(1), ..was.clone() };
+        assert_ne!(crate::track::footage(&p, &was), crate::track::footage(&p, &now));
+        crate::maps::let_go(&p, &was, &mut now);
+        assert!(lay(&now));
     }
 }

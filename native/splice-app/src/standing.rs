@@ -4,6 +4,7 @@
 //! question before an export ([`asks_too`]).
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use splice_engine::subject::{ASKED_THEN, LIKE_THIS};
@@ -52,13 +53,14 @@ struct Said {
 }
 
 /// What is to be said of clip `c`, for these of its timeline frames.
-fn said(p: &Project, c: &Clip, frames: (i64, i64)) -> Vec<Said> {
+/// (`base`: the project's folder.)
+fn said(p: &Project, base: Option<&Path>, c: &Clip, frames: (i64, i64)) -> Vec<Said> {
     if c.kind == ClipKind::Audio || frames.0 >= frames.1 {
         return Vec::new();
     }
     let span = (p.frame_rate.frames(frames.0), p.frame_rate.frames(frames.1));
     let mut out = Vec::new();
-    if splice_engine::upright::stands(p, c) {
+    if splice_engine::upright::stands(p, base, c) {
         let says = format!("{}, then choose “{}” in its menu", splice_engine::upright::STANDS, crate::upright::RIGHT);
         out.push(Said { says, dated: true, when: Vec::new() });
     }
@@ -114,6 +116,8 @@ pub struct Marks {
     /// What the user was told of before an export since they last pressed Export ([`Left::is`]): a yes is to
     /// that.
     pub(crate) told: HashSet<String>,
+    /// The project's folder ([`splice_engine::upright`]).
+    base: Option<PathBuf>,
     /// How many files had been looked at for [`splice_engine::upright`].
     looks: u64,
     /// How many clips were looked at (tests).
@@ -121,6 +125,13 @@ pub struct Marks {
 }
 
 impl Marks {
+    /// The project is in this folder.
+    pub(crate) fn stand_in(&mut self, base: Option<&Path>) {
+        if self.base.as_deref() != base {
+            (self.base, self.of, self.inside) = (base.map(Path::to_path_buf), None, HashMap::new());
+        }
+    }
+
     pub fn get(&mut self, p: &ValidProject, c: &Arc<Clip>) -> Arc<[String]> {
         let looks = splice_engine::upright::looks();
         if std::mem::replace(&mut self.looks, looks) != looks {
@@ -140,7 +151,7 @@ impl Marks {
         self.made += 1;
         // (A question, not something lost: no export asks about it.)
         let tripod = c.camera.as_ref().is_some_and(|k| k.tripod == Some(true)).then(|| TRIPOD.to_string());
-        let all = said(p, c, splice_engine::maps::spans(p, c)).into_iter().map(|s| s.says);
+        let all = said(p, self.base.as_deref(), c, splice_engine::maps::spans(p, c)).into_iter().map(|s| s.says);
         let found: Arc<[String]> = all.chain(tripod).chain(self.inside(p, c).iter().cloned()).collect();
         self.said.insert(c.id.clone(), found.clone());
         found
@@ -157,9 +168,9 @@ impl Marks {
         if let Some(known) = self.inside.get(&c.id).filter(|i| i.long == long && crate::timeline::as_before(&i.of, c)) {
             return known.says.clone();
         }
-        let mut lines = Vec::new();
+        let (mut lines, base) = (Vec::new(), self.base.clone());
         splice_engine::maps::each_inside(p, c, &mut |seq, c, frames| {
-            for Left { line, .. } in lefts(p, seq, c, frames) {
+            for Left { line, .. } in lefts((p, base.as_deref()), seq, c, frames) {
                 let line = format!("In “{}”: {line}", seq.name);
                 if !lines.contains(&line) {
                     lines.push(line);
@@ -232,10 +243,10 @@ pub(crate) struct Left {
 }
 
 /// What the frames `first` up to `stop` show that lost its place, the sequences in it too, each line once.
-fn all_left(p: &Project, frames: (i64, i64)) -> Vec<Left> {
+fn all_left(p: &Project, base: Option<&Path>, frames: (i64, i64)) -> Vec<Left> {
     let mut out: Vec<Left> = Vec::new();
     splice_engine::maps::each_seen(p, frames, &mut |seq, c, frames| {
-        for l in lefts(p, seq, c, frames) {
+        for l in lefts((p, base), seq, c, frames) {
             if !out.iter().any(|o| o.is == l.is) {
                 out.push(l);
             }
@@ -244,9 +255,14 @@ fn all_left(p: &Project, frames: (i64, i64)) -> Vec<Left> {
     out
 }
 
-/// What these frames of clip `c` of `seq`, a sequence of `p`'s, lost.
-fn lefts(p: &Project, seq: &Project, c: &Clip, frames: (i64, i64)) -> impl Iterator<Item = Left> {
-    said(seq, c, frames).into_iter().map(|Said { says, dated, when }| {
+/// What these frames of clip `c` of `seq`, a sequence of `p`'s (in the folder `base`), lost.
+fn lefts(
+    (p, base): (&Project, Option<&Path>),
+    seq: &Project,
+    c: &Clip,
+    frames: (i64, i64),
+) -> impl Iterator<Item = Left> {
+    said(seq, base, c, frames).into_iter().map(|Said { says, dated, when }| {
         let at = times(seq, &when).filter(|_| !dated).map(|t| format!(" ({t})")).unwrap_or_default();
         let line = format!("“{}” on {}: {says}{at}.", clip_name(seq, c), c.track);
         let when: Vec<_> = when.iter().map(|w| [w.0.ticks(), w.1.ticks()]).collect();
@@ -257,7 +273,7 @@ fn lefts(p: &Project, seq: &Project, c: &Clip, frames: (i64, i64)) -> impl Itera
 
 /// The same, as the user reads it.
 pub fn in_frames(p: &Project, frames: (i64, i64)) -> Vec<String> {
-    all_left(p, frames).into_iter().map(|l| l.line).collect()
+    all_left(p, None, frames).into_iter().map(|l| l.line).collect()
 }
 
 /// The first of what lost its place, a line for each.
@@ -285,21 +301,27 @@ pub(crate) fn asks_too(ready: Result<(), String>, left: Vec<String>) -> Result<(
 impl SpliceApp {
     /// What an export of these frames shows that lost its place, what the user has not been told of yet first.
     /// They are told of it now.
-    pub(crate) fn tell_left(&mut self, p: &Project, frames: (i64, i64)) -> Vec<String> {
-        self.told_left(p, frames).0
+    pub(crate) fn tell_left(&mut self, p: &Project, base: Option<&Path>, frames: (i64, i64)) -> Vec<String> {
+        self.told_left(p, base, frames).0
     }
 
     /// The same, where nobody agreed to it. `agreed`: they said yes, to what they were told of and nothing else.
-    pub(crate) fn not_agreed(&mut self, p: &Project, frames: (i64, i64), agreed: bool) -> Vec<String> {
-        let (all, new) = self.told_left(p, frames);
+    pub(crate) fn not_agreed(
+        &mut self,
+        p: &Project,
+        base: Option<&Path>,
+        frames: (i64, i64),
+        agreed: bool,
+    ) -> Vec<String> {
+        let (all, new) = self.told_left(p, base, frames);
         if agreed && !new { Vec::new() } else { all }
     }
 
     /// The lines, and whether there is something new among them.
-    fn told_left(&mut self, p: &Project, frames: (i64, i64)) -> (Vec<String>, bool) {
-        self.know_upright(p);
+    fn told_left(&mut self, p: &Project, base: Option<&Path>, frames: (i64, i64)) -> (Vec<String>, bool) {
         let told = &mut self.timeline.marks.told;
-        let (known, new): (Vec<Left>, Vec<Left>) = all_left(p, frames).into_iter().partition(|l| told.contains(&l.is));
+        let (known, new): (Vec<Left>, Vec<Left>) =
+            all_left(p, base, frames).into_iter().partition(|l| told.contains(&l.is));
         told.extend(new.iter().map(|l| l.is.clone()));
         let is_new = !new.is_empty();
         let mut lines: Vec<String> = Vec::new();

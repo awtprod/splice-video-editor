@@ -448,9 +448,11 @@ impl SpliceApp {
     /// The user agrees to what the row of the render queue's export `i` says, and to nothing else that they were
     /// told of. If something else is asked by now, they agree to nothing.
     pub(crate) fn agree_row(&mut self, i: usize) -> Result<(), String> {
+        self.know_job(i)?;
         let stands = self.job_stands(i);
         let job = &mut self.queue.jobs[i];
-        if !stands.is_empty() && job.why().is_some_and(|said| stands.iter().all(|line| said.contains(line))) {
+        // (As the row says it: of many it names some.)
+        if !stands.is_empty() && job.why().is_some_and(|said| said.contains(&crate::standing::named(stands))) {
             job.right_upright();
         }
         let (maps, job) = (self.shared_maps(), &self.queue.jobs[i]);
@@ -789,9 +791,8 @@ impl SpliceApp {
         let here = |c: &&Click| ((splice_model::track::time_of(c.time) - now.0).ticks() as f64).abs() < near;
         let several = clicks_of(&mask).iter().any(|c| c.object > 0);
         let p = self.doc.project();
-        let film =
-            p.clip(&tool.clip).and_then(|c| p.media_of(c)).and_then(|m| splice_engine::plan::root_media(p, m).ok());
-        let stored = film.and_then(|(m, _)| splice_engine::upright::lies(m)).unwrap_or_default();
+        let film = p.clip(&tool.clip).and_then(|c| splice_engine::upright::film(p, c));
+        let stored = film.and_then(|m| splice_engine::upright::lies(m, self.doc.base_dir())).unwrap_or_default();
         for c in clicks_of(&mask).iter().filter(here) {
             let (x, y) = splice_engine::upright::click(c, stored);
             let at = map.screen(x / 100.0, y / 100.0);

@@ -326,7 +326,8 @@ pub fn parse_probe(data: &Value) -> Probe {
         result.height = get(video, "height").as_i64();
         result.sar = parse_sar(get(video, "sample_aspect_ratio"));
         // (A phone's film is as large as it stands: so it is shown, here and there.)
-        if on_side(video) {
+        let first = get(data, "frames").as_array().into_iter().flatten().find(|f| get(f, "media_type") == "video");
+        if on_side(video) || first.is_some_and(on_side) {
             (result.width, result.height) = (result.height, result.width);
             result.sar = result.sar.map(|s| q(1) / s);
         }
@@ -441,6 +442,12 @@ fn file_name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// Whether a file is a photo by its name: that says with its picture how it is to be turned (Exif).
+fn is_photo(path: &Path) -> bool {
+    let ending = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    ["jpg", "jpeg", "png", "webp", "tif", "tiff", "heic", "heif", "avif"].contains(&ending.as_str())
+}
+
 impl Prober for Ffprobe {
     fn probe(&self, path: &Path, timeout: f64) -> Result<Probe, String> {
         let name = file_name(path);
@@ -449,6 +456,7 @@ impl Prober for Ffprobe {
         }
         let mut child = std::process::Command::new(&self.command)
             .args(["-v", "error", "-protocol_whitelist", "file", "-show_streams", "-show_format", "-of", "json"])
+            .args(if is_photo(path) { &["-show_frames", "-read_intervals", "%+#1"][..] } else { &[] })
             .arg(format!("file:{}", path.display()))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -1380,6 +1388,19 @@ mod tests {
         let turned = |by: f64| of(serde_json::json!([{"side_data_type": "x"}, {"rotation": by}]));
         assert_eq!([turned(-90.0), turned(90.0), turned(270.0)], [stands.clone(), stands.clone(), stands]);
         assert_eq!([turned(0.0), turned(180.0), turned(12.0), of(Value::Null)], [(); 4].map(|_| lies.clone()));
+    }
+
+    /// A photo says it with its picture only, and ffprobe with the frame.
+    #[test]
+    fn a_photo_that_is_to_be_turned_has_the_size_it_stands_in() {
+        let of = |by: i64| {
+            let stream = serde_json::json!({"codec_type": "video", "width": 4000, "height": 3000});
+            let frame = serde_json::json!({"media_type": "video", "side_data_list": [{"rotation": by}]});
+            let p = parse_probe(&serde_json::json!({ "streams": [stream], "frames": [frame] }));
+            (p.width, p.height)
+        };
+        assert_eq!((of(-90), of(180)), ((Some(3000), Some(4000)), (Some(4000), Some(3000))));
+        assert!(is_photo(Path::new("a/IMG_1.JPG")) && !is_photo(Path::new("a/IMG_1.MOV")));
     }
 
     /// Which paths may be looked at on a machine of each kind (either is tested here).

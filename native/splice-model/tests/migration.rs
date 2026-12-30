@@ -376,7 +376,8 @@ fn a_project_of_a_newer_splice_says_so() {
     let imported = import_reference(&project(25.0), ImportOptions::default()).unwrap();
     let text = save_native(&imported.project);
     let mut value: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(value["writtenBy"], now);
+    // (Since films stand upright with a mark, which is no part of the version.)
+    assert_eq!(value["writtenBy"], [now, "+upright"].concat());
     // It is said of the file, and is no part of the project.
     let opened = open_native(&text).unwrap();
     assert_eq!(opened, imported.project);
@@ -389,7 +390,8 @@ fn a_project_of_a_newer_splice_says_so() {
         open_native(&value.to_string())
     };
     assert!(by("99.0.0", Value::Null).is_ok());
-    let error = by("99.0.0", json!("teleport")).unwrap_err();
+    assert!(!splice_model::migrate::is_newer(&[now, "+upright"].concat()));
+    let error = by("99.0.0+upright", json!("teleport")).unwrap_err();
     assert_eq!(error.code, Code::NewerProject);
     let said = format!(
         "This project was made with a newer Splice (99.0.0) and uses something this one ({now}) does not have."

@@ -25,7 +25,8 @@ fn before(file: &Path) {
         _ => (String::new(), text.as_str()),
     };
     let mut p: serde_json::Value = serde_json::from_str(project).unwrap();
-    assert!(p.as_object_mut().unwrap().remove("picturesUpright").is_some());
+    assert!(p["writtenBy"].as_str().unwrap().ends_with("+upright"));
+    p["writtenBy"] = "0.2.0-alpha.3".into();
     std::fs::write(file, format!("{head}{p}")).unwrap();
 }
 
@@ -136,5 +137,52 @@ fn a_clip_that_stands_since_is_asked_about_until_somebody_has_looked() {
     steps(&mut h, 5);
     assert_eq!(says(&mut h), [""; 0], "it stays so when it is saved");
     step_until(&mut h, "the last is made", |a| a.queue.unfinished() == 0 && a.export.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Seven clips of a film that is not there when the export is put in the queue: when it is there again it is
+/// asked about, though nobody could be then, and one yes is to all seven, of which the row names some.
+#[test]
+fn an_export_whose_file_was_away_asks_when_it_is_there_again() {
+    let dir = common::scratch("upright-away");
+    let (flat, phone, file) = (dir.join("flat.mov"), dir.join("phone.mov"), dir.join("p.splice"));
+    let of = ["-f", "lavfi", "-i", "testsrc2=s=160x90:r=25:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p"];
+    splice_testmedia::ffmpeg(&[&of[..], &[flat.to_str().unwrap()]].concat());
+    let clips: Vec<_> = (0..7)
+        .map(|i| {
+            serde_json::json!({"id": format!("c{i}"), "mediaId": "m", "type": "video", "track": 1,
+                "start": f64::from(i) * 0.2, "duration": 0.2, "in": 0})
+        })
+        .collect();
+    let p = serde_json::json!({"name": "p", "width": 160, "height": 90, "fps": 25, "clips": clips,
+        "media": [{"id": "m", "name": "m", "src": phone.to_str(), "type": "video", "duration": 2}]});
+    let p = splice_model::migrate::open_any(&p.to_string()).unwrap().project;
+    std::fs::write(&file, splice_model::migrate::save_native(&p)).unwrap();
+    before(&file);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    app.run(Command::Open(file)).unwrap();
+    common::settle(&mut app);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    steps(&mut h, 5);
+    h.state_mut().queue_export(settings(&dir, "one")).unwrap();
+    let tried = |h: &mut App| {
+        steps(h, 3);
+        step_until(h, "it is tried", |a| a.queue.unfinished() == 0 && a.export.is_none());
+        match &h.state().queue.jobs[0].state {
+            State::Failed(why, _) => why.clone(),
+            State::Done(..) => "done".into(),
+            _ => "neither".into(),
+        }
+    };
+    assert!(!tried(&mut h).contains(STANDS), "it is not known yet");
+    let turn = ["-display_rotation", "-90", "-i", flat.to_str().unwrap(), "-c", "copy", phone.to_str().unwrap()];
+    splice_testmedia::ffmpeg(&turn);
+    steps(&mut h, 3);
+    h.get_by_label("Retry").click();
+    let why = tried(&mut h);
+    assert!(why.contains(STANDS) && why.contains("And 1 more") && why.ends_with("Export it like this?"), "{why}");
+    steps(&mut h, 3);
+    h.get_by_label("Export like this").click();
+    assert_eq!(tried(&mut h), "done");
     let _ = std::fs::remove_dir_all(&dir);
 }
