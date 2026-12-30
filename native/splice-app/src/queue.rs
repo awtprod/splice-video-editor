@@ -91,6 +91,11 @@ impl Job {
         &self.project
     }
 
+    /// The user said that its clips are right as they stand ([`crate::upright`]).
+    pub(crate) fn right_upright(&mut self) {
+        self.project = crate::upright::agreed(&self.project);
+    }
+
     /// The folder its project's relative names are against.
     pub(crate) fn base(&self) -> Option<&Path> {
         self.base.as_deref()
@@ -303,7 +308,8 @@ impl SpliceApp {
             id: self.queue.next_id(),
             settings,
             state: State::Waiting,
-            project,
+            // (What stands upright now was asked about: it is agreed to.)
+            project: crate::upright::agreed(&project),
             base: self.doc.base_dir().map(Path::to_path_buf),
             selection,
             guard,
@@ -369,6 +375,7 @@ impl SpliceApp {
 
     /// Starts job `i`, checking its files once more (it may have waited for hours).
     fn launch(&mut self, i: usize) -> Result<(), Refusal> {
+        crate::standing::asks_too(Ok(()), self.job_stands(i))?;
         let gpu = self
             .gpu
             .as_ref()

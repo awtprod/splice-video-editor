@@ -230,6 +230,13 @@ fn look(a: &Attachment, names: &Names, print: &mut dyn FnMut(&Path) -> Option<St
         return rests(why, None);
     }
     match places(a, names.base(), named.as_deref(), original.as_deref()).find(|p| print(p).as_ref() == Some(&a.film)) {
+        // (RAW is shown as it lies: a film that is turned as it says is another picture.)
+        Some(p) if splice_media::video::is_turned(&p) => rests(
+            format!(
+                "The attached proxy {film} stands upright, and Splice shows this camera RAW as it lies in its file: it is not shown."
+            ),
+            None,
+        ),
         Some(p) => State::Here(p),
         None if first.is_some() => {
             rests(format!("Another file lies where the attached proxy {film} was: it is not shown."), first)

@@ -28,6 +28,8 @@ use crate::tracker::Luma;
 
 /// What a tracking of a camera says when it was cancelled.
 pub const CANCELLED: &str = "Camera tracking was stopped.";
+/// Why what is placed in a scene is not drawn: [`splice_model::upright`].
+pub const LAY: &str = "this clip's camera was tracked while the film lay on its side: track the camera again";
 /// Why what is placed in a scene is not drawn.
 pub const OTHER_FILE: &str = "this clip's camera was tracked in another file: track the camera again";
 /// A 35 mm picture's width, millimetres: what focal lengths are said for.

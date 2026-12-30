@@ -181,7 +181,8 @@ impl<'a> Of<'a> {
             Of::Subject(clicks) => {
                 let one = |c: &model::Click| {
                     let keep = if c.keep { '+' } else { '-' };
-                    format!("{keep}{} {:.4},{:.4} {}", c.object, c.x, c.y, c.time)
+                    let lay = if splice_model::upright::click_lay(c) { " lay" } else { "" };
+                    format!("{keep}{} {:.4},{:.4} {}{lay}", c.object, c.x, c.y, c.time)
                 };
                 clicks.iter().map(one).collect::<Vec<_>>().join("; ")
             }

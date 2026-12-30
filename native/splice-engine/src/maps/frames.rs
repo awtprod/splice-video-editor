@@ -83,6 +83,11 @@ impl Frames {
         all.fold((usize::MAX, 0), |(a, b), n| (a.min(n), b.max(n)))
     }
 
+    /// How the pictures lie in the file.
+    pub fn stored(&self) -> splice_media::Orientation {
+        self.decoder.info().stored
+    }
+
     /// The frame a click is in ([`super::click_time`]).
     pub fn at(&self, time: i64) -> usize {
         super::number(&self.index, self.start, (splice_model::track::time_of(time), false))

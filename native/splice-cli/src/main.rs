@@ -64,7 +64,7 @@ const USAGE: &str = "usage:
   splice raw develop <dng> <out.rgb48> [--settings JSON] [--defaults JSON] [--format ID] [--scale 1|2|4|8] [--cpu] [--json]
   splice raw bench <dng> [--frames N] [--scale 1|2|4|8] [--settings JSON]
 options: --sequence ID, --media-root DIR, --blend signal|linear, --json, --report FILE
---lost-agreed: export also the frames where a magic mask lost its thing and something hidden may be seen (without it such an export is refused, and names them)";
+--lost-agreed: export also the frames where a magic mask lost its thing and something hidden may be seen, and clips that stand upright now and lay on their side when the project was saved (without it such an export is refused, and names them)";
 
 struct Fail(u8, String);
 
@@ -646,6 +646,16 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     let parts = splice_audio::parts::Store::new(args.get("separated").unwrap_or_default());
     let (sound, range) = (!options.picture_only, options.range);
     let find = |m: &splice_model::schema::Media| splice_engine::resolve_media(m, root.as_deref());
+    splice_engine::upright::look_at_all(seq, &find);
+    let stand = if args.flag("lost-agreed") {
+        Vec::new()
+    } else {
+        splice_engine::upright::told(seq, splice_engine::export::export_range(seq, options.range)?)
+    };
+    if !stand.is_empty() {
+        let asks = format!("{}\n{}", stand.join("\n"), splice_engine::subject::LIKE_THIS);
+        return Err(splice_engine::EngineError::Plan(asks).into());
+    }
     let lacks = || if sound { splice_audio::parts::not_ready(&parts, seq, range, &find) } else { Vec::new() };
     let mut as_it_is = lacks();
     // (Now: the sound can still be separated first.)

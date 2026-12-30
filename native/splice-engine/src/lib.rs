@@ -48,6 +48,7 @@ mod text;
 pub mod title;
 pub mod track;
 mod tracker;
+pub mod upright;
 
 use std::path::PathBuf;
 use std::sync::Arc;

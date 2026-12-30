@@ -1,6 +1,9 @@
 ## New since Splice 0.2.0-alpha.3
 
 - **Phone films and photos stand upright.** Splice now turns a film or photo the way its file says, in the monitors, the bins and timeline pictures, masks, tracking, stabilising, proxies and exports. Before, they lay on their side.
-- If you had turned such a clip by hand, set its rotation back to 0, and look at its masks, crop, tracking and 3D camera: they were made on the picture as it lay.
-- Stabilising of such a clip, and every depth mask and magic mask made with alpha.3, has to be worked out again: Splice says so on the clip.
-- Not yet: camera RAW that is stored on its side (ProRes RAW, BRAW).
+- **Projects you already have:** a clip that lay on its side stands now, so what you placed or drew on it (position, size, masks, blurs, crop, tracks) may sit somewhere else. Splice marks each such clip on the timeline and asks before an export, also for exports left in the render queue. When you have looked at one, right-click it and choose "Right as it stands". A sequence keeps its size. `splice export` refuses until you add `--lost-agreed`.
+- If you had turned such a clip by hand, set its rotation back to 0.
+- Stabilising and the 3D camera of such a clip have to be worked out again, and every depth mask and magic mask made with alpha.3, of any clip. The clicks of a magic mask still count: they go along with the picture.
+- A camera's own proxy that stands upright is not shown for camera RAW, which Splice shows as it lies in its file.
+- Timelines written for Premiere and Final Cut give such a film the size it stands in, so its scale is right there.
+- Not yet: camera RAW that is stored on its side (ProRes RAW, BRAW), and streams that say it only inside the picture data (some recorded streams; phones' own files are fine). Both show as before.

@@ -448,6 +448,11 @@ impl SpliceApp {
     /// The user agrees to what the row of the render queue's export `i` says, and to nothing else that they were
     /// told of. If something else is asked by now, they agree to nothing.
     pub(crate) fn agree_row(&mut self, i: usize) -> Result<(), String> {
+        let stands = self.job_stands(i);
+        let job = &mut self.queue.jobs[i];
+        if !stands.is_empty() && job.why().is_some_and(|said| stands.iter().all(|line| said.contains(line))) {
+            job.right_upright();
+        }
         let (maps, job) = (self.shared_maps(), &self.queue.jobs[i]);
         let (Some((p, frames)), Some(said)) = (job.drawn(), job.why()) else { return Ok(()) };
         let lost = engine::uncovered(&p, &maps, frames);
@@ -783,8 +788,13 @@ impl SpliceApp {
         let near = self.doc.project().frame_rate.frame().ticks().abs() as f64 * 0.5;
         let here = |c: &&Click| ((splice_model::track::time_of(c.time) - now.0).ticks() as f64).abs() < near;
         let several = clicks_of(&mask).iter().any(|c| c.object > 0);
+        let p = self.doc.project();
+        let film =
+            p.clip(&tool.clip).and_then(|c| p.media_of(c)).and_then(|m| splice_engine::plan::root_media(p, m).ok());
+        let stored = film.and_then(|(m, _)| splice_engine::upright::lies(m)).unwrap_or_default();
         for c in clicks_of(&mask).iter().filter(here) {
-            let at = map.screen(c.x / 100.0, c.y / 100.0);
+            let (x, y) = splice_engine::upright::click(c, stored);
+            let at = map.screen(x / 100.0, y / 100.0);
             let fill = if c.keep { Color32::from_rgb(0x2e, 0xa0, 0x43) } else { Color32::from_rgb(0xd0, 0x30, 0x30) };
             painter.circle(at, 7.0, fill, Stroke::new(1.5, Color32::WHITE));
             let line = Stroke::new(1.8, Color32::WHITE);

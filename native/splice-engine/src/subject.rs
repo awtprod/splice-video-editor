@@ -366,7 +366,11 @@ fn said(e: Error) -> String {
 /// What the clicks mean in the file's frames (all of them, whatever the clip shows: so a trim changes
 /// nothing of what was followed).
 fn plan(frames: &Frames, clicks: &[Click]) -> Result<Plan, String> {
-    let at = |c: &Click| Point { x: (c.x / 100.0) as f32, y: (c.y / 100.0) as f32, keep: c.keep };
+    // (One that was made while the film lay on its side is a place of that picture.)
+    let at = |c: &Click| {
+        let (x, y) = crate::upright::click(c, frames.stored());
+        Point { x: (x / 100.0) as f32, y: (y / 100.0) as f32, keep: c.keep }
+    };
     let clicks: Vec<_> =
         clicks.iter().map(|c| shot::Click { frame: frames.at(c.time) as i64, at: at(c), object: c.object }).collect();
     Plan::new(&clicks, (0, frames.len() as i64 - 1))

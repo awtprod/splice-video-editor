@@ -54,7 +54,7 @@ impl Turn {
     }
 
     /// Where a place of the stored picture is in the upright one (fractions of width and height).
-    fn place(self, (x, y): (f32, f32)) -> (f32, f32) {
+    pub fn place(self, (x, y): (f32, f32)) -> (f32, f32) {
         let y = if self.mirrored { 1.0 - y } else { y };
         match self.quarters {
             0 => (x, y),

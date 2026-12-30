@@ -502,13 +502,17 @@ impl SpliceApp {
     /// The same for the one at `i` in the render queue, of its own project. `agreed`: to what was lost.
     /// (What lost its place in it was agreed to when it was added, and it is as it was then.)
     pub(crate) fn job_maps_ready(&mut self, i: usize, agreed: bool) -> Result<(), String> {
+        if agreed {
+            self.queue.jobs[i].right_upright();
+        }
+        let stands = self.job_stands(i);
         let job = &self.queue.jobs[i];
         let Some((p, frames)) = job.drawn() else { return Ok(()) };
         let base = job.base().map(Path::to_path_buf);
         if agreed {
             self.agree_lost(&p, frames)?;
         }
-        self.maps_ready(&p, base.as_deref(), frames)
+        crate::standing::asks_too(self.maps_ready(&p, base.as_deref(), frames), stands)
     }
 
     /// How what a mask or window of a clip reads stands.

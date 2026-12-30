@@ -42,6 +42,7 @@ pub mod time;
 pub mod timecode;
 pub mod track;
 pub mod transition;
+pub mod upright;
 pub mod valid;
 pub mod validate;
 

@@ -232,3 +232,26 @@ fn an_odd_angle_is_only_said() {
     assert!((f.orientation.rotation_ccw - 30.0).abs() < 0.01, "{:?}", f.orientation);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A stream can say it as well, with its key frames only: the file's word counts, and without one all its
+/// pictures lie alike.
+#[test]
+fn a_stream_that_says_it_now_and_then_is_steady() {
+    let dir = tm::scratch("upright-stream");
+    let (plain, says) = (dir.join("plain.mp4"), dir.join("says.mp4"));
+    let x264 = ["-c:v", "libx264", "-preset", "ultrafast", "-g", "4", "-pix_fmt", "yuv420p"];
+    let of = ["-f", "lavfi", "-i", "testsrc2=s=64x36:r=24:d=0.5"];
+    tm::ffmpeg(&[&of[..], &x264, &[&text(&plain)]].concat());
+    let filter = "h264_metadata=display_orientation=insert:rotate=90";
+    tm::ffmpeg(&["-i", &text(&plain), "-c", "copy", "-bsf:v", filter, &text(&says)]);
+    let mut d = open(&says, 0);
+    let mut sizes = Vec::new();
+    while let Some(f) = d.next_frame().unwrap() {
+        sizes.push(f.full);
+    }
+    assert_eq!(sizes, [(64, 36); 12]);
+    assert_eq!((d.info().is_turned(), splice_media::video::is_turned(&says)), (false, false));
+    let mut d = open(&asking(&says, ("-90", false)), 0);
+    assert!((0..12).all(|n| d.seek_frame(n).unwrap().full == (36, 64)));
+    let _ = std::fs::remove_dir_all(&dir);
+}

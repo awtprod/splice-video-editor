@@ -405,6 +405,9 @@ pub fn fits(m: &Media, original: Option<&Path>, proxy: &Path, over: &AtomicBool)
     if i.developed.is_some() {
         return Err(format!("{it} is a proxy Splice made: it finds those by itself."));
     }
+    if i.is_turned() {
+        return Err(format!("{it} is to be turned upright, and Splice shows {} as it lies in its file.", m.name));
+    }
     let of = original.map(|o| splice_raw::probe::probe_until(o, None, over)).and_then(Result::ok);
     let of = of.as_ref();
     let rate = of.and_then(|p| p.rate.as_deref()?.parse().ok()).or_else(|| raw_proxy::rate(m));

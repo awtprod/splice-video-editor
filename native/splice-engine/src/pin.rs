@@ -103,7 +103,7 @@ pub fn lies(p: &Project, id: &str, time: Time, files: &mut Files<'_>) -> Result<
     let mut scene = None;
     if let Some(s) = crate::scene::plan(p, c, time).0 {
         let at = files.taken(p, &s.under.transform, s.under.follow.as_deref())?;
-        let seen = files.seen(p, &s.under.footage(&s.file), crate::camera::OTHER_FILE)?;
+        let seen = s.is_of(files.seen(p, &s.under.footage(&s.file), crate::camera::OTHER_FILE)?)?;
         scene = s.seen(&seen, &at, (w, h)).through((w, h), &Affine::IDENTITY);
     }
     let back = flat.inverse().ok_or("This clip is too small here to have corners.")?;

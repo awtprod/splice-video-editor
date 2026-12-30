@@ -543,6 +543,19 @@ pub struct Orientation {
     pub hflip: bool,
 }
 
+impl Orientation {
+    /// Whether the decoder turns such a picture.
+    pub fn is_turned(self) -> bool {
+        crate::upright::Turn::of(self).is_some()
+    }
+
+    /// Where a place of the picture as it lies in the file is in the one that the decoder gives (fractions of
+    /// its width and height).
+    pub fn place(self, at: (f32, f32)) -> (f32, f32) {
+        crate::upright::Turn::of(self).map_or(at, |t| t.place(at))
+    }
+}
+
 /// What the alpha channel means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum AlphaMode {

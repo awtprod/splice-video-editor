@@ -286,6 +286,13 @@ fn a_phone_s_picture_is_clicked_on_and_kept_upright() {
         (clicks[0].x, clicks[0].y) = (100.0 * at[0], 100.0 * at[1]);
         let p = f.project(0.0, 0.5, &clicks);
         let one = f.finder.outline(&f.asked(&p, &clicks), time(0)).unwrap();
+        // One of a project in which the film still lay on its side means the same thing.
+        let mut lay = [click(0, true, 0)];
+        (lay[0].x, lay[0].y) = (100.0 * x, 100.0 * y);
+        lay[0].extra.insert(splice_model::upright::LAY.into(), true.into());
+        assert_eq!(f.finder.outline(&f.asked(&p, &lay), time(0)).unwrap().map, one.map, "{by} {mirrored}");
+        let id = |c: &[Click]| about(c, &Content::of(&f.path).unwrap()).id();
+        assert_ne!(id(&lay), id(&[click(0, true, 0)]));
         let (w, h, saw) = *f.eyes.saw.lock().unwrap();
         let size = if by == "180" { (W, H) } else { (H, W) };
         assert_eq!((w, h), size, "{by}");

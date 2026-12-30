@@ -58,6 +58,10 @@ fn said(p: &Project, c: &Clip, frames: (i64, i64)) -> Vec<Said> {
     }
     let span = (p.frame_rate.frames(frames.0), p.frame_rate.frames(frames.1));
     let mut out = Vec::new();
+    if splice_engine::upright::stands(p, c) {
+        let says = format!("{}, then choose “{}” in its menu", splice_engine::upright::STANDS, crate::upright::RIGHT);
+        out.push(Said { says, dated: true, when: Vec::new() });
+    }
     if model::any(c) {
         let all = model::all_of(c);
         if all.iter().any(|(_, f)| model::track_of(p, f).is_none()) {
@@ -110,12 +114,18 @@ pub struct Marks {
     /// What the user was told of before an export since they last pressed Export ([`Left::is`]): a yes is to
     /// that.
     pub(crate) told: HashSet<String>,
+    /// How many files had been looked at for [`splice_engine::upright`].
+    looks: u64,
     /// How many clips were looked at (tests).
     pub made: usize,
 }
 
 impl Marks {
     pub fn get(&mut self, p: &ValidProject, c: &Arc<Clip>) -> Arc<[String]> {
+        let looks = splice_engine::upright::looks();
+        if std::mem::replace(&mut self.looks, looks) != looks {
+            (self.of, self.inside) = (None, HashMap::new());
+        }
         if self.of.as_ref().is_none_or(|was| !ValidProject::ptr_eq(was, p)) {
             self.said.clear();
             if !self.of.as_ref().is_some_and(|was| crate::timeline::same_but_clips(was, p)) {
@@ -287,6 +297,7 @@ impl SpliceApp {
 
     /// The lines, and whether there is something new among them.
     fn told_left(&mut self, p: &Project, frames: (i64, i64)) -> (Vec<String>, bool) {
+        self.know_upright(p);
         let told = &mut self.timeline.marks.told;
         let (known, new): (Vec<Left>, Vec<Left>) = all_left(p, frames).into_iter().partition(|l| told.contains(&l.is));
         told.extend(new.iter().map(|l| l.is.clone()));

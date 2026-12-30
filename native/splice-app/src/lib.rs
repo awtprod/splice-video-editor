@@ -112,6 +112,7 @@ pub mod transitions;
 pub mod trim;
 pub mod turnovers;
 pub mod typing;
+pub mod upright;
 pub mod voice;
 pub mod workspace;
 pub mod writer;

@@ -693,6 +693,9 @@ pub fn offered(c: &Command) -> Offer {
         Command::LoadLut(..) => Tool("load_look"),
         Command::BrowseLuts(_) => Tool("find_files"),
         Command::Raw(..) => Tool("set_camera_raw"),
+        Command::Upright(_) => {
+            No("the user's own word that they looked at a clip; an export goes through without it by lost_agreed")
+        }
         Command::SetInput(..) => Tool("set_input_color"),
         Command::CreateMulticam { .. } | Command::ListenForMulticam { .. } => Tool("create_multicam"),
         Command::SwitchAngle { .. } => Tool("switch_angle"),
@@ -820,6 +823,7 @@ mod tests {
                 "puts away a notice that the user has read",
                 "says how large they are first; then deletes the depth and subjects of every project",
                 "the chat ends with the program",
+                "the user's own word that they looked at a clip; an export goes through without it by lost_agreed",
                 "throws away unsaved work of another session, which only the program's own question may",
                 "what the mouse or a key does on the way to an edit; the tools make the edit itself",
             ]

@@ -214,17 +214,17 @@ pub struct VideoInfo {
 /// says of them all: none of them is read. `false` too if it cannot be opened.
 pub fn is_turned(path: &Path) -> bool {
     crate::init();
-    let turned = |input: MediaInput| {
+    let stored = |input: MediaInput| {
         let stream = input.streams().best(ff::media::Type::Video)?.index();
-        Turn::of(ffi::orientation(ffi::stream_props(&input, stream).display_matrix.as_ref()?))
+        Some(ffi::orientation(ffi::stream_props(&input, stream).display_matrix.as_ref()?))
     };
-    crate::input::open(path, &InputOptions::default()).ok().and_then(turned).is_some()
+    crate::input::open(path, &InputOptions::default()).ok().and_then(stored).is_some_and(Orientation::is_turned)
 }
 
 impl VideoInfo {
     /// Whether its pictures lie otherwise in the file.
     pub fn is_turned(&self) -> bool {
-        Turn::of(self.stored).is_some()
+        self.stored.is_turned()
     }
 
     /// The container's average rate as a project [`crate::FrameRate`], exactly (`None` when the
@@ -1366,7 +1366,10 @@ impl VideoDecoder {
 
     fn convert(&mut self, frame: ff::frame::Video, frame_number: u64, pts: i64) -> Result<VideoFrame> {
         let props = ffi::frame_props(&frame);
-        let stored = props.display_matrix.as_ref().or(self.stream_props.display_matrix.as_ref());
+        // A film has one for all its pictures, the file's: one that a stream sends along says it with some of
+        // them only. A photo says it itself (Exif).
+        let own = props.display_matrix.as_ref().filter(|_| self.index.len() <= 1);
+        let stored = own.or(self.stream_props.display_matrix.as_ref());
         let stored = stored.map(ffi::orientation).unwrap_or_default();
         let turn = Turn::of(stored);
         let api = self.hw.as_ref().map(|h| h.api).unwrap_or(HwApi::Vaapi);
@@ -1594,6 +1597,8 @@ impl VideoDecoder {
             (true, true, false) => P::GBRAP,
             (true, false, false) => P::GBRP,
             (false, true, false) => P::YUVA444P,
+            // (A photo's "yuvj" is full range by its format's name, and stays so.)
+            (false, false, false) if desc.name.starts_with("yuvj") => P::YUVJ444P,
             (false, false, false) => P::YUV444P,
         };
         let (w, h) = (frame.width(), frame.height());
@@ -1638,6 +1643,27 @@ mod tests {
         assert!(Timecode::parse("00:59:59;29", "container").unwrap().drop_frame);
         assert!(Timecode::parse("garbage", "stream").is_none());
         assert!(Timecode::parse("00:61:00:00", "stream").is_none());
+    }
+
+    /// A picture of full range that no layout here has (a photo in 4:1:1) keeps its black and white on the way
+    /// to one that is read.
+    #[test]
+    fn full_range_stays_full() {
+        use ff::format::Pixel as P;
+        let dir = splice_testmedia::scratch("video-full-range");
+        let film = dir.join("a.mov");
+        let of = ["-f", "lavfi", "-i", "color=s=64x32:d=0.1", "-pix_fmt", "yuv420p", film.to_str().unwrap()];
+        splice_testmedia::ffmpeg(&of);
+        let mut d = VideoDecoder::open(&film, &VideoOptions::default()).unwrap();
+        for (from, to) in [(P::YUVJ411P, P::YUVJ444P), (P::YUV411P, P::YUV444P)] {
+            let mut frame = ff::frame::Video::new(from, 64, 32);
+            for (plane, value) in [(0, 240), (1, 90), (2, 200)] {
+                frame.data_mut(plane).fill(value);
+            }
+            let (made, _) = d.make_supported(frame, from).unwrap();
+            assert_eq!((made.format(), [0, 1, 2].map(|i| made.data(i)[0])), (to, [240, 90, 200]));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
