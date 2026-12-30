@@ -450,7 +450,12 @@ impl SpliceApp {
                 Err(e) => {
                     self.notify_failure(format!("Export: {e}"));
                     let state = if cancelled { State::Cancelled } else { State::Failed(e.clone(), Vec::new()) };
-                    (state, Dialog::ExportDone(e, Vec::new(), false))
+                    let asks = self.queue.jobs.iter().find(|j| j.state == State::Running && e.ends_with(LIKE_THIS));
+                    let done = match asks {
+                        Some(job) => Dialog::ExportAsks(job.id, e),
+                        None => Dialog::ExportDone(e, Vec::new(), false),
+                    };
+                    (state, done)
                 }
             };
             if let Some(path) = &written {
@@ -607,9 +612,9 @@ impl SpliceApp {
         }
     }
 
-    /// The export that asks `why`, if it is still in the queue.
-    pub(crate) fn asking(&self, why: &str) -> Option<u64> {
-        self.queue.jobs.iter().find(|j| j.asks() && j.why() == Some(why)).map(|j| j.id)
+    /// Whether export `id` still asks `why`.
+    pub(crate) fn is_asking(&self, id: u64, why: &str) -> bool {
+        self.queue.jobs.iter().any(|j| j.id == id && j.asks() && j.why() == Some(why))
     }
 
     /// The same yes, given in the window that says how an export ended: it goes on in the queue.

@@ -135,6 +135,20 @@ fn a_file_is_known_by_where_it_is_and_looked_at_again_when_it_has_changed() {
     assert!(unread.contains("cannot read its file"), "{unread}");
     std::fs::copy(&phone, &copied).unwrap();
     assert_eq!(told_now(&p, None, (0, 25), &find).unwrap().len(), 1);
+    // One that could not be read is read again, though it is as long and as old as it was: a drive was slow, or
+    // another program had it.
+    let held = project(&s(&dir.join("held.mov")));
+    let whole = std::fs::read(&phone).unwrap();
+    let at = std::time::SystemTime::now();
+    let write = |bytes: &[u8]| {
+        std::fs::write(dir.join("held.mov"), bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(dir.join("held.mov")).unwrap();
+        file.set_modified(at).unwrap();
+    };
+    write(&vec![0; whole.len()]);
+    assert!(told_now(&held, None, (0, 25), &find).is_err());
+    write(&whole);
+    assert_eq!(told_now(&held, None, (0, 25), &find).unwrap().len(), 1);
     // Away again, though it was known; and of no matter where it is not shown, or nobody drew on it lying.
     let away = |_: &splice_model::schema::Media| None;
     assert!(told_now(&p, None, (0, 25), &away).is_err());

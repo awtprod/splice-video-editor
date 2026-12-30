@@ -58,13 +58,14 @@ pub fn lies(m: &Media, base: Option<&Path>) -> Option<Orientation> {
     known(m, base, |r| r.stored)?
 }
 
-/// Whether its file was looked at as it is now.
+/// Whether its file was looked at as it is now. (One that could not be read was not: a drive may have been slow, or
+/// another program had it.)
 pub fn is_looked_at(m: &Media, base: Option<&Path>, file: &Path) -> bool {
     let now = stamp(file);
-    known(m, base, |r| r.file == now).unwrap_or(false)
+    known(m, base, |r| r.file == now && r.stored.is_some()).unwrap_or(false)
 }
 
-/// Counts up with each file that was looked at.
+/// Counts up with each file of which something new is known.
 pub fn looks() -> u64 {
     LOOKS.load(Ordering::Relaxed)
 }
@@ -80,9 +81,11 @@ pub fn look(m: &Media, base: Option<&Path>, file: &Path) {
         stored(file, is_photo(m, file))
     };
     let mut all = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    all.get_or_insert_default().insert(places(m, base), Read { file: stamp, stored });
+    let was = all.get_or_insert_default().insert(places(m, base), Read { file: stamp, stored });
     drop(all);
-    LOOKS.fetch_add(1, Ordering::Relaxed);
+    if was.is_none_or(|w| w.stored != stored) {
+        LOOKS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Whether how it lies is said with its picture, and not of the whole file. (Not every program's project says
