@@ -48,6 +48,7 @@ pub mod readahead;
 pub mod redact;
 pub mod reduce;
 pub mod time;
+mod upright;
 pub mod video;
 
 pub use audio::{AudioDecoder, AudioInfo};

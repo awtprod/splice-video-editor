@@ -1949,7 +1949,7 @@ impl Engine {
         };
         let seen = self.footage_seen(seq, &s.under.footage(&s.file), report)?;
         let seen = seen.map_err(|e| if e.is_empty() { crate::camera::OTHER_FILE.into() } else { e });
-        Ok(seen.map(|seen| s.seen(&seen, &transform, frame)))
+        Ok(seen.and_then(|seen| s.is_of(seen)).map(|seen| s.seen(&seen, &transform, frame)))
     }
 
     /// Moves a layer's masks (`fx`'s) and its corrections' windows that go along with another

@@ -774,6 +774,41 @@ fn an_export_that_would_show_what_is_hidden_is_refused_unless_told_to() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("--lost-agreed: export also the frames where"));
 }
 
+/// A project of an earlier Splice, which showed a phone's film on its side: what was drawn on it may hide
+/// nothing now that the film stands, so an export asks.
+#[test]
+fn an_export_of_a_film_that_stands_since_asks_first() {
+    let dir = tm::scratch("cli-upright");
+    let (lies, src) = (source(&dir, 1), dir.join("phone.mov"));
+    tm::ffmpeg(&["-display_rotation", "-90", "-i", &s(&lies), "-c", "copy", &s(&src)]);
+    let (first, p) = (write(&dir, "first.json", &project(&src, 1.0)), dir.join("p.splice"));
+    assert!(splice(&["convert", &s(&first), &s(&p)]).status.success());
+    let out = dir.join("out.mov");
+    let export = |more: &[&str]| {
+        let (p, out) = (s(&p), s(&out));
+        let o = splice(&[&["export", &p, &out, "--codec", "prores_proxy"], more].concat());
+        (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let (done, err) = export(&[]);
+    assert!(done, "one that is made now asks nothing: {err}");
+    std::fs::remove_file(&out).unwrap();
+    // As 0.2.0-alpha.3 saved it.
+    let mut old: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    old["writtenBy"] = "0.2.0-alpha.3".into();
+    std::fs::write(&p, old.to_string()).unwrap();
+    let (done, err) = export(&[]);
+    assert!(!done && !out.exists() && err.contains("It stands upright now"), "{err}");
+    assert!(err.trim_end().ends_with("Export it like this? Then add --lost-agreed."), "{err}");
+    let (done, err) = export(&["--lost-agreed"]);
+    assert!(done && frames(&out) == 25, "{err}");
+    // One picture is written all the same, with a word of it.
+    let png = dir.join("one.png");
+    let o = splice(&["render-frame", &s(&p), &s(&png), "--at", "f:3"]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.success() && png.exists() && err.contains("warning: "), "{err}");
+    assert!(err.contains("It stands upright now"), "{err}");
+}
+
 /// `splice export` writes the samples every export writes (`splice_audio::deliver`; the
 /// application's are compared with it in its own tests), with every sound tool in use, and says
 /// when they clip.

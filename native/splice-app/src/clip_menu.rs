@@ -307,6 +307,16 @@ impl SpliceApp {
             self.pending.push(Command::EnterNest(m.id.clone()));
             ui.close();
         }
+        let stand = self.stands_now(self.selection.iter().cloned());
+        if !stand.is_empty()
+            && ui
+                .button(crate::upright::RIGHT)
+                .on_hover_text("You have looked at it since films stand upright: it is not asked about again")
+                .clicked()
+        {
+            self.pending.push(Command::Upright(stand));
+            ui.close();
+        }
         // A title's name is its text.
         if ui
             .add_enabled(clip.kind != ClipKind::Title, Button::new("Rename…"))

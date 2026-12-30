@@ -17,6 +17,7 @@ use crate::frame::{
 use crate::index::{FrameIndex, Keyframe, Numbering};
 use crate::input::{InputOptions, MediaInput};
 use crate::time::{Rational, Timestamp, rescale};
+use crate::upright::Turn;
 use crate::{Error, Result};
 
 /// Which decoder to use.
@@ -180,7 +181,11 @@ pub struct VideoInfo {
     pub intra_only: bool,
     /// Pixel aspect ratio the stream declares (frames carry their own).
     pub sample_aspect_ratio: Option<Rational>,
+    /// How its pictures are still to be turned ([`crate::VideoFrame::orientation`]).
     pub orientation: Orientation,
+    /// How they lie in the file. The decoder gives them upright, and everything here (size, pixel
+    /// aspect ratio, border) is of the upright picture.
+    pub stored: Orientation,
     /// Field order the stream declares, `None` if progressive or unknown (frames carry their
     /// own [`ScanType`]).
     pub field_order: Option<FieldOrder>,
@@ -205,7 +210,26 @@ pub struct VideoInfo {
     pub threads: usize,
 }
 
+/// How the pictures of the file at `path` lie in it, by what the file says of them all: none of them is read.
+/// `None`: it cannot be opened, or has no pictures.
+pub fn stored(path: &Path) -> Option<Orientation> {
+    crate::init();
+    let input = crate::input::open(path, &InputOptions::default()).ok()?;
+    let stream = input.streams().best(ff::media::Type::Video)?.index();
+    Some(ffi::stream_props(&input, stream).display_matrix.as_ref().map(ffi::orientation).unwrap_or_default())
+}
+
+/// Whether they lie otherwise than the decoder gives them ([`stored`]). `false` too if it cannot be opened.
+pub fn is_turned(path: &Path) -> bool {
+    stored(path).is_some_and(Orientation::is_turned)
+}
+
 impl VideoInfo {
+    /// Whether its pictures lie otherwise in the file.
+    pub fn is_turned(&self) -> bool {
+        self.stored.is_turned()
+    }
+
     /// The container's average rate as a project [`crate::FrameRate`], exactly (`None` when the
     /// container does not say, or the rate does not fit 32-bit terms).
     pub fn model_frame_rate(&self) -> Option<crate::FrameRate> {
@@ -658,6 +682,9 @@ impl VideoDecoder {
         let stands_for = input.metadata().get("comment").and_then(|c| crate::proxy::Original::of(c, own_size));
         let developed = stands_for.and(input.metadata().get("comment")).and_then(crate::proxy::Developed::of);
         let (width, height) = stands_for.map_or(own_size, |o| o.size);
+        let stored = props.display_matrix.as_ref().map(ffi::orientation).unwrap_or_default();
+        let turn = Turn::of(stored);
+        let (width, height) = turn.map_or((width, height), |t| t.size((width, height)));
         let info = VideoInfo {
             stream_index: stream,
             codec: codec_name,
@@ -673,8 +700,9 @@ impl VideoDecoder {
             frame_count: index.len(),
             keyframe_count: index.keyframes.len(),
             intra_only,
-            sample_aspect_ratio: sar,
-            orientation: props.display_matrix.as_ref().map(ffi::orientation).unwrap_or_default(),
+            sample_aspect_ratio: sar.map(|a| turn.map_or(a, |t| t.aspect(a))),
+            orientation: if turn.is_some() { Orientation::default() } else { stored },
+            stored,
             field_order,
             field_coded: false,
             mastering_display: props.mastering,
@@ -684,7 +712,10 @@ impl VideoDecoder {
                 &|k| input.metadata().get(k).map(str::to_owned),
                 (props.color_primaries, props.color_trc),
             ),
-            border: props.border.filter(|b| stands_for.is_none() && b.inside(own_size).is_some()),
+            border: props
+                .border
+                .filter(|b| stands_for.is_none() && b.inside(own_size).is_some())
+                .map(|b| turn.map_or(b, |t| t.border(b))),
             maker: input.metadata().get("com.apple.proapps.manufacturer").map(str::to_owned),
             // (Phones write it, one for the whole film.)
             focal_35mm: input
@@ -1338,12 +1369,19 @@ impl VideoDecoder {
 
     fn convert(&mut self, frame: ff::frame::Video, frame_number: u64, pts: i64) -> Result<VideoFrame> {
         let props = ffi::frame_props(&frame);
+        // A film has one for all its pictures, the file's: one that a stream sends along says it with some of
+        // them only. A photo says it itself (Exif).
+        let own = props.display_matrix.as_ref().filter(|_| self.index.len() <= 1);
+        let stored = own.or(self.stream_props.display_matrix.as_ref());
+        let stored = stored.map(ffi::orientation).unwrap_or_default();
+        let turn = Turn::of(stored);
         let api = self.hw.as_ref().map(|h| h.api).unwrap_or(HwApi::Vaapi);
         // A hardware surface stays on the GPU when asked and when its software format is one
         // the renderer reads directly (NV12, P010); otherwise it is downloaded into a pooled
-        // buffer.
+        // buffer. So is one that has to be turned.
         if props.has_hw_frames
             && self.keep_hw_frames
+            && turn.is_none()
             && let Some(sw) = ffi::hw_sw_format(&frame)
             && let Some(layout) = layout_of(sw)
         {
@@ -1356,6 +1394,7 @@ impl VideoDecoder {
                 decoded_format,
                 (width, height),
                 (0, self.shown_as((width, height))),
+                stored,
                 &props,
                 frame_number,
                 pts,
@@ -1388,7 +1427,50 @@ impl VideoDecoder {
             (picture, size)
         };
         let whole = (halvings, self.shown_as(size));
-        Ok(self.finish(Pixels::Cpu(picture), layout, decoded_format, small, whole, &props, frame_number, pts, decoder))
+        let (picture, layout) = match turn {
+            Some(t) => self.turned(t, picture, layout, format, small)?,
+            None => (picture, layout),
+        };
+        let pixels = Pixels::Cpu(picture);
+        let f = self.finish(pixels, layout, decoded_format, small, whole, stored, &props, frame_number, pts, decoder);
+        Ok(match turn {
+            Some(t) => self.upright(t, f),
+            None => f,
+        })
+    }
+
+    /// A picture (of `size`, in `format`) as it is to be shown.
+    fn turned(
+        &mut self,
+        turn: Turn,
+        picture: CpuPicture,
+        layout: PixelLayout,
+        format: ff::format::Pixel,
+        size: (u32, u32),
+    ) -> Result<(CpuPicture, PixelLayout)> {
+        let to = |f| layout_of(f).ok_or_else(|| Error::Unsupported(format!("{f:?}")));
+        if let Some(turned) = turn.format(format, &layout) {
+            let f = turn.turned(&picture, &layout, turned, size)?;
+            let layout = to(turned)?;
+            return Ok((CpuPicture::wrap(f, &layout)?, layout));
+        }
+        // No format has such chroma the other way round: whole, it has none of its own shape.
+        let frame = picture.frame().ok_or(Error::Unsupported("no pixels".into()))?.clone();
+        let (frame, layout) = self.make_supported(frame, format)?;
+        let format = ffi::pixel_from_raw(ffi::frame_format_raw(&frame)).unwrap_or(format);
+        let f = turn.turned(&CpuPicture::wrap(frame, &layout)?, &layout, format, size)?;
+        Ok((CpuPicture::wrap(f, &layout)?, layout))
+    }
+
+    /// What is said of a picture that was turned, and of the file by it.
+    fn upright(&mut self, turn: Turn, f: VideoFrame) -> VideoFrame {
+        let ((width, height), full) = (turn.size((f.width, f.height)), turn.size(f.full));
+        let sample_aspect_ratio = f.sample_aspect_ratio.map(|a| turn.aspect(a));
+        (self.info.width, self.info.height) = full;
+        let color = ColorInfo { chroma_location: turn.chroma(f.color.chroma_location), ..f.color };
+        let (scan, orientation) = (turn.scan(f.scan), Orientation::default());
+        self.info.orientation = orientation;
+        VideoFrame { width, height, full, sample_aspect_ratio, color, scan, orientation, ..f }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1399,6 +1481,7 @@ impl VideoDecoder {
         decoded_format: String,
         size: (u32, u32),
         (halvings, full): (u8, (u32, u32)),
+        stored: Orientation,
         props: &ffi::RawFrameProps,
         frame_number: u64,
         pts: i64,
@@ -1435,10 +1518,10 @@ impl VideoDecoder {
         }
         self.info.width = width;
         self.info.height = height;
-        let sample_aspect_ratio = Rational::new(props.sample_aspect_ratio.0 as i64, props.sample_aspect_ratio.1 as i64)
-            .filter(|r| r.num > 0)
-            .or(self.info.sample_aspect_ratio);
-        let orientation = props.display_matrix.as_ref().map(ffi::orientation).unwrap_or(self.info.orientation);
+        (self.info.orientation, self.info.stored) = (stored, stored);
+        let aspect = |(num, den): (i32, i32)| Rational::new(num.into(), den.into()).filter(|r| r.num > 0);
+        let sample_aspect_ratio =
+            aspect(props.sample_aspect_ratio).or_else(|| aspect(self.stream_props.sample_aspect_ratio));
         let scan = if !props.interlaced {
             ScanType::Progressive
         } else if is_field_codec(self.decoder.id()) {
@@ -1469,7 +1552,7 @@ impl VideoDecoder {
             decoder,
             decoded_format,
             sample_aspect_ratio,
-            orientation,
+            orientation: stored,
             scan,
             alpha,
             mastering_display: props.mastering.or(self.stream_props.mastering),
@@ -1517,6 +1600,8 @@ impl VideoDecoder {
             (true, true, false) => P::GBRAP,
             (true, false, false) => P::GBRP,
             (false, true, false) => P::YUVA444P,
+            // (A photo's "yuvj" is full range by its format's name, and stays so.)
+            (false, false, false) if desc.name.starts_with("yuvj") => P::YUVJ444P,
             (false, false, false) => P::YUV444P,
         };
         let (w, h) = (frame.width(), frame.height());
@@ -1561,6 +1646,27 @@ mod tests {
         assert!(Timecode::parse("00:59:59;29", "container").unwrap().drop_frame);
         assert!(Timecode::parse("garbage", "stream").is_none());
         assert!(Timecode::parse("00:61:00:00", "stream").is_none());
+    }
+
+    /// A picture of full range that no layout here has (a photo in 4:1:1) keeps its black and white on the way
+    /// to one that is read.
+    #[test]
+    fn full_range_stays_full() {
+        use ff::format::Pixel as P;
+        let dir = splice_testmedia::scratch("video-full-range");
+        let film = dir.join("a.mov");
+        let of = ["-f", "lavfi", "-i", "color=s=64x32:d=0.1", "-pix_fmt", "yuv420p", film.to_str().unwrap()];
+        splice_testmedia::ffmpeg(&of);
+        let mut d = VideoDecoder::open(&film, &VideoOptions::default()).unwrap();
+        for (from, to) in [(P::YUVJ411P, P::YUVJ444P), (P::YUV411P, P::YUV444P)] {
+            let mut frame = ff::frame::Video::new(from, 64, 32);
+            for (plane, value) in [(0, 240), (1, 90), (2, 200)] {
+                frame.data_mut(plane).fill(value);
+            }
+            let (made, _) = d.make_supported(frame, from).unwrap();
+            assert_eq!((made.format(), [0, 1, 2].map(|i| made.data(i)[0])), (to, [240, 90, 200]));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

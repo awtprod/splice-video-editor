@@ -275,6 +275,10 @@ pub enum ChromaLocation {
     Top,
     BottomLeft,
     Bottom,
+    /// Of a picture that was turned ([`crate::upright`]); no file says so.
+    Right,
+    TopRight,
+    BottomRight,
 }
 
 impl ChromaLocation {
@@ -288,6 +292,25 @@ impl ChromaLocation {
             ChromaLocation::Top => (0.5, 0.0),
             ChromaLocation::BottomLeft => (0.0, 1.0),
             ChromaLocation::Bottom => (0.5, 1.0),
+            ChromaLocation::Right => (1.0, 0.5),
+            ChromaLocation::TopRight => (1.0, 0.0),
+            ChromaLocation::BottomRight => (1.0, 1.0),
+        }
+    }
+
+    /// The one of these offsets (each 0, 0.5 or 1).
+    pub(crate) fn at((x, y): (f32, f32)) -> ChromaLocation {
+        let third = |v: f32| (v * 2.0) as u8;
+        match (third(x), third(y)) {
+            (0, 0) => ChromaLocation::TopLeft,
+            (0, 1) => ChromaLocation::Left,
+            (0, _) => ChromaLocation::BottomLeft,
+            (1, 0) => ChromaLocation::Top,
+            (1, 1) => ChromaLocation::Center,
+            (1, _) => ChromaLocation::Bottom,
+            (_, 0) => ChromaLocation::TopRight,
+            (_, 1) => ChromaLocation::Right,
+            _ => ChromaLocation::BottomRight,
         }
     }
 }

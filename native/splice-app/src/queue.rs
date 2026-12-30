@@ -91,6 +91,11 @@ impl Job {
         &self.project
     }
 
+    /// The user said of the clips `yes` that they are right as they stand ([`crate::upright::agreed`]).
+    pub(crate) fn right_upright(&mut self, yes: &dyn Fn(&Project, &Clip) -> bool) {
+        self.project = crate::upright::agreed(&self.project, yes);
+    }
+
     /// The folder its project's relative names are against.
     pub(crate) fn base(&self) -> Option<&Path> {
         self.base.as_deref()
@@ -299,6 +304,11 @@ impl SpliceApp {
         crate::export::check(&project, &selection, &settings)?;
         self.export_maps_ready(&settings)?;
         splice_media::redact::remember(&settings.path);
+        // (What stands upright now is agreed to if it was asked about. The rest the export asks about itself.)
+        let project = match settings.lost {
+            true => crate::upright::agreed(&project, &self.told_upright(&project, self.doc.base_dir())),
+            false => project,
+        };
         let job = Job {
             id: self.queue.next_id(),
             settings,
@@ -440,7 +450,12 @@ impl SpliceApp {
                 Err(e) => {
                     self.notify_failure(format!("Export: {e}"));
                     let state = if cancelled { State::Cancelled } else { State::Failed(e.clone(), Vec::new()) };
-                    (state, Dialog::ExportDone(e, Vec::new(), false))
+                    let asks = self.queue.jobs.iter().find(|j| j.state == State::Running && e.ends_with(LIKE_THIS));
+                    let done = match asks {
+                        Some(job) => Dialog::ExportAsks(job.id, e),
+                        None => Dialog::ExportDone(e, Vec::new(), false),
+                    };
+                    (state, done)
                 }
             };
             if let Some(path) = &written {
@@ -578,6 +593,35 @@ impl SpliceApp {
             {
                 self.notify_error(format!("Export: {e}"));
             }
+        }
+    }
+
+    /// The user says yes to what the row of export `i` asks, and it is made.
+    fn like_this(&mut self, i: usize) {
+        // The yes is to what the row says; if that has changed, the row says what it is now.
+        match self.agree_row(i).and_then(|()| self.job_maps_ready(i, false)) {
+            Ok(()) => {
+                if let Err(e) = self.retry(i, false) {
+                    self.notify_error(format!("Export: {e}"));
+                }
+            }
+            Err(why) => match &mut self.queue.jobs[i] {
+                Job { state: State::Failed(said, _), .. } => *said = why,
+                job => job.earlier = Some(why),
+            },
+        }
+    }
+
+    /// Whether export `id` still asks `why`.
+    pub(crate) fn is_asking(&self, id: u64, why: &str) -> bool {
+        self.queue.jobs.iter().any(|j| j.id == id && j.asks() && j.why() == Some(why))
+    }
+
+    /// The same yes, given in the window that says how an export ended: it goes on in the queue.
+    pub(crate) fn like_this_from_window(&mut self, id: u64) {
+        if let Some(i) = self.queue.jobs.iter().position(|j| j.id == id) {
+            self.like_this(i);
+            self.show_tab(Tab::Queue);
         }
     }
 
@@ -727,20 +771,7 @@ impl SpliceApp {
                     self.notify_error(format!("Export: {e}"));
                 }
             }
-            Act::LikeThis => {
-                // The yes is to what the row says; if that has changed, the row says what it is now.
-                match self.agree_row(i).and_then(|()| self.job_maps_ready(i, false)) {
-                    Ok(()) => {
-                        if let Err(e) = self.retry(i, false) {
-                            self.notify_error(format!("Export: {e}"));
-                        }
-                    }
-                    Err(why) => match &mut self.queue.jobs[i] {
-                        Job { state: State::Failed(said, _), .. } => *said = why,
-                        job => job.earlier = Some(why),
-                    },
-                }
-            }
+            Act::LikeThis => self.like_this(i),
             Act::Separate => self.pending.push(Command::Separate(Do::WorkQueued(self.queue.jobs[i].id))),
             Act::Reveal => {
                 if let Some(dir) = self.queue.jobs[i].settings.path.parent() {

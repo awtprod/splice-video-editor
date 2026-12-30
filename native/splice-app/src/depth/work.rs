@@ -17,8 +17,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use splice_engine::maps::{
-    About, CANCELLED, Control, Data, Frames, Go, Made, Map, Maps, Other, Rgb, Shows, Upright, Writer, depth_of,
-    depth_value,
+    About, CANCELLED, Control, Data, Frames, Go, Made, Map, Maps, Other, Rgb, Shows, Writer, depth_of, depth_value,
 };
 use splice_models::depth::{self, Look, Steady, crisp, range};
 
@@ -106,15 +105,10 @@ pub(super) fn analyze(
         Err(over) => return over,
     };
     let mut to = maps.write(of)?;
-    // (The net sees them upright; what it says is held steady and kept as they are stored.)
-    let upright = frames.upright;
-    let on_its_side = upright.quarters % 2 == 1;
-    let seen = depth::size(if on_its_side { 1.0 / frames.aspect } else { frames.aspect });
+    let size = depth::size(frames.aspect);
     let mut worker = Worker {
         c,
-        film: Film { frames: &mut frames, size: upright.size(seen), kept: Vec::new(), last: None },
-        upright,
-        seen,
+        film: Film { frames: &mut frames, size, kept: Vec::new(), last: None },
         maps,
         to: &mut to,
         net,
@@ -220,9 +214,6 @@ impl Film<'_> {
 struct Worker<'a, N> {
     c: &'a Control,
     film: Film<'a>,
-    upright: Upright,
-    /// The size of what the net sees.
-    seen: (u32, u32),
     maps: &'a Arc<Maps>,
     to: &'a mut Writer,
     net: N,
@@ -300,11 +291,6 @@ impl<N: FnMut(&Rgb) -> Result<Vec<f32>, String>> Worker<'_, N> {
         Ok(On { shot: own, inside: None })
     }
 
-    /// What the net says of a picture, as that is stored.
-    fn disparity(&mut self, p: &Rgb) -> Result<Vec<f32>, String> {
-        Ok(self.upright.back_values(&(self.net)(&self.upright.turned(p))?, self.seen))
-    }
-
     /// The depths of a frame that is there, percent.
     fn there(&self, n: usize) -> Option<Vec<f32>> {
         let map = self.maps.frame(self.to.id(), n as u64)?;
@@ -339,7 +325,7 @@ impl<N: FnMut(&Rgb) -> Result<Vec<f32>, String>> Worker<'_, N> {
             self.go()?;
             let began = Instant::now();
             let picture = self.film.read(*n)?;
-            let disparity = self.disparity(&picture)?;
+            let disparity = (self.net)(&picture)?;
             let mut percent = on.shot.next(&disparity, &picture.data, w, h);
             match &mut on.inside {
                 inside if percent.is_some() => *inside = None,
@@ -396,7 +382,7 @@ impl<N: FnMut(&Rgb) -> Result<Vec<f32>, String>> Worker<'_, N> {
         for i in ahead(shot) {
             self.go()?;
             let picture = self.film.read(order[k + i])?;
-            let [a, b] = range(&self.disparity(&picture)?);
+            let [a, b] = range(&(self.net)(&picture)?);
             (far, nearest) = (far.min(a), nearest.max(b));
         }
         Ok([far, nearest.min(2.0 * near)])

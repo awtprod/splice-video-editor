@@ -23,9 +23,8 @@
 //! have the times it would give them ([`span`]), exactly, so that all of this agrees with what is
 //! drawn.
 //!
-//! **A frame** is a picture of one channel, 8 or 16 bits, on the file's own picture as it is
-//! stored: before the stabilisation, the lens correction and the transform, and not turned as the
-//! file may ask for ([`Upright`]: nothing in Splice turns it). It is packed (each
+//! **A frame** is a picture of one channel, 8 or 16 bits, on the file's own picture as the decoder
+//! gives it (upright): before the stabilisation, the lens correction and the transform. It is packed (each
 //! value as its difference from the one before it, then zlib).
 //!
 //! **Depth** is in percent of the depth of the shot, 0 the nearest and 100 the farthest, and may go
@@ -57,7 +56,7 @@ pub use splice_models::Content;
 pub use beside::Beside;
 pub use claim::{Claim, Other};
 pub use coverage::{Take, coverage};
-pub use frames::{Frames, Rgb, Upright};
+pub use frames::{Frames, Rgb};
 
 use crate::plan::{self, Pick};
 
@@ -136,8 +135,9 @@ impl Kind {
     /// something else: a map of another version, or of another maker, is out of date.
     pub fn maker(self) -> (&'static str, u32) {
         match self {
-            // (Of `splice_models::depth`, and of the application's work with it.)
-            Kind::Depth => ("depth-anything-v2-small", 1),
+            // (Of `splice_models::depth`, and of the application's work with it. 2: a phone's film is
+            // upright; it was as it lies.)
+            Kind::Depth => ("depth-anything-v2-small", 2),
             Kind::Subject => crate::subject::MAKER,
         }
     }
@@ -181,7 +181,8 @@ impl<'a> Of<'a> {
             Of::Subject(clicks) => {
                 let one = |c: &model::Click| {
                     let keep = if c.keep { '+' } else { '-' };
-                    format!("{keep}{} {:.4},{:.4} {}", c.object, c.x, c.y, c.time)
+                    let lay = if splice_model::upright::click_lay(c) { " lay" } else { "" };
+                    format!("{keep}{} {:.4},{:.4} {}{lay}", c.object, c.x, c.y, c.time)
                 };
                 clicks.iter().map(one).collect::<Vec<_>>().join("; ")
             }

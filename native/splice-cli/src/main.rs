@@ -64,7 +64,7 @@ const USAGE: &str = "usage:
   splice raw develop <dng> <out.rgb48> [--settings JSON] [--defaults JSON] [--format ID] [--scale 1|2|4|8] [--cpu] [--json]
   splice raw bench <dng> [--frames N] [--scale 1|2|4|8] [--settings JSON]
 options: --sequence ID, --media-root DIR, --blend signal|linear, --json, --report FILE
---lost-agreed: export also the frames where a magic mask lost its thing and something hidden may be seen (without it such an export is refused, and names them)";
+--lost-agreed: export also the frames where a magic mask lost its thing and something hidden may be seen, and clips that stand upright now and lay on their side when the project was saved (without it such an export is refused, and names them)";
 
 struct Fail(u8, String);
 
@@ -501,6 +501,10 @@ fn render_frame(args: &Args) -> Result<ExitCode, Fail> {
             eprintln!("warning: {}", splice_engine::subject::told(&lost));
         }
     }
+    let root = media_root(args);
+    let find = |m: &splice_model::schema::Media| splice_engine::resolve_media(m, root.as_deref());
+    let stands = splice_engine::upright::told_now(seq, None, (frame, frame + 1), &find);
+    stands.unwrap_or_else(|unread| vec![unread]).iter().for_each(|l| eprintln!("warning: {l}"));
     let out = Path::new(out);
     let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
@@ -646,6 +650,26 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     let parts = splice_audio::parts::Store::new(args.get("separated").unwrap_or_default());
     let (sound, range) = (!options.picture_only, options.range);
     let find = |m: &splice_model::schema::Media| splice_engine::resolve_media(m, root.as_deref());
+    let stand = if args.flag("lost-agreed") {
+        Vec::new()
+    } else {
+        let span = splice_engine::export::export_range(seq, options.range)?;
+        match splice_engine::upright::told_now(seq, None, span, &find) {
+            Ok(stand) => stand,
+            Err(unread) => {
+                // (What is missing is said in the words for that.)
+                match splice_engine::export::check_footage(&mut engine, seq, span, Some(&cancel)) {
+                    Err(splice_engine::EngineError::Cancelled) => return Err(cancelled()),
+                    other => other?,
+                }
+                return Err(splice_engine::EngineError::Plan(unread).into());
+            }
+        }
+    };
+    if !stand.is_empty() {
+        let asks = format!("{}\n{}", stand.join("\n"), splice_engine::subject::LIKE_THIS);
+        return Err(splice_engine::EngineError::Plan(asks).into());
+    }
     let lacks = || if sound { splice_audio::parts::not_ready(&parts, seq, range, &find) } else { Vec::new() };
     let mut as_it_is = lacks();
     // (Now: the sound can still be separated first.)

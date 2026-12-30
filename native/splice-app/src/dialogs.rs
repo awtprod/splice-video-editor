@@ -836,6 +836,8 @@ pub enum Dialog {
     QueueQuit,
     /// An export finished (summary, warnings, whether it succeeded).
     ExportDone(String, Vec<String>, bool),
+    /// This export of the render queue was not made: it asks something that the user can say yes to.
+    ExportAsks(u64, String),
     /// The AAF turnover settings (and why the last start was refused).
     Aaf(Box<crate::interchange::AafSettings>, Option<String>),
     /// A turnover finished: its report text.
@@ -879,6 +881,7 @@ impl Dialog {
             Dialog::Notes(..)
                 | Dialog::Error(..)
                 | Dialog::ExportDone(..)
+                | Dialog::ExportAsks(..)
                 | Dialog::ExportRunning
                 | Dialog::TurnoverDone(_)
                 | Dialog::About
@@ -1303,6 +1306,7 @@ impl SpliceApp {
             | Dialog::ExportRunning
             | Dialog::QueueQuit
             | Dialog::ExportDone(..)
+            | Dialog::ExportAsks(..)
             | Dialog::Aaf(..)
             | Dialog::TurnoverDone(..)
             | Dialog::ConfirmPremiereSave(..)

@@ -492,14 +492,15 @@ fn frame_metadata_is_reported() {
         tm::ffmpeg(&["-display_rotation", "90", "-i", &s(&plain), "-c", "copy", &s(&rotated)]);
         let mut dec = VideoDecoder::open(&rotated, &VideoOptions::default()).unwrap();
         let info = dec.info().clone();
-        assert_eq!(info.sample_aspect_ratio, Rational::new(4, 3));
-        assert_eq!(info.orientation.rotation_ccw, 90.0);
+        // (Of the picture as it is shown, which is what the decoder gives.)
+        assert_eq!((info.width, info.height, info.sample_aspect_ratio), (128, 256, Rational::new(3, 4)));
+        assert_eq!((info.stored.rotation_ccw, info.orientation), (90.0, Default::default()));
         let tc = info.timecode.clone().expect("timecode");
         assert_eq!((tc.hours, tc.minutes, tc.seconds, tc.frames, tc.drop_frame), (1, 0, 0, 12, false));
         assert_eq!(info.frame_rate, Rational::new(24, 1));
         let f = dec.next_frame().unwrap().unwrap();
-        assert_eq!(f.sample_aspect_ratio, Rational::new(4, 3));
-        assert_eq!(f.orientation.rotation_ccw, 90.0);
+        assert_eq!((f.width, f.height, f.sample_aspect_ratio), (128, 256, Rational::new(3, 4)));
+        assert_eq!(f.orientation, Default::default());
         assert_eq!(f.duration_time(), Rational::new(1, 24).unwrap());
         assert_eq!(f.scan, ScanType::Progressive);
         let last = dec.seek_frame(info.frame_count as u64 - 1).unwrap();

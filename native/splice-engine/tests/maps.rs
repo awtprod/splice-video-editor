@@ -276,6 +276,7 @@ fn it_lies_on_the_thing_whatever_the_clip_does() {
         file: FileIdentity::of(&f.path).unwrap(),
         width: W as u32,
         height: H as u32,
+        turned: false,
         first: 0,
         source: [0.0, 2.0],
         offset: 0.0,
@@ -870,8 +871,8 @@ fn an_adjustment_clip_with_one_does_nothing_and_says_so() {
     }
 }
 
-/// A file that asks to be turned, as a phone's: the picture that is looked at is upright when it was
-/// turned as the file says, and what was found in it lies on the thing in what is drawn.
+/// A file that asks to be turned, as a phone's: the picture that is looked at is upright, and what was
+/// found in it lies on the thing in what is drawn.
 #[test]
 fn a_map_of_a_turned_file_lies_where_the_thing_is() {
     let Some(gpu) = common::gpu() else { return };
@@ -889,10 +890,10 @@ fn a_map_of_a_turned_file_lies_where_the_thing_is() {
         f.path = to;
         let mut frames = Frames::open(&f.path, 160).unwrap();
         let side = turn.contains("90");
-        assert_eq!(frames.upright.size((160, 90)), if side { (90, 160) } else { (160, 90) });
+        let up = |w: u32, h: u32| if side { (h, w) } else { (w, h) };
         // (FFmpeg turns the picture as the file says.)
-        let (w, h) = frames.upright.size((W as u32, H as u32));
-        let upright = frames.upright.turned(&frames.read(5, W as u32, H as u32).unwrap());
+        let (w, h) = up(W as u32, H as u32);
+        let upright = frames.read(5, w, h).unwrap();
         let args = ["-v", "error", "-i", &name, "-vf", "select=eq(n\\,5)", "-frames:v", "1"];
         let want = tm::ffmpeg_output(&[&args[..], &["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]].concat());
         assert_eq!(((upright.width, upright.height), want.len()), ((w, h), 3 * W * H));
@@ -903,7 +904,8 @@ fn a_map_of_a_turned_file_lies_where_the_thing_is() {
             // Found in the upright picture.
             let mut writer = f.maps.write(&f.about(kind)).unwrap();
             for n in [5, 6] {
-                let seen = frames.upright.turned(&frames.read(n, 160, 90).unwrap());
+                let (w, h) = up(160, 90);
+                let seen = frames.read(n, w, h).unwrap();
                 let is = |p: &[u8]| f32::from(p[0]) > 1.3 * f32::from(p[2]);
                 let px = seen.data.chunks(3);
                 let data = match kind {
@@ -911,14 +913,17 @@ fn a_map_of_a_turned_file_lies_where_the_thing_is() {
                     Kind::Depth => Data::Depth(px.map(|p| depth_value(if is(p) { 20.0 } else { 80.0 })).collect()),
                 };
                 let map = Map { width: seen.width, height: seen.height, data };
-                writer.put(n as u64, frames.span(n), &frames.upright.back(&map)).unwrap();
+                writer.put(n as u64, frames.span(n), &map).unwrap();
             }
             match kind {
                 Kind::Subject => f.subject = writer.id().into(),
                 Kind::Depth => f.depth = writer.id().into(),
             }
             let mut e = f.engine(&gpu);
-            on_the_disc(&format!("turned {turn}, {kind:?}"), &mut e, &gpu, &|own| f.project(own), &f.mask(kind), 5);
+            // (One that stands is fitted into the frame, small.)
+            let scale = json!({"transform": {"scale": if side { 135 } else { 100 }}});
+            let of = |own| f.project(with(scale.clone(), own));
+            on_the_disc(&format!("turned {turn}, {kind:?}"), &mut e, &gpu, &of, &f.mask(kind), 5);
         }
     }
 }

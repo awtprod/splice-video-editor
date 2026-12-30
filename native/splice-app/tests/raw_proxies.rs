@@ -881,6 +881,12 @@ fn a_film_of_24_is_no_proxy_of_a_clip_of_23_976() {
     assert_eq!(fits("24000/1001"), Ok(()));
     let why = fits("24").unwrap_err();
     assert!(why.contains("24.000 pictures a second") && why.contains("23.976"), "{why}");
+    // Nor is one that stands upright, as RAW is shown as it lies: not even one of the same shape.
+    let (lies, stands) = (dir.join("24000-1001.mp4"), dir.join("stands.mp4"));
+    let of = ["-display_rotation", "180", "-i", lies.to_str().unwrap(), "-c", "copy", stands.to_str().unwrap()];
+    splice_testmedia::ffmpeg(&of);
+    let why = splice_app::raw_proxies::fits(&m, Some(&file), &stands, &Default::default()).unwrap_err();
+    assert!(why.contains("is to be turned upright"), "{why}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

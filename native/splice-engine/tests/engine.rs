@@ -519,3 +519,63 @@ fn uploaded_frames_are_kept_by_the_memory_they_take() {
     // (Enough for a frame whose noise is reduced.)
     assert_eq!(kept(0), (5, 5 * one));
 }
+
+/// A phone's film, which lies on its side in the file, is drawn, masked, cropped, exported and steadied as
+/// the same film that is stored upright.
+#[test]
+fn a_phone_s_film_stands_upright_everywhere() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("engine-upright");
+    let exact = ["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv444p"];
+    let make = |name: &str, before: &[&str], input: &str, after: &[&str]| {
+        let to = dir.join(name);
+        let own = s(&to);
+        tm::ffmpeg(&[before, &["-i", input], after, &[own.as_str()]].concat());
+        to
+    };
+    let lies = make("lies.mov", &["-f", "lavfi"], "testsrc2=s=320x180:r=24:d=1", &exact);
+    let phone = make("phone.mov", &["-display_rotation", "-90"], &s(&lies), &["-c", "copy"]);
+    let stands = make("stands.mov", &[], &s(&phone), &exact);
+    let film = |path: &Path| {
+        project(json!({"name": "p", "width": 180, "height": 320, "fps": 24,
+            "media": [{"id": "m", "name": "film", "src": s(path), "type": "video", "duration": 1}],
+            "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0,
+                "transform": {"scale": 80, "x": 6, "y": -4, "rotation": 10},
+                "crop": {"left": 5, "top": 10, "right": 0, "bottom": 20},
+                "effects": {"masks": [{"shape": "ellipse", "x": 40, "y": 35, "width": 70, "height": 40,
+                    "rotation": 20, "feather": 5}]}}]}))
+    };
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let same = |a: &(u32, u32, Vec<f32>), b: &(u32, u32, Vec<f32>), within: f32| {
+        assert_eq!((a.0, a.1), (180, 320));
+        let worst = a.2.iter().zip(&b.2).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(worst <= within, "{worst}");
+    };
+    for n in [0, 13] {
+        let (a, b) = (render(&mut e, &gpu, &film(&phone), n), render(&mut e, &gpu, &film(&stands), n));
+        same(&a, &b, 0.002);
+        assert!(a.2.as_chunks::<4>().0.iter().any(|p| p[3] > 0.9), "there is a picture");
+    }
+    // What is written is what is shown.
+    let out = dir.join("out.mov");
+    let exported = ExportOptions::picture(splice_engine::encode::VideoCodec::parse("prores").unwrap());
+    splice_engine::export(&mut e, &gpu, &film(&phone), &out, exported).unwrap();
+    let mut d = VideoDecoder::open(&out, &VideoOptions::default()).unwrap();
+    assert_eq!((d.seek_frame(5).unwrap().width, d.info().height, d.info().is_turned()), (180, 320, false));
+    // A camera that shakes across the picture shakes up and down in the file.
+    let shaky = "testsrc2=s=640x360:r=24,loop=-1:1,trim=end_frame=24,crop=320:180:'160+12*sin(n)':90";
+    let lies = make("shaky.mov", &["-f", "lavfi"], shaky, &exact);
+    let phone = make("shaky-phone.mov", &["-display_rotation", "-90"], &s(&lies), &["-c", "copy"]);
+    let motion = splice_engine::stabilize::analyze(&phone, 0.0, 1.0, &mut |_, _| true).unwrap();
+    assert_eq!((motion.width, motion.height, motion.turned), (180, 320, true));
+    let along = |i: usize| motion.steps.iter().map(|s| s[i].abs()).sum::<f64>();
+    assert!(along(1) > 100.0 && along(0) < 0.1 * along(1), "{} across, {} down", along(0), along(1));
+    // One that was worked out while the film was kept as it lies is not taken for it.
+    let store = splice_engine::stabilize::Store::new(dir.join("store"));
+    let id = "0123456789abcdef0123456789abcdef";
+    store.save(id, &motion).unwrap();
+    assert_eq!(store.load(id).unwrap().as_ref(), Some(&motion));
+    store.save(id, &splice_engine::stabilize::Motion { turned: false, ..motion }).unwrap();
+    assert_eq!(store.load(id).unwrap(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}

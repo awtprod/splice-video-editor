@@ -395,6 +395,14 @@ impl Under {
 }
 
 impl ScenePlan {
+    /// Why the camera is not one of the picture `seen`: it was tracked while that lay on its side, so its width
+    /// was to its height as the height is to the width now.
+    pub(crate) fn is_of(&self, seen: crate::follow::Seen) -> Result<crate::follow::Seen, String> {
+        let now = f64::from(seen.size.0) * seen.par / f64::from(seen.size.1.max(1));
+        let turned = (self.aspect * now - 1.0).abs() < 0.02 && (self.aspect / now - 1.0).abs() > 0.02;
+        if turned { Err(crate::camera::LAY.into()) } else { Ok(seen) }
+    }
+
     /// Where it is seen on a frame of `frame` pixels. `t`: where the footage's clip is on it.
     pub(crate) fn seen(&self, seen: &crate::follow::Seen, t: &TransformValues, frame: (u32, u32)) -> Seen {
         let sheet = f64::from(frame.0.max(1)) / f64::from(frame.1.max(1));

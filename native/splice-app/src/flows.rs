@@ -664,6 +664,26 @@ impl SpliceApp {
                 });
                 Dialog::ExportDone(summary, warnings, ok)
             }
+            Dialog::ExportAsks(id, why) => {
+                // (Answered in the queue meanwhile, or taken off it: nothing is left to say yes to.)
+                let asks = self.is_asking(id, &why);
+                let mut yes = false;
+                egui::Modal::new(Id::unique("export-asks")).show(ctx, |ui| {
+                    ui.set_width(560.0);
+                    ui.heading("Export did not finish");
+                    ui.label(&why);
+                    ui.horizontal(|ui| {
+                        yes = asks && ui.button("Export like this").clicked();
+                        if yes || ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            *keep = false;
+                        }
+                    });
+                });
+                if yes {
+                    self.like_this_from_window(id);
+                }
+                Dialog::ExportAsks(id, why)
+            }
             Dialog::Aaf(mut s, mut error) => {
                 egui::Modal::new(Id::unique("aaf")).show(ctx, |ui| {
                     ui.set_width(600.0);

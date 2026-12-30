@@ -276,6 +276,12 @@ fn what_is_not_known_is_said() {
     assert_eq!(red(&mut e, &gpu, &p, 10, 1, monitor).1, [splice_engine::camera::OTHER_FILE]);
     let refused = e.render_frame(&gpu, &p, 10, W as u32, H as u32, Strictness::Export);
     assert!(refused.is_err_and(|e| e.to_string().contains("another file")));
+    // One that was tracked while the film lay on its side, as wide then as it is high now: the same.
+    let mut p = good.clone();
+    change(&mut p, "c", |c| Arc::make_mut(c.camera.as_mut().unwrap()).aspect = FILM.1 / FILM.0);
+    assert_eq!(red(&mut e, &gpu, &p, 10, 1, monitor).1, [splice_engine::camera::LAY]);
+    let refused = e.render_frame(&gpu, &p, 10, W as u32, H as u32, Strictness::Export);
+    assert!(refused.is_err_and(|e| e.to_string().contains("on its side")));
 }
 
 /// Corners pinned: by themselves, on a clip that is moved and turned, at a keyframe, and in a scene.
@@ -368,6 +374,7 @@ fn shaken(set: &Set) -> Motion {
         file: stabilize::FileIdentity::of(&set.film).unwrap(),
         width: FILM.0 as u32,
         height: FILM.1 as u32,
+        turned: false,
         first: 0,
         source: [0.0, FRAMES as f64 / 24.0],
         offset: 0.0,

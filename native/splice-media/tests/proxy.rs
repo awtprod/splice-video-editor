@@ -50,13 +50,14 @@ fn make(original: &Path, halvings: u8) -> PathBuf {
     dest
 }
 
-/// The frame number a picture of `1/div` of 256×128 shows.
+/// The frame number a picture of `1/div` of 256×128 shows (one that stands up was turned a quarter
+/// against the clock).
 fn number(f: &VideoFrame, div: u32) -> u64 {
     let y = f.cpu().and_then(|p| p.plane(0)).expect("luma");
     let deep = f.layout.planes[0].bytes_per_sample == 2;
     tm::read_index(|px, py| {
-        let row = y.row(py / div);
-        let x = (px / div) as usize;
+        let (x, row) = if f.height > f.width { (py, 255 - px) } else { (px, py) };
+        let (x, row) = ((x / div) as usize, y.row(row / div));
         if deep { f64::from(u16::from_le_bytes([row[2 * x], row[2 * x + 1]])) / 4.0 } else { f64::from(row[x]) }
     })
 }
@@ -147,15 +148,16 @@ fn a_proxy_is_its_original_picture_for_picture_and_sample_for_sample() {
             (i.width, i.height, i.orientation, i.timecode.as_ref().map(|t| t.text.clone()))
         };
         assert_eq!(what(&a), what(&b), "size, orientation, timecode");
-        assert_ne!(b.info().orientation, Orientation::default(), "(the original is turned)");
+        assert_ne!(a.info().stored, Orientation::default(), "(the original is turned)");
+        assert_eq!(b.info().stored, Orientation::default(), "and the proxy stands as it is");
         assert!(b.info().timecode.is_some());
         while let Some(x) = a.next_frame().unwrap() {
             let y = b.next_frame().unwrap().expect("as many pictures");
             assert_eq!((x.frame_number, x.time), (y.frame_number, y.time), "each at its own time");
-            assert_eq!((y.width, y.height), (256 / div, 128 / div));
-            assert_eq!(x.sample_aspect_ratio, Rational::new(3, 2));
+            assert_eq!((y.width, y.height), (128 / div, 256 / div));
+            assert_eq!(x.sample_aspect_ratio, Rational::new(2, 3));
             assert_eq!(x.sample_aspect_ratio, y.sample_aspect_ratio);
-            assert_eq!(y.full, (256, 128), "it stands for the original's size");
+            assert_eq!(y.full, (128, 256), "it stands for the original's size");
             assert_eq!((number(&x, 1), number(&y, div)), (x.frame_number, x.frame_number));
             let tags = |c: &ColorInfo| (c.matrix, c.primaries, c.transfer);
             assert_eq!(tags(&x.color), tags(&y.color));

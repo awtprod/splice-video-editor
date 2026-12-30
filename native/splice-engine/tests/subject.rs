@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
-use splice_engine::maps::{CANCELLED, Content, Data, Made, Making, Map, Maps, Rgb, Shows, State, Upright, state};
+use splice_engine::maps::{CANCELLED, Content, Data, Made, Making, Map, Maps, Shows, State, state};
 use splice_engine::subject::{Asked, Finder, Finding, LIKE_THIS, Uncovered, about, check, takes, uncovered};
 use splice_model::Project;
 use splice_model::maps::Click;
@@ -201,14 +201,19 @@ fn click(n: usize, keep: bool, object: u8) -> Click {
 
 /// The map of frame `n` is the disc where it is then.
 fn is_the_disc(map: &Map, n: usize) {
+    is_a_disc(map, (W, H), middle(n as f64).to_vec(), n);
+}
+
+/// With its middle at `is`, in a picture of that size.
+fn is_a_disc(map: &Map, size: (usize, usize), is: Vec<f64>, n: usize) {
     let Data::Subject(d) = &map.data else { panic!("a subject") };
-    assert_eq!((map.width as usize, map.height as usize), (W, H));
+    assert_eq!((map.width as usize, map.height as usize), size);
     let (mut sum, mut all) = ([0.0; 2], 0.0);
     for (i, v) in d.iter().enumerate() {
         let v = f64::from(*v);
-        (sum[0], sum[1], all) = (sum[0] + v * (i % W) as f64, sum[1] + v * (i / W) as f64, all + v);
+        (sum[0], sum[1], all) = (sum[0] + v * (i % size.0) as f64, sum[1] + v * (i / size.0) as f64, all + v);
     }
-    let (at, is) = (sum.map(|s| s / all), middle(n as f64));
+    let at = sum.map(|s| s / all);
     assert!((at[0] - is[0]).abs() < 1.5 && (at[1] - is[1]).abs() < 1.5, "frame {n}: {at:?}, not {is:?}");
     let area = all / 255.0 / (std::f64::consts::PI * 900.0);
     assert!((0.9..1.1).contains(&area), "frame {n}: {area} of the disc");
@@ -269,7 +274,7 @@ fn a_correction_takes_over_what_it_does_not_change() {
 }
 
 #[test]
-fn a_phone_s_picture_is_seen_upright_and_kept_as_it_lies() {
+fn a_phone_s_picture_is_clicked_on_and_kept_upright() {
     // (By which angle it is to be turned against the clock, whether it is mirrored too, and where
     // FFmpeg shows the disc of frame 0 then.)
     let (x, y) = (60.0 / W as f64, 0.5);
@@ -277,16 +282,36 @@ fn a_phone_s_picture_is_seen_upright_and_kept_as_it_lies() {
         [("90", false, [y, 1.0 - x]), ("-90", false, [1.0 - y, x]), ("180", false, [1.0 - x, y]), ("-90", true, [y, x])]
     {
         let f = Film::lying(&format!("subject-lying{by}{mirrored}"), Some((by, mirrored)));
-        let clicks = [click(0, true, 0)];
+        let mut clicks = [click(0, true, 0)];
+        (clicks[0].x, clicks[0].y) = (100.0 * at[0], 100.0 * at[1]);
         let p = f.project(0.0, 0.5, &clicks);
         let one = f.finder.outline(&f.asked(&p, &clicks), time(0)).unwrap();
+        // One of a project in which the film still lay on its side means the same thing.
+        let mut lay = [click(0, true, 0)];
+        (lay[0].x, lay[0].y) = (100.0 * x, 100.0 * y);
+        lay[0].extra.insert(splice_model::upright::LAY.into(), true.into());
+        assert_eq!(f.finder.outline(&f.asked(&p, &lay), time(0)).unwrap().map, one.map, "{by} {mirrored}");
+        let id = |c: &[Click]| about(c, &Content::of(&f.path).unwrap()).id();
+        assert_ne!(id(&lay), id(&[click(0, true, 0)]));
         let (w, h, saw) = *f.eyes.saw.lock().unwrap();
-        assert_eq!((w, h), if by == "180" { (W, H) } else { (H, W) }, "{by}");
+        let size = if by == "180" { (W, H) } else { (H, W) };
+        assert_eq!((w, h), size, "{by}");
         assert!((saw[0] - at[0]).abs() < 0.02 && (saw[1] - at[1]).abs() < 0.02, "{by} {mirrored}: {saw:?}, not {at:?}");
-        is_the_disc(&one.map, 0);
+        // (It lies on the thing in frame `n`, where that is shown.)
+        let is_on_it = |map: &Map, n: usize| {
+            let (map_x, map_y) = (middle(n as f64)[0] / W as f64, 0.5);
+            let is = match (by, mirrored) {
+                ("90", _) => [map_y, 1.0 - map_x],
+                ("180", _) => [1.0 - map_x, map_y],
+                (_, false) => [1.0 - map_y, map_x],
+                (_, true) => [map_y, map_x],
+            };
+            is_a_disc(map, size, is.iter().zip([size.0, size.1]).map(|(a, n)| a * n as f64).collect(), n);
+        };
+        is_on_it(&one.map, 0);
         assert_eq!(f.follow(&p, &clicks).unwrap().frames, 11);
         (0..12).for_each(|n| {
-            is_the_disc(&f.maps.frame(&about(&clicks, &Content::of(&f.path).unwrap()).id(), n).unwrap(), n as usize)
+            is_on_it(&f.maps.frame(&about(&clicks, &Content::of(&f.path).unwrap()).id(), n).unwrap(), n as usize)
         });
     }
 }
@@ -574,22 +599,6 @@ fn how_long_it_takes_goes_by_the_pictures_there_are_to_look_at() {
     share(long(1.5, 0.5, &[click(0, true, 0)], 12), 1.0);
     // Two things that come from both ends.
     share(long(0.0, 2.0, &[click(0, true, 0), click(47, true, 1)], 48), 2.0);
-}
-
-/// A click goes with the picture under it, whichever way that is turned.
-#[test]
-fn a_click_is_turned_as_its_picture_is() {
-    for (quarters, mirrored) in (0..8).map(|n| (n / 2, n % 2 == 1)) {
-        let upright = Upright { mirrored, quarters };
-        for n in 0..15usize {
-            let mut p = Rgb { width: 5, height: 3, data: vec![0; 45] };
-            p.data[3 * n] = 255;
-            let at = upright.place((((n % 5) as f32 + 0.5) / 5.0, ((n / 5) as f32 + 0.5) / 3.0));
-            let up = upright.turned(&p);
-            let (x, y) = ((at.0 * up.width as f32) as usize, (at.1 * up.height as f32) as usize);
-            assert_eq!(up.data[3 * (y * up.width as usize + x)], 255, "{upright:?}, sample {n}");
-        }
-    }
 }
 
 #[test]

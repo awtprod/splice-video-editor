@@ -290,6 +290,13 @@ pub fn parse_sar(value: &Value) -> Option<Q> {
     if number >= ratio::qr(1, 10) && number <= q(10) { Some(number) } else { None }
 }
 
+/// Whether a stream says that its pictures are to be turned by a quarter.
+fn on_side(stream: &Value) -> bool {
+    let said = get(stream, "side_data_list").as_array().into_iter().flatten().find_map(|d| get(d, "rotation").as_f64());
+    let quarters = said.unwrap_or(0.0) / 90.0;
+    (quarters - quarters.round()).abs() < 1e-3 && quarters.round().rem_euclid(2.0) == 1.0
+}
+
 /// The probe from ffprobe's JSON (`-show_streams -show_format`).
 pub fn parse_probe(data: &Value) -> Probe {
     let streams: Vec<&Value> =
@@ -318,6 +325,12 @@ pub fn parse_probe(data: &Value) -> Probe {
         result.width = get(video, "width").as_i64();
         result.height = get(video, "height").as_i64();
         result.sar = parse_sar(get(video, "sample_aspect_ratio"));
+        // (A phone's film is as large as it stands: so it is shown, here and there.)
+        let first = get(data, "frames").as_array().into_iter().flatten().find(|f| get(f, "media_type") == "video");
+        if on_side(video) || first.is_some_and(on_side) {
+            (result.width, result.height) = (result.height, result.width);
+            result.sar = result.sar.map(|s| q(1) / s);
+        }
     }
     let mut timecodes = vec![video.and_then(|v| tag(get(v, "tags"), &["timecode"]))];
     for s in &streams {
@@ -429,6 +442,12 @@ fn file_name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// Whether a file is a photo by its name: that says with its picture how it is to be turned (Exif).
+fn is_photo(path: &Path) -> bool {
+    let ending = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    ["jpg", "jpeg", "png", "webp", "tif", "tiff", "heic", "heif", "avif"].contains(&ending.as_str())
+}
+
 impl Prober for Ffprobe {
     fn probe(&self, path: &Path, timeout: f64) -> Result<Probe, String> {
         let name = file_name(path);
@@ -437,6 +456,7 @@ impl Prober for Ffprobe {
         }
         let mut child = std::process::Command::new(&self.command)
             .args(["-v", "error", "-protocol_whitelist", "file", "-show_streams", "-show_format", "-of", "json"])
+            .args(if is_photo(path) { &["-show_frames", "-read_intervals", "%+#1"][..] } else { &[] })
             .arg(format!("file:{}", path.display()))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -1353,6 +1373,35 @@ pub fn floor_frames(duration: &Q, grid: &Q) -> BigInt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A phone's film is as large as it is shown: another program sets it to its size by that.
+    #[test]
+    fn a_film_that_is_to_be_turned_has_the_size_it_stands_in() {
+        let of = |side: Value| {
+            let stream = serde_json::json!({"codec_type": "video", "width": 1920, "height": 1080,
+                "sample_aspect_ratio": "4:3", "side_data_list": side});
+            let p = parse_probe(&serde_json::json!({ "streams": [stream] }));
+            (p.width, p.height, p.sar)
+        };
+        let lies = (Some(1920), Some(1080), Some(ratio::qr(4, 3)));
+        let stands = (Some(1080), Some(1920), Some(ratio::qr(3, 4)));
+        let turned = |by: f64| of(serde_json::json!([{"side_data_type": "x"}, {"rotation": by}]));
+        assert_eq!([turned(-90.0), turned(90.0), turned(270.0)], [stands.clone(), stands.clone(), stands]);
+        assert_eq!([turned(0.0), turned(180.0), turned(12.0), of(Value::Null)], [(); 4].map(|_| lies.clone()));
+    }
+
+    /// A photo says it with its picture only, and ffprobe with the frame.
+    #[test]
+    fn a_photo_that_is_to_be_turned_has_the_size_it_stands_in() {
+        let of = |by: i64| {
+            let stream = serde_json::json!({"codec_type": "video", "width": 4000, "height": 3000});
+            let frame = serde_json::json!({"media_type": "video", "side_data_list": [{"rotation": by}]});
+            let p = parse_probe(&serde_json::json!({ "streams": [stream], "frames": [frame] }));
+            (p.width, p.height)
+        };
+        assert_eq!((of(-90), of(180)), ((Some(3000), Some(4000)), (Some(4000), Some(3000))));
+        assert!(is_photo(Path::new("a/IMG_1.JPG")) && !is_photo(Path::new("a/IMG_1.MOV")));
+    }
 
     /// Which paths may be looked at on a machine of each kind (either is tested here).
     #[test]

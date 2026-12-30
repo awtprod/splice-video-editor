@@ -585,7 +585,7 @@ fn what_was_stopped_goes_on_and_a_longer_clip_adds_to_both_ends() {
     assert!(all[0][0] < 20.0 && all[0][1] > 75.0, "{:?}", all[0]);
 }
 
-/// A phone's file: the net sees it upright, and what it says lies on the picture as it is stored.
+/// A phone's file: the net sees it upright, and so does whoever reads what it said.
 #[test]
 fn the_net_sees_a_turned_file_upright() {
     let turned = |dir: &Path| {
@@ -599,7 +599,7 @@ fn the_net_sees_a_turned_file_upright() {
     let (w, h) = depth::size(9.0 / 16.0);
     assert_eq!(*lab.sizes.lock().unwrap(), HashSet::from([(w, h)]));
     let map = lab.maps.frame(&lab.of.id(), 1).unwrap();
-    assert_eq!((map.width, map.height), (h, w), "as it is stored");
+    assert_eq!((map.width, map.height), (w, h));
     let [disc, behind] = lab.told(1);
     assert!(disc < 20.0 && behind > 75.0, "{disc} and {behind}");
 }

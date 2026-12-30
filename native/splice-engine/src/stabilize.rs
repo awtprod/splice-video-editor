@@ -154,6 +154,10 @@ pub struct Motion {
     /// The decoded picture's size (the steps are in its pixels).
     pub width: u32,
     pub height: u32,
+    /// The pictures lie otherwise in the file, and were turned upright. (Versions of Splice that did not do
+    /// that do not say so.)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turned: bool,
     /// The first analysed frame (the decoder's numbering, from the first shown frame).
     pub first: u64,
     /// The source range asked for, seconds on the container's clock.
@@ -259,8 +263,10 @@ impl Store {
         if motion.version != VERSION || !motion.is_whole() {
             return Ok(None);
         }
-        match FileIdentity::of(Path::new(&motion.file.path)) {
-            Ok(now) if now == motion.file => Ok(Some(motion)),
+        let path = Path::new(&motion.file.path);
+        match FileIdentity::of(path) {
+            // (Of a phone's film that was followed as it lies, nothing is right now that it stands.)
+            Ok(now) if now == motion.file && splice_media::video::is_turned(path) == motion.turned => Ok(Some(motion)),
             _ => Ok(None),
         }
     }
@@ -761,7 +767,7 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
         return Err(TOO_SHORT.into());
     }
     let total = last - first + 1;
-    let (width, height) = (dec.info().width, dec.info().height);
+    let (width, height, turned) = (dec.info().width, dec.info().height, dec.info().is_turned());
     let k = width.div_ceil(ANALYSIS_WIDTH).max(1);
     // Pictures under 480 pixels across are analysed at twice their size.
     let scale = if width < 480 { 0.5 } else { k as f64 };
@@ -826,6 +832,7 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
         file,
         width,
         height,
+        turned,
         first: first as u64,
         source: [source_in, source_out],
         offset: time_of(first),
@@ -1226,6 +1233,7 @@ mod tests {
             file: FileIdentity { path: String::new(), size: 0, modified_ns: 0, node: 0 },
             width: 320,
             height: 192,
+            turned: false,
             first: 0,
             source: [0.0, 1.0],
             offset: 0.0,

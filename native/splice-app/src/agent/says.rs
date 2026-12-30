@@ -20,7 +20,8 @@ pub(super) fn in_full(app: &mut SpliceApp, tool: &Tool, a: &Value) -> Option<Str
             let s = super::deliver::settings(app, a).ok()?;
             let mut with = a.clone();
             with["path"] = json!(s.makes().display().to_string());
-            let lost = if s.lost { super::deliver::lost_too(app, app.export_draws(&s), true) } else { None };
+            let (draws, base) = (app.export_draws(&s), app.doc.base_dir().map(Path::to_path_buf));
+            let lost = if s.lost { super::deliver::lost_too(app, draws, base.as_deref(), true) } else { None };
             // (Said below, one by one.)
             with["lost_agreed"] = json!(false);
             let said = says(app, &with);

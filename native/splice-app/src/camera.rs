@@ -717,6 +717,9 @@ impl SpliceApp {
                 });
             }
             let mut notices = self.program.renderer.notices().iter().filter(|n| n.clip.as_ref() == Some(&clip.id));
+            if notices.clone().any(|n| n.to_string().contains(splice_engine::camera::LAY)) {
+                ui.add(warn("It was tracked while the film lay on its side: track it again.".into()));
+            }
             if notices.any(|n| n.to_string().contains(OTHER_FILE)) {
                 ui.add(warn("The clip shows another file than the one it was tracked in: track it again.".into()));
             }

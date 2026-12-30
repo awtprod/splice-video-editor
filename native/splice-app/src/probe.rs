@@ -54,7 +54,7 @@ pub struct ProbeInfo {
     pub frame_rate: Option<(i64, i64)>,
     pub width: u32,
     pub height: u32,
-    /// The picture's size as it is shown: turned upright, with square pixels.
+    /// The picture's size as it is shown, with square pixels.
     pub display: (u32, u32),
     pub codec: String,
     pub audio_channels: u32,
@@ -359,7 +359,7 @@ fn probe_until(path: &Path, cancel: &AtomicBool) -> Result<ProbeInfo, String> {
     let options = VideoOptions { hw: HwPreference::Software, threads: Some(2), ..Default::default() };
     match VideoDecoder::open(path, &options) {
         Ok(mut dec) => {
-            let info = dec.info().clone();
+            let mut info = dec.info().clone();
             let still = info.frame_count <= 1;
             let frame_rate = info.frame_rate.map(|r| (r.num, r.den));
             let duration = match frame_rate {
@@ -371,14 +371,14 @@ fn probe_until(path: &Path, cancel: &AtomicBool) -> Result<ProbeInfo, String> {
             };
             let pick = if still { 0 } else { (info.frame_count as u64 / 10).min(240) };
             let frame = dec.seek_frame(pick).or_else(|_| dec.seek_frame(0)).ok();
+            // (A photo says only in its picture how it is to be turned.)
+            (info.width, info.height) = (dec.info().width, dec.info().height);
             let colour = frame.as_ref().map(probed_colour);
             let thumb = frame.as_ref().and_then(|f| Sampled::of(f, 160));
             let full_range = thumb.as_ref().is_some_and(|t| t.family == Family::Yuv && t.color.range == Range::Full);
             let square = frame.as_ref().and_then(|f| f.sample_aspect_ratio).map(|r| r.to_f64());
             let square = square.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(1.0);
             let wide = (f64::from(info.width) * square).round() as u32;
-            let on_its_side = (info.orientation.rotation_ccw / 90.0).round().rem_euclid(2.0) == 1.0;
-            let display = if on_its_side { (info.height, wide) } else { (wide, info.height) };
             drop(dec);
             let (audio_channels, audio_rate) = if still {
                 (0, 0)
@@ -396,7 +396,7 @@ fn probe_until(path: &Path, cancel: &AtomicBool) -> Result<ProbeInfo, String> {
                 frame_rate,
                 width: info.width,
                 height: info.height,
-                display,
+                display: (wide, info.height),
                 codec: info.codec.clone(),
                 audio_channels,
                 audio_rate,
@@ -579,6 +579,27 @@ fn display(v: f32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A phone's film is as large as it is shown, and its small picture stands.
+    #[test]
+    fn a_phone_s_film_is_upright_in_the_bins() {
+        use splice_testmedia as tm;
+        let dir = tm::scratch("probe-phone");
+        let (flat, phone) = (dir.join("flat.mov"), dir.join("phone.mov"));
+        let name = |p: &Path| p.display().to_string();
+        // (Red on the left, blue on the right: red is above once it is turned by the clock.)
+        let halves = "color=red:s=160x180:d=0.5,pad=320:180:0:0:blue";
+        tm::ffmpeg(&["-f", "lavfi", "-i", halves, "-c:v", "libx264", "-pix_fmt", "yuv420p", &name(&flat)]);
+        tm::ffmpeg(&["-display_rotation", "-90", "-i", &name(&flat), "-c", "copy", &name(&phone)]);
+        let is = |p: &Path| probe(p).map(|i| ((i.width, i.height), i.display)).unwrap();
+        assert_eq!((is(&flat), is(&phone)), (((320, 180), (320, 180)), ((180, 320), (180, 320))));
+        let picture = probe(&phone).unwrap().thumb.unwrap().to_rgb();
+        let (w, h) = (picture.width as usize, picture.height as usize);
+        assert!(h > w, "{w}×{h}");
+        let [above, below] = [w / 2, (h - 1) * w + w / 2].map(|i| picture.codes()[i].map(|v| v >> 8));
+        assert!(above[0] > 200 && above[2] < 50 && below[2] > 200 && below[0] < 50, "{above:?} over {below:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A time stamp far past the end of a sound file does not make room for every second before
     /// it: peaks are kept for a day at most.

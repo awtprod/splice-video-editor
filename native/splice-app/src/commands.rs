@@ -294,6 +294,8 @@ pub enum Command {
     LoadLut(ClipId, PathBuf),
     /// A change of these clips' camera RAW settings (one undo step).
     Raw(Vec<ClipId>, splice_model::camera_raw::Change),
+    /// These clips are right as they stand ([`crate::upright`]).
+    Upright(Vec<ClipId>),
     /// The RAW white balance picker's click, at fractions of the frame.
     PickNeutral(ClipId, [f32; 2]),
     /// The input colour (or input LUT) of media items, in one step.
@@ -957,6 +959,7 @@ impl SpliceApp {
             Command::SwitchDenoise(id, on) => self.switch_denoise(&id, on)?,
             Command::MeasureNoise(id) => self.measure_noise(&id)?,
             Command::PickKey { clip, at } => self.pick_key(&clip, at)?,
+            Command::Upright(ids) => self.right_upright(&ids)?,
             Command::Raw(ids, change) => self.raw_edit(&ids, &change)?,
             Command::PickNeutral(id, at) => self.pick_neutral(&id, at)?,
             Command::Analyse(id) => self.analyse(&id)?,

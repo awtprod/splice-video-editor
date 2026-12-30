@@ -259,6 +259,7 @@ fn shaken(app: &SpliceApp, clip: &ClipId) -> Value {
         file: FileIdentity::of(std::path::Path::new(&film)).unwrap(),
         width: 640,
         height: 360,
+        turned: false,
         first: 0,
         source: [0.0, 1.0],
         offset: 0.0,

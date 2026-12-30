@@ -471,6 +471,7 @@ pub struct SpliceApp {
     pub drops: crate::drops::Drops,
     /// Where each media item's file is, found off the interface thread (the bins read it).
     pub raw_again: crate::raw_again::RawAgain,
+    pub upright: crate::upright::Looking,
     pub media_files: crate::media_files::MediaFiles,
     pub scopes: crate::scopes::ScopesView,
     /// Trim mode, when on.
@@ -684,6 +685,7 @@ impl SpliceApp {
             proxies,
             drops: Default::default(),
             raw_again: Default::default(),
+            upright: Default::default(),
             media_files: crate::media_files::MediaFiles::with(view),
             scopes: Default::default(),
             trim: None,
@@ -776,6 +778,19 @@ impl SpliceApp {
     /// Shows a message in the status bar.
     pub fn notify(&mut self, text: impl Into<String>) {
         self.status = Some(Status { text: text.into(), error: false, refusal: false, at: Instant::now() });
+    }
+
+    /// The same beside what was said a moment ago: what is found when Splice starts comes from several places.
+    pub(crate) fn notify_too(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        match &mut self.status {
+            Some(s) if !s.refusal && s.at.elapsed() < Duration::from_secs(10) => {
+                // (A long line is cut short: a failure comes first.)
+                let all = if s.error { format!("{} {text}", s.text) } else { format!("{text} {}", s.text) };
+                (s.text, s.at) = (all, Instant::now());
+            }
+            _ => self.notify(text),
+        }
     }
 
     /// Shows a refusal in the status bar, until the next edit.
@@ -875,6 +890,7 @@ impl SpliceApp {
     /// Makes `d` the open document (the caller has dealt with unsaved changes).
     pub fn replace_document(&mut self, d: Document) {
         remember_document_paths(&d);
+        self.upright_anew();
         self.stop_program();
         // Only this run's own autosaves of the old document go (another run's recovered file
         // stays until saved or discarded).
@@ -1601,6 +1617,7 @@ impl SpliceApp {
         phases.mark("probes");
         self.take_background();
         self.look_at_raw_again(&ctx);
+        self.take_upright(&ctx);
         self.take_writes();
         self.take_export();
         self.take_interchange();

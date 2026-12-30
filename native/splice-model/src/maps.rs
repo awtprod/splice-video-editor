@@ -151,6 +151,10 @@ pub(crate) fn let_go(p: &Project, was: &Clip, now: &mut Clip) {
     if crate::track::footage(p, was) == crate::track::footage(p, now) {
         return;
     }
+    // (Another angle is of the same cameras: what was drawn on the clip stays, and is asked about.)
+    if was.media_id != now.media_id {
+        crate::upright::looked_at(now);
+    }
     let own = now.effects.iter_mut().filter_map(|e| e.masks.as_mut()).flatten();
     let windows = now.color.iter_mut().filter_map(|c| c.secondaries.as_mut()).flatten();
     let windows = windows.filter_map(|s| s.window.as_mut());
