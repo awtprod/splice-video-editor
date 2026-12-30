@@ -61,7 +61,7 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
 - **`splice export` does not see the analyses kept by the window**: it refuses clips with a
   magic or depth mask made there, also with `--lost-agreed`, and needs `--separated DIR` for separated sound. Where a title or
   a corner pin lost its place it only prints a notice. Meanwhile, export from the editor.
-- **Phone films stored on their side are shown on their side.** Meanwhile, turn and scale the clip.
+- **Camera RAW stored on its side is shown on its side.** Meanwhile, turn and scale the clip. (Phone films and photos stand upright.)
 - **A title's start cannot be dragged to an earlier time.** Meanwhile, move the title and drag its end.
 - **The status line can go on naming something the assistant has put right.** Meanwhile, go by the clip's own row.
 
