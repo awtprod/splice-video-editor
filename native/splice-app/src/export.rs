@@ -758,15 +758,18 @@ pub fn start(
                 if let Ok(mut st) = stage.lock() {
                     *st = "Checking the footage and the masks…".into();
                 }
+                let ready = splice_engine::export::check_footage(&mut engine, &seq, (first, stop), Some(&cancel))
+                    .map_err(|e| e.to_string());
                 // (Here and not before it began: a drive may be slow, or a file there again only now.)
                 let file = |m: &splice_model::schema::Media| its(m).filter(|_| !cancel.load(Ordering::Acquire));
                 let stands = splice_engine::upright::told_now(&seq, base.as_deref(), (first, stop), &file);
-                let ready = splice_engine::export::check_footage(&mut engine, &seq, (first, stop), Some(&cancel))
-                    .map_err(|e| e.to_string());
                 if cancel.load(Ordering::Acquire) {
                     return Err(splice_engine::EngineError::Cancelled.to_string());
                 }
-                crate::standing::asks_too(ready, stands)?;
+                match stands {
+                    Ok(stands) => crate::standing::asks_too(ready, stands)?,
+                    Err(unread) => ready.and(Err(unread))?,
+                }
                 let (mut audio_report, mut handed) = (None, None);
                 let pictures = pictures(&settings.preset);
                 options.alpha = pictures == Some(Picture::Png { alpha: true });

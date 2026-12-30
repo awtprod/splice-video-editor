@@ -450,10 +450,11 @@ impl SpliceApp {
     pub(crate) fn agree_row(&mut self, i: usize) -> Result<(), String> {
         self.know_job(i);
         let stands = self.job_stands(i);
-        let (job, lines) = (&mut self.queue.jobs[i], stands.clone());
+        let its = self.job_standing(i);
+        let job = &mut self.queue.jobs[i];
         // (As the row says it: of many it names some.)
         if !stands.is_empty() && job.why().is_some_and(|said| said.contains(&crate::standing::named(stands))) {
-            job.right_upright(&|seq, c| lines.contains(&splice_engine::upright::line(seq, c)));
+            job.right_upright(&|seq, c| its.contains(&(seq.name.clone(), c.id.clone())));
         }
         let (maps, job) = (self.shared_maps(), &self.queue.jobs[i]);
         let (Some((p, frames)), Some(said)) = (job.drawn(), job.why()) else { return Ok(()) };

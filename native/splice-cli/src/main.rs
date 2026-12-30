@@ -503,9 +503,8 @@ fn render_frame(args: &Args) -> Result<ExitCode, Fail> {
     }
     let root = media_root(args);
     let find = |m: &splice_model::schema::Media| splice_engine::resolve_media(m, root.as_deref());
-    splice_engine::upright::told_now(seq, None, (frame, frame + 1), &find)
-        .iter()
-        .for_each(|l| eprintln!("warning: {l}"));
+    let stands = splice_engine::upright::told_now(seq, None, (frame, frame + 1), &find);
+    stands.unwrap_or_else(|unread| vec![unread]).iter().for_each(|l| eprintln!("warning: {l}"));
     let out = Path::new(out);
     let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
@@ -654,7 +653,18 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     let stand = if args.flag("lost-agreed") {
         Vec::new()
     } else {
-        splice_engine::upright::told_now(seq, None, splice_engine::export::export_range(seq, options.range)?, &find)
+        let span = splice_engine::export::export_range(seq, options.range)?;
+        match splice_engine::upright::told_now(seq, None, span, &find) {
+            Ok(stand) => stand,
+            Err(unread) => {
+                // (What is missing is said in the words for that.)
+                match splice_engine::export::check_footage(&mut engine, seq, span, Some(&cancel)) {
+                    Err(splice_engine::EngineError::Cancelled) => return Err(cancelled()),
+                    other => other?,
+                }
+                return Err(splice_engine::EngineError::Plan(unread).into());
+            }
+        }
     };
     if !stand.is_empty() {
         let asks = format!("{}\n{}", stand.join("\n"), splice_engine::subject::LIKE_THIS);

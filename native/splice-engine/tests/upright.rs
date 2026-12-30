@@ -38,7 +38,8 @@ fn clips_whose_film_stands_now_are_named_and_no_others() {
 
     let media = |id: &str, of: &Path| {
         json!({"id": id, "name": id, "src": s(of), "path": s(of), "type": "video", "duration": 2,
-            "still": of.extension().is_some_and(|e| e == "jpg")})
+            // (Not every program's project says that it is a photo.)
+            "still": if id == "photo" { Value::Null } else { false.into() }})
     };
     let clip = |id: &str, m: &str, at: i64| json!({"id": id, "mediaId": m, "type": "video", "track": 1, "start": at, "duration": 1, "in": 0});
     let gone = dir.join("gone.mov");
@@ -92,8 +93,8 @@ fn clips_whose_film_stands_now_are_named_and_no_others() {
     agreed(&mut p, &|seq, c| stands(seq, None, c));
     assert_eq!((named(&p), told(&p, None, (0, 7 * 25))), (vec![], vec![]));
     std::fs::copy(&phone, &gone).unwrap();
-    assert_eq!((told_now(&p, None, (0, 3 * 25), &find).len(), unknown(&p)), (0, 1), "it is not shown there");
-    assert_eq!((told_now(&p, None, (0, 7 * 25), &find).len(), named(&p)), (1, vec!["of-gone".to_string()]));
+    assert_eq!((told_now(&p, None, (0, 3 * 25), &find).unwrap().len(), unknown(&p)), (0, 1), "it is not shown there");
+    assert_eq!((told_now(&p, None, (0, 7 * 25), &find).unwrap().len(), named(&p)), (1, vec!["of-gone".to_string()]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -129,9 +130,28 @@ fn a_file_is_known_by_where_it_is_and_looked_at_again_when_it_has_changed() {
     std::fs::write(&copied, vec![0; 5000]).unwrap();
     let p = project(&s(&copied));
     let find = |m: &splice_model::schema::Media| Some(PathBuf::from(&m.src));
-    assert_eq!(told_now(&p, None, (0, 25), &find).len(), 0, "nobody can say yet");
+    // Nobody can say yet: that is told, and is no "nothing".
+    let unread = told_now(&p, None, (0, 25), &find).unwrap_err();
+    assert!(unread.contains("cannot read its file"), "{unread}");
     std::fs::copy(&phone, &copied).unwrap();
-    assert_eq!(told_now(&p, None, (0, 25), &find).len(), 1);
+    assert_eq!(told_now(&p, None, (0, 25), &find).unwrap().len(), 1);
+    // Away again, though it was known; and of no matter where it is not shown, or nobody drew on it lying.
+    let away = |_: &splice_model::schema::Media| None;
+    assert!(told_now(&p, None, (0, 25), &away).is_err());
+    assert_eq!(told_now(&p, None, (25, 50), &away), Ok(vec![]));
+    let new = open_any(&save_native(
+        &open_any(
+            &json!({"name": "p", "width": 64, "height": 36, "fps": 25,
+        "media": [{"id": "m", "name": "m", "src": "/gone.mov", "type": "video", "duration": 1}],
+        "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]})
+            .to_string(),
+        )
+        .unwrap()
+        .project,
+    ))
+    .unwrap()
+    .project;
+    assert_eq!(told_now(&new, None, (0, 25), &away), Ok(vec![]));
     std::fs::copy(&flat, &copied).unwrap();
     // (As long as the one before, and written in the same moment.)
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);

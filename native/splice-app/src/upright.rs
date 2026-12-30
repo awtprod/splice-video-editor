@@ -2,6 +2,7 @@
 //! thread of its own, the clips that stand now are marked on the timeline and asked about before an
 //! export ([`crate::standing`]), and the user says of a clip that it is right.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
@@ -19,6 +20,8 @@ pub struct Looking {
     of: Option<(ValidProject, Option<PathBuf>)>,
     /// Ends when a look does.
     running: Option<Receiver<()>>,
+    /// The interface has waited for that one already.
+    waited: bool,
     /// The user was told of this project's clips.
     told: bool,
     ctx: Option<egui::Context>,
@@ -55,6 +58,7 @@ impl SpliceApp {
             return self.tell_upright();
         }
         self.upright.running = self.look_for_upright(p, base);
+        self.upright.waited = false;
     }
 
     /// Looks at the files of `p`, a project in the folder `base`, on a thread of its own: a drive may be slow, or
@@ -104,8 +108,10 @@ impl SpliceApp {
             return;
         }
         let began = Instant::now();
-        // (One at a time: on a drive that does not answer none comes to an end.)
-        if self.upright.running.as_ref().is_some_and(|look| !is_over(look, WAIT)) {
+        // (One at a time, and waited for once: on a drive that does not answer none comes to an end.)
+        let wait = if self.upright.waited { Duration::ZERO } else { WAIT };
+        if self.upright.running.as_ref().is_some_and(|look| !is_over(look, wait)) {
+            self.upright.waited = true;
             return;
         }
         if self.upright.running.take().is_some() {
@@ -114,6 +120,7 @@ impl SpliceApp {
         }
         let look = self.look_for_upright(p.clone(), base.map(Path::to_path_buf));
         self.upright.running = look.filter(|look| !is_over(look, WAIT.saturating_sub(began.elapsed())));
+        self.upright.waited = self.upright.running.is_some();
     }
 
     /// The same for the render queue's export `i`.
@@ -147,6 +154,18 @@ impl SpliceApp {
     pub(crate) fn job_stands(&self, i: usize) -> Vec<String> {
         let job = &self.queue.jobs[i];
         job.drawn().map(|(p, frames)| engine::told(&p, job.base(), frames)).unwrap_or_default()
+    }
+
+    /// Which clips that is about, by the names of their sequences and their own ids. (A line calls a multicam clip
+    /// as the film of its angle is called.)
+    pub(crate) fn job_standing(&self, i: usize) -> HashSet<(String, ClipId)> {
+        let (job, mut all) = (&self.queue.jobs[i], HashSet::new());
+        if let Some((p, frames)) = job.drawn() {
+            engine::each_told(&p, job.base(), frames, &mut |seq, c| {
+                all.insert((seq.name.clone(), c.id.clone()));
+            });
+        }
+        all
     }
 }
 
@@ -198,12 +217,16 @@ mod tests {
         let small = Some((32, 18));
         // The file is not there yet, and a look at the files goes on and on.
         let (_answers, look) = channel();
-        app.upright.running = Some(look);
+        (app.upright.running, app.upright.waited) = (Some(look), false);
         for (name, size) in [("one", None), ("two", small)] {
             let began = Instant::now();
             app.queue_export(ExportSettings { lost: true, size, ..settings(name) }).unwrap();
             assert!(began.elapsed() < WAIT * 6, "{:?}", began.elapsed());
         }
+        // However many are asked about, that look is waited for once.
+        let began = Instant::now();
+        (0..40).for_each(|i| app.know_job(i % 2));
+        assert!(began.elapsed() < WAIT * 6, "{:?}", began.elapsed());
         let turn = ["-display_rotation", "-90", "-i", flat.to_str().unwrap(), "-c", "copy", phone.to_str().unwrap()];
         splice_testmedia::ffmpeg(&turn);
         app.upright.running = None;
@@ -215,6 +238,9 @@ mod tests {
         // The same of new ones, at any size.
         for (name, size) in [("three", None), ("four", small)] {
             app.timeline.marks.told.clear();
+            // (A yes is only to what was told: a file may be known a moment after the question.)
+            let (p, clip) = (app.doc.project().clone(), app.doc.project().clips[0].clone());
+            assert!(!app.told_upright(&p, app.doc.base_dir())(&p, &clip));
             let s = || ExportSettings { lost: true, size, ..settings(name) };
             assert!(app.queue_export(s()).unwrap_err().contains(STANDS));
             app.queue_export(s()).unwrap();

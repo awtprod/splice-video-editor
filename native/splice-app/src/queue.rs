@@ -591,6 +591,35 @@ impl SpliceApp {
         }
     }
 
+    /// The user says yes to what the row of export `i` asks, and it is made.
+    fn like_this(&mut self, i: usize) {
+        // The yes is to what the row says; if that has changed, the row says what it is now.
+        match self.agree_row(i).and_then(|()| self.job_maps_ready(i, false)) {
+            Ok(()) => {
+                if let Err(e) = self.retry(i, false) {
+                    self.notify_error(format!("Export: {e}"));
+                }
+            }
+            Err(why) => match &mut self.queue.jobs[i] {
+                Job { state: State::Failed(said, _), .. } => *said = why,
+                job => job.earlier = Some(why),
+            },
+        }
+    }
+
+    /// The export that asks `why`, if it is still in the queue.
+    pub(crate) fn asking(&self, why: &str) -> Option<u64> {
+        self.queue.jobs.iter().find(|j| j.asks() && j.why() == Some(why)).map(|j| j.id)
+    }
+
+    /// The same yes, given in the window that says how an export ended: it goes on in the queue.
+    pub(crate) fn like_this_from_window(&mut self, id: u64) {
+        if let Some(i) = self.queue.jobs.iter().position(|j| j.id == id) {
+            self.like_this(i);
+            self.show_tab(Tab::Queue);
+        }
+    }
+
     /// The render queue's panel.
     pub fn queue_ui(&mut self, ui: &mut Ui) {
         enum Act {
@@ -737,20 +766,7 @@ impl SpliceApp {
                     self.notify_error(format!("Export: {e}"));
                 }
             }
-            Act::LikeThis => {
-                // The yes is to what the row says; if that has changed, the row says what it is now.
-                match self.agree_row(i).and_then(|()| self.job_maps_ready(i, false)) {
-                    Ok(()) => {
-                        if let Err(e) = self.retry(i, false) {
-                            self.notify_error(format!("Export: {e}"));
-                        }
-                    }
-                    Err(why) => match &mut self.queue.jobs[i] {
-                        Job { state: State::Failed(said, _), .. } => *said = why,
-                        job => job.earlier = Some(why),
-                    },
-                }
-            }
+            Act::LikeThis => self.like_this(i),
             Act::Separate => self.pending.push(Command::Separate(Do::WorkQueued(self.queue.jobs[i].id))),
             Act::Reveal => {
                 if let Some(dir) = self.queue.jobs[i].settings.path.parent() {

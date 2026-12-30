@@ -46,6 +46,32 @@ fn steps(h: &mut App, n: usize) {
     (0..n).for_each(|_| h.step());
 }
 
+/// How the first export ends that is in the queue.
+fn tried(h: &mut App) -> String {
+    steps(h, 3);
+    step_until(h, "it is tried", |a| a.queue.unfinished() == 0 && a.export.is_none());
+    match &h.state().queue.jobs[0].state {
+        State::Failed(why, _) => why.clone(),
+        State::Done(..) => "done".into(),
+        _ => "neither".into(),
+    }
+}
+
+/// A project of an earlier Splice with these items and clips, open.
+fn opened(dir: &Path, media: serde_json::Value, clips: serde_json::Value) -> Option<App<'static>> {
+    let p = serde_json::json!({"name": "p", "width": 160, "height": 90, "fps": 25, "clips": clips, "media": media});
+    let p = splice_model::migrate::open_any(&p.to_string()).unwrap().project;
+    let file = dir.join("p.splice");
+    std::fs::write(&file, splice_model::migrate::save_native(&p)).unwrap();
+    before(&file);
+    let (mut app, rs) = gpu_app(dir)?;
+    app.run(Command::Open(file)).unwrap();
+    common::settle(&mut app);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    steps(&mut h, 5);
+    Some(h)
+}
+
 #[test]
 fn a_clip_that_stands_since_is_asked_about_until_somebody_has_looked() {
     let dir = common::scratch("upright-before");
@@ -165,15 +191,6 @@ fn an_export_whose_file_was_away_asks_when_it_is_there_again() {
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     steps(&mut h, 5);
     h.state_mut().queue_export(ExportSettings { size: Some((320, 180)), ..settings(&dir, "one") }).unwrap();
-    let tried = |h: &mut App| {
-        steps(h, 3);
-        step_until(h, "it is tried", |a| a.queue.unfinished() == 0 && a.export.is_none());
-        match &h.state().queue.jobs[0].state {
-            State::Failed(why, _) => why.clone(),
-            State::Done(..) => "done".into(),
-            _ => "neither".into(),
-        }
-    };
     assert!(!tried(&mut h).contains(STANDS), "it is not known yet");
     let turn = ["-display_rotation", "-90", "-i", flat.to_str().unwrap(), "-c", "copy", phone.to_str().unwrap()];
     splice_testmedia::ffmpeg(&turn);
@@ -183,6 +200,72 @@ fn an_export_whose_file_was_away_asks_when_it_is_there_again() {
     assert!(why.contains(STANDS) && why.contains("And 1 more") && why.ends_with("Export it like this?"), "{why}");
     steps(&mut h, 3);
     h.get_by_label("Export like this").click();
+    assert_eq!(tried(&mut h), "done");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A multicam clip whose angle's film comes only after the export was put in the queue: the row calls it as the film
+/// is called, and one yes is to it all the same. It can be given in the window that says how the export ended.
+#[test]
+fn a_yes_to_a_multicam_clip_takes_also_in_the_export_s_own_window() {
+    let dir = common::scratch("upright-multicam");
+    let (flat, phone) = (dir.join("flat.mov"), dir.join("phone.mov"));
+    let of = ["-f", "lavfi", "-i", "testsrc2=s=160x90:r=25:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p"];
+    splice_testmedia::ffmpeg(&[&of[..], &[flat.to_str().unwrap()]].concat());
+    let film = |id: &str, at: &Path| serde_json::json!({"id": id, "name": id, "src": at.to_str(), "type": "video", "duration": 1});
+    let cam = serde_json::json!({"id": "cam", "name": "cam", "src": "", "type": "video", "duration": 1,
+        "multicam": {"angles": [{"mediaId": "flat"}, {"mediaId": "phone"}]}});
+    let clip = serde_json::json!({"id": "c", "mediaId": "cam", "type": "video", "track": 1, "start": 0, "duration": 1,
+        "in": 0, "multicamAngle": 1});
+    let media = serde_json::json!([film("flat", &flat), film("phone", &phone), cam]);
+    let Some(mut h) = opened(&dir, media, serde_json::json!([clip])) else { return };
+    h.state_mut().queue_export(settings(&dir, "one")).unwrap();
+    assert!(!tried(&mut h).contains(STANDS), "it is not known yet");
+    let turn = ["-display_rotation", "-90", "-i", flat.to_str().unwrap(), "-c", "copy", phone.to_str().unwrap()];
+    splice_testmedia::ffmpeg(&turn);
+    h.get_by_label("Retry").click();
+    steps(&mut h, 1);
+    // (As it is when the export was started in its window and the files were not known at once.)
+    h.state_mut().dialog = Some(splice_app::dialogs::Dialog::ExportRunning);
+    let why = tried(&mut h);
+    assert!(why.contains(STANDS) && why.ends_with("Export it like this?"), "{why}");
+    steps(&mut h, 3);
+    shoot(&mut h, "upright-3-window-asks");
+    let yes: Vec<_> = h.get_all_by_label("Export like this").collect();
+    // (The queue's own is behind the window.)
+    yes.last().unwrap().click();
+    drop(yes);
+    assert_eq!(tried(&mut h), "done");
+    assert!(h.state().dialog.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A photo that is still being copied: nobody knows how it lies, and the export does not begin.
+#[test]
+fn an_export_does_not_begin_with_a_photo_that_cannot_be_read_yet() {
+    let dir = common::scratch("upright-photo");
+    let photo = dir.join("photo.jpg");
+    splice_testmedia::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=160x90:d=1",
+        "-frames:v",
+        "1",
+        photo.to_str().unwrap(),
+    ]);
+    let whole = std::fs::read(&photo).unwrap();
+    std::fs::write(&photo, &whole[..60]).unwrap();
+    let media = serde_json::json!([{"id": "m", "name": "photo", "src": photo.to_str(), "type": "video", "still": true,
+        "duration": 5}]);
+    let clip = serde_json::json!([{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1,
+        "in": 0}]);
+    let Some(mut h) = opened(&dir, media, clip) else { return };
+    h.state_mut().queue_export(settings(&dir, "one")).unwrap();
+    let why = tried(&mut h);
+    assert!(why.contains("Splice cannot read its file") && !dir.join("one.mov").exists(), "{why}");
+    std::fs::write(&photo, &whole).unwrap();
+    h.get_by_label("Retry").click();
     assert_eq!(tried(&mut h), "done");
     let _ = std::fs::remove_dir_all(&dir);
 }

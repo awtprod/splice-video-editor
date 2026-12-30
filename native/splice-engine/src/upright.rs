@@ -20,6 +20,10 @@ use splice_model::{Project, upright as model};
 pub const STANDS: &str = "It stands upright now: when this project was last saved, Splice showed it on its side. Look \
     at its place and size and at every mask, blur, crop, track and 3D camera on it";
 
+/// What is said of one whose file cannot be read.
+const UNREAD: &str = "Splice cannot read its file, and so not tell whether it stands upright now. Try again when the \
+    file is there and whole";
+
 /// Where a media item says that its file is, relative names against the project's folder.
 type Places = Vec<PathBuf>;
 
@@ -73,12 +77,19 @@ pub fn look(m: &Media, base: Option<&Path>, file: &Path) {
     let stored = if splice_raw::vendor::detect(file).is_some() || m.raw == Some(true) {
         Some(Orientation::default())
     } else {
-        stored(file, m.still == Some(true))
+        stored(file, is_photo(m, file))
     };
     let mut all = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     all.get_or_insert_default().insert(places(m, base), Read { file: stamp, stored });
     drop(all);
     LOOKS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Whether how it lies is said with its picture, and not of the whole file. (Not every program's project says
+/// that an item is a photo.)
+fn is_photo(m: &Media, file: &Path) -> bool {
+    let ending = file.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    crate::plan::is_still(m) || matches!(ending.as_str(), "webp" | "heic" | "heif" | "avif" | "jxl")
 }
 
 fn stored(file: &Path, still: bool) -> Option<Orientation> {
@@ -96,7 +107,8 @@ fn root<'a>(p: &'a Project, id: &str) -> Option<&'a Media> {
 }
 
 fn is_filmed(m: &&Media) -> bool {
-    m.nested_project.is_none() && m.multicam.is_none() && m.adjustment != Some(true)
+    let made = m.nested_project.is_some() || m.multicam.is_some() || m.native_generator.is_some();
+    !made && m.adjustment != Some(true)
 }
 
 /// The item whose film or photo clip `c` shows: of a multicam clip its angle's.
@@ -154,40 +166,48 @@ pub fn look_at_all(p: &Project, base: Option<&Path>, find: &dyn Fn(&Media) -> Op
     }
 }
 
-/// What is said of clip `c` of `seq` before an export.
-pub fn line(seq: &Project, c: &Clip) -> String {
-    format!("{}: {STANDS}.", crate::maps::named_in(seq, &c.id))
-}
-
 /// [`told`] of the files as they are now: those that these frames show are looked at first, as far as they were not.
-/// For the export itself: it reads them next.
+/// For the export itself: it reads them next. `Err`: what is said of clips whose files cannot be read, or not yet, so
+/// that nobody knows whether they stand.
 pub fn told_now(
     p: &Project,
     base: Option<&Path>,
     frames: (i64, i64),
     find: &dyn Fn(&Media) -> Option<PathBuf>,
-) -> Vec<String> {
-    let mut seen = HashSet::new();
+) -> Result<Vec<String>, String> {
+    let (mut seen, mut unread) = (HashSet::new(), Vec::new());
     crate::maps::each_seen(p, frames, &mut |seq, c, _| {
-        if model::lay(c)
-            && let Some(m) = film(seq, c).filter(|m| seen.insert(places(m, base)))
-            && let Some(file) = find(m).filter(|f| !is_looked_at(m, base, f))
-        {
-            look(m, base, &file);
+        let Some(m) = film(seq, c).filter(|m| model::lay(c) && seen.insert(places(m, base))) else { return };
+        let file = find(m);
+        if let Some(file) = file.as_ref().filter(|f| !is_looked_at(m, base, f)) {
+            look(m, base, file);
+        }
+        if file.is_none() || lies(m, base).is_none() {
+            unread.push(format!("{}: {UNREAD}.", crate::maps::named_in(seq, &c.id)));
         }
     });
-    told(p, base, frames)
+    match unread.is_empty() {
+        true => Ok(told(p, base, frames)),
+        false => Err(unread.join("\n")),
+    }
 }
 
-/// A line for each clip of which it is to be said between these frames of `p`, its nested sequences' too.
-pub fn told(p: &Project, base: Option<&Path>, frames: (i64, i64)) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+/// Gives `f` each clip of which it is to be said between these frames of `p`, and its sequence: `p` or one in it.
+pub fn each_told(p: &Project, base: Option<&Path>, frames: (i64, i64), f: &mut dyn FnMut(&Project, &Clip)) {
     crate::maps::each_seen(p, frames, &mut |seq, c, _| {
         if stands(seq, base, c) {
-            let line = line(seq, c);
-            if !out.contains(&line) {
-                out.push(line);
-            }
+            f(seq, c);
+        }
+    });
+}
+
+/// A line for each of them.
+pub fn told(p: &Project, base: Option<&Path>, frames: (i64, i64)) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    each_told(p, base, frames, &mut |seq, c| {
+        let line = format!("{}: {STANDS}.", crate::maps::named_in(seq, &c.id));
+        if !out.contains(&line) {
+            out.push(line);
         }
     });
     out
