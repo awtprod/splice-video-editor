@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use splice_engine::upright::{STANDS, agreed, before as files_of, click, lies, look_at_all, stands, told, told_now};
+use splice_engine::upright::{
+    STANDS, agreed, before as files_of, click, lies, look, look_at_all, stands, told, told_now,
+};
 use splice_model::Project;
 use splice_model::migrate::{open_any, save_native};
 use splice_testmedia as tm;
@@ -149,6 +151,18 @@ fn a_file_is_known_by_where_it_is_and_looked_at_again_when_it_has_changed() {
     assert!(told_now(&held, None, (0, 25), &find).is_err());
     write(&whole);
     assert_eq!(told_now(&held, None, (0, 25), &find).unwrap().len(), 1);
+    // Another look, of the interface, fails on the first film while the export looks at the second.
+    let media = |id: &str, f: &Path| json!({"id": id, "name": id, "src": s(f), "type": "video", "duration": 1});
+    let clip = |id: &str, m: &str, at: i64| json!({"id": id, "mediaId": m, "type": "video", "track": 1, "start": at, "duration": 1, "in": 0});
+    let two = before(json!({"name": "p", "width": 64, "height": 36, "fps": 25,
+        "media": [media("a", &phone), media("b", &flat)], "clips": [clip("1", "a", 0), clip("2", "b", 1)]}));
+    let beside = |m: &splice_model::schema::Media| {
+        if *m.id == *"b" {
+            look(two.media_by_id("a").unwrap(), None, &dir.join("nothing.mov"));
+        }
+        find(m)
+    };
+    assert_eq!(told_now(&two, None, (0, 50), &beside).unwrap().len(), 1);
     // Away again, though it was known; and of no matter where it is not shown, or nobody drew on it lying.
     let away = |_: &splice_model::schema::Media| None;
     assert!(told_now(&p, None, (0, 25), &away).is_err());

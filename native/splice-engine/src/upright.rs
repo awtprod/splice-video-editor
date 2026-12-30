@@ -70,8 +70,8 @@ pub fn looks() -> u64 {
     LOOKS.load(Ordering::Relaxed)
 }
 
-/// Looks at the file of `m`. (A photo says it with its picture: that is read for it.)
-pub fn look(m: &Media, base: Option<&Path>, file: &Path) {
+/// Looks at the file of `m`, and says what it found. (A photo says it with its picture: that is read for it.)
+pub fn look(m: &Media, base: Option<&Path>, file: &Path) -> Option<Orientation> {
     // (Before it is read: one that grows meanwhile is looked at again.)
     let stamp = stamp(file);
     // (Camera RAW is shown as it lies, whatever it says.)
@@ -86,6 +86,7 @@ pub fn look(m: &Media, base: Option<&Path>, file: &Path) {
     if was.is_none_or(|w| w.stored != stored) {
         LOOKS.fetch_add(1, Ordering::Relaxed);
     }
+    stored
 }
 
 /// Whether how it lies is said with its picture, and not of the whole file. (Not every program's project says
@@ -178,20 +179,32 @@ pub fn told_now(
     frames: (i64, i64),
     find: &dyn Fn(&Media) -> Option<PathBuf>,
 ) -> Result<Vec<String>, String> {
-    let (mut seen, mut unread) = (HashSet::new(), Vec::new());
+    // (By what is found here and now: another look may go on beside, and fail where this one did not.)
+    let mut found: HashMap<Places, Option<Orientation>> = HashMap::new();
+    let (mut unread, mut lines) = (Vec::new(), Vec::new());
     crate::maps::each_seen(p, frames, &mut |seq, c, _| {
-        let Some(m) = film(seq, c).filter(|m| model::lay(c) && seen.insert(places(m, base))) else { return };
-        let file = find(m);
-        if let Some(file) = file.as_ref().filter(|f| !is_looked_at(m, base, f)) {
-            look(m, base, file);
-        }
-        if file.is_none() || lies(m, base).is_none() {
-            unread.push(format!("{}: {UNREAD}.", crate::maps::named_in(seq, &c.id)));
+        let Some(m) = film(seq, c).filter(|_| model::lay(c)) else { return };
+        let (at, before) = (places(m, base), found.len());
+        let its = *found.entry(at).or_insert_with(|| {
+            let file = find(m)?;
+            let known = lies(m, base).filter(|_| is_looked_at(m, base, &file));
+            known.or_else(|| look(m, base, &file))
+        });
+        match its {
+            // (One clip of each file is enough.)
+            None if found.len() > before => add(&mut unread, seq, c, UNREAD),
+            Some(lies) if lies.is_turned() => add(&mut lines, seq, c, STANDS),
+            _ => {}
         }
     });
-    match unread.is_empty() {
-        true => Ok(told(p, base, frames)),
-        false => Err(unread.join("\n")),
+    if unread.is_empty() { Ok(lines) } else { Err(unread.join("\n")) }
+}
+
+/// A line that says `what` of clip `c`, once.
+fn add(lines: &mut Vec<String>, seq: &Project, c: &Clip, what: &str) {
+    let line = format!("{}: {what}.", crate::maps::named_in(seq, &c.id));
+    if !lines.contains(&line) {
+        lines.push(line);
     }
 }
 
@@ -207,12 +220,7 @@ pub fn each_told(p: &Project, base: Option<&Path>, frames: (i64, i64), f: &mut d
 /// A line for each of them.
 pub fn told(p: &Project, base: Option<&Path>, frames: (i64, i64)) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    each_told(p, base, frames, &mut |seq, c| {
-        let line = format!("{}: {STANDS}.", crate::maps::named_in(seq, &c.id));
-        if !out.contains(&line) {
-            out.push(line);
-        }
-    });
+    each_told(p, base, frames, &mut |seq, c| add(&mut out, seq, c, STANDS));
     out
 }
 
