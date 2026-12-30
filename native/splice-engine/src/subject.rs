@@ -25,14 +25,13 @@ use splice_models::subject::shot::{self, Found, OBJECTS, Picture, Plan, here};
 use splice_models::subject::{Eyes, Point};
 
 use crate::maps::{
-    About, Beside, CANCELLED, Content, Control, Data, Frames, Go, Made, Map, Maps, Of, Shows, Upright, Writer,
-    click_time,
+    About, Beside, CANCELLED, Content, Control, Data, Frames, Go, Made, Map, Maps, Of, Shows, Writer, click_time,
 };
 
 /// What works it out, and the version of that, of how its edge is laid and of what is remembered on the way
 /// ([`Beside`]: nothing else says which a file of it is): with another one, all maps are out of date and are made
 /// anew.
-pub(crate) const MAKER: (&str, u32) = ("EdgeTAM", 2);
+pub(crate) const MAKER: (&str, u32) = ("EdgeTAM", 3);
 /// The longer side of a map at most, samples.
 const LONGEST: u32 = 1920;
 /// Pictures looked at side by side.
@@ -201,7 +200,7 @@ where
             let mut seen = |f: i64| Ok(looked.at(&*eyes, f as usize)?.1);
             let (found, whole) = here(&*eyes, &plan, n as i64, &mut seen).map_err(said)?;
             let (picture, _) = looked.at(&*eyes, n).map_err(said)?;
-            let map = laid(&picture, &found.cells, looked.frames.upright);
+            let map = laid(&picture, &found.cells);
             if whole {
                 let about = about(&a.clicks, &a.file);
                 if a.maps.frames(&about.id(), n as u64..=n as u64).is_empty() {
@@ -306,7 +305,7 @@ impl<E: Eyes, F: Fn() -> Result<E, String>> Finding<E, F> {
             waited.set(waited.get() + asked.elapsed());
             word.get() == Go::On
         };
-        let (upright, size) = (frames.upright, size(frames));
+        let size = size(frames);
         let spans: BTreeMap<i64, _> = left.iter().map(|n| (*n, frames.span(*n as usize))).collect();
         let mut block = Block::default();
         let mut picture = |n: i64| {
@@ -317,7 +316,7 @@ impl<E: Eyes, F: Fn() -> Result<E, String>> Finding<E, F> {
             block.read(frames, n as usize, size)
         };
         let mut keep = |n: i64, picture: &Picture, found: &Found| {
-            let map = laid(picture, &found.cells, upright);
+            let map = laid(picture, &found.cells);
             writer.put_found(n as u64, spans[&n], &map, found.lost).map_err(Error::Model)?;
             done.set(writer.written());
             Ok(if ask() { shot::Go::On } else { shot::Go::Stop })
@@ -352,10 +351,9 @@ impl<E: Eyes> Looked<E> {
     }
 }
 
-fn laid(picture: &Picture, cells: &[f32], upright: Upright) -> Map {
+fn laid(picture: &Picture, cells: &[f32]) -> Map {
     let data = Data::Subject(lay(picture, cells, Edge::default()));
-    let map = Map { width: picture.width as u32, height: picture.height as u32, data };
-    if upright == Upright::default() { map } else { upright.back(&map) }
+    Map { width: picture.width as u32, height: picture.height as u32, data }
 }
 
 fn said(e: Error) -> String {
@@ -368,10 +366,7 @@ fn said(e: Error) -> String {
 /// What the clicks mean in the file's frames (all of them, whatever the clip shows: so a trim changes
 /// nothing of what was followed).
 fn plan(frames: &Frames, clicks: &[Click]) -> Result<Plan, String> {
-    let at = |c: &Click| {
-        let (x, y) = frames.upright.place(((c.x / 100.0) as f32, (c.y / 100.0) as f32));
-        Point { x, y, keep: c.keep }
-    };
+    let at = |c: &Click| Point { x: (c.x / 100.0) as f32, y: (c.y / 100.0) as f32, keep: c.keep };
     let clicks: Vec<_> =
         clicks.iter().map(|c| shot::Click { frame: frames.at(c.time) as i64, at: at(c), object: c.object }).collect();
     Plan::new(&clicks, (0, frames.len() as i64 - 1))
@@ -386,10 +381,7 @@ fn size(frames: &Frames) -> (u32, u32) {
 }
 
 fn read(frames: &mut Frames, n: usize, (w, h): (u32, u32)) -> Result<Picture, Error> {
-    let mut rgb = frames.read(n, w, h).map_err(Error::Model)?;
-    if frames.upright != Upright::default() {
-        rgb = frames.upright.turned(&rgb);
-    }
+    let rgb = frames.read(n, w, h).map_err(Error::Model)?;
     Ok(Picture { width: rgb.width as usize, height: rgb.height as usize, rgb: rgb.data })
 }
 

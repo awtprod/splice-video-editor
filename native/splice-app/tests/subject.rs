@@ -244,6 +244,7 @@ fn shaken(h: &App<'_>, clip: &ClipId) -> Value {
         file: FileIdentity::of(Path::new(&film)).unwrap(),
         width: 640,
         height: 360,
+        turned: false,
         first: 0,
         source: [0.0, 2.0],
         offset: 0.0,

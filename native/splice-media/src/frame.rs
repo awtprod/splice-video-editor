@@ -81,6 +81,7 @@ impl PixelLayout {
             (1, 0) => "4:2:2",
             (1, 1) => "4:2:0",
             (2, 0) => "4:1:1",
+            (0, 1) => "4:4:0",
             _ => "other",
         }
     }
@@ -530,7 +531,8 @@ pub enum ScanType {
     Field { top: bool },
 }
 
-/// How to show the picture upright, from the container or stream display matrix.
+/// How a picture is to be turned to stand upright, from the container's, the stream's or its own
+/// display matrix. The decoder does it for quarter turns.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct Orientation {
     /// Degrees to rotate the decoded picture counter-clockwise for display (FFmpeg's
@@ -607,6 +609,7 @@ pub struct VideoFrame {
     /// Pixel aspect ratio (width / height of one sample); `None` if the stream does not say
     /// (treat as square).
     pub sample_aspect_ratio: Option<Rational>,
+    /// What is left to do to show it upright: nothing, unless the file asks for an odd angle.
     pub orientation: Orientation,
     pub scan: ScanType,
     pub alpha: AlphaMode,

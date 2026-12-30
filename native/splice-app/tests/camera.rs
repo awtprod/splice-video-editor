@@ -688,6 +688,7 @@ fn on_steadied_footage_a_click_is_where_it_is_seen() {
         file: FileIdentity::of(&dir.join("film.mp4")).unwrap(),
         width: 640,
         height: 360,
+        turned: false,
         first: 0,
         source: [0.0, 2.0],
         offset: 0.0,

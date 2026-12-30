@@ -728,6 +728,7 @@ fn a_frame_moved_mostly_out_of_the_picture_is_reported() {
         file: splice_engine::stabilize::FileIdentity::of(&clip).unwrap(),
         width: 320,
         height: 192,
+        turned: false,
         first: 10,
         source: [0.4, 1.6],
         offset: 0.4,

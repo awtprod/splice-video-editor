@@ -368,6 +368,7 @@ fn shaken(set: &Set) -> Motion {
         file: stabilize::FileIdentity::of(&set.film).unwrap(),
         width: FILM.0 as u32,
         height: FILM.1 as u32,
+        turned: false,
         first: 0,
         source: [0.0, FRAMES as f64 / 24.0],
         offset: 0.0,
