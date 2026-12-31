@@ -130,6 +130,41 @@ fn unsaved_work_is_asked_about_before_another_project_opens() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Stopped while the save it waits for is being written: the other project does not open later either,
+/// when that save found another version in the file and the user has replaced it.
+#[test]
+fn a_project_called_off_does_not_open_after_a_later_save() {
+    let dir = common::scratch("all-called-off");
+    let (first, other) = (dir.join("first.splice"), dir.join("other.splice"));
+    let mut app = with_clips(&dir);
+    saved(&mut app, &other);
+    saved(&mut app, &first);
+    let target = first.clone();
+    let (gate, hook) = common::Gate::new(splice_app::prefs::WriteStage::Write, move |p| p == target);
+    app.set_write_hook(hook);
+    app.run(Command::Action(splice_app::keymap::Action::AddMarker)).expect("a change");
+    let open = ("open_project", json!({ "path": other }));
+    let stand = Stand::start(Form::Claude, vec![Says::Answer("", vec![open])]);
+    talk_to(&mut app, &stand, Form::Claude);
+    let mut h = window(app);
+    asks(&mut h, "open the other one");
+    h.get_by_role_and_label(Role::Button, "Save").click();
+    h.step();
+    gate.wait_held();
+    std::fs::write(&first, "another version").unwrap();
+    h.state_mut().stop_assistant();
+    gate.release();
+    step_until(&mut h, "the question", |a| matches!(a.dialog, Some(Dialog::Changed(_))));
+    (0..3).for_each(|_| h.step());
+    h.get_by_role_and_label(Role::Button, "Replace it").click();
+    step_until(&mut h, "the save", |a| !a.doc.dirty() && a.writer.pending == 0);
+    (0..10).for_each(|_| h.step());
+    let app = h.state();
+    assert_eq!(app.doc.path.as_deref().and_then(Path::file_name), first.file_name());
+    assert!(app.doc.project().markers.is_some() && app.dialog.is_none() && app.doc.editor.edit_block.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A Premiere project: opened, changed, saved back, which is always asked about and names the
 /// file; and a Resolve one.
 #[test]

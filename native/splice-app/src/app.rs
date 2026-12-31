@@ -416,6 +416,8 @@ pub struct SpliceApp {
     /// A save that found another version in the project's file: asked about as soon as no other
     /// dialog is open.
     pub changed_file: Option<crate::writer::ChangedFile>,
+    /// Why the last save did not write the project's file.
+    pub(crate) unsaved: Option<String>,
     /// The project file marked as open in this window ([`crate::document::hold_open`]).
     open_mark: Option<(PathBuf, Option<std::fs::File>)>,
     /// Tests: folders and addresses to open are recorded here instead of opened.
@@ -657,6 +659,7 @@ impl SpliceApp {
             log_dir,
             errors: std::collections::VecDeque::new(),
             changed_file: None,
+            unsaved: None,
             open_mark: None,
             record_opens: None,
             pending: Vec::new(),
@@ -1150,6 +1153,7 @@ impl SpliceApp {
             self.dialog = Some(Dialog::Saving(target.clone()));
         }
         let job = self.doc.save_job(target.clone(), then)?;
+        self.unsaved = None;
         self.notify(format!("Saving {}…", target.display()));
         self.writer.send(job);
         Ok(())
@@ -1158,13 +1162,17 @@ impl SpliceApp {
     /// Saves over what another window or program left in the project's file: the user has read that
     /// it would be lost. (Only over that: a version saved there meanwhile is asked about again.)
     pub fn replace_changed(&mut self, changed: crate::writer::ChangedFile) -> Result<(), String> {
+        if !self.doc.path.as_deref().is_some_and(|own| crate::document::same_file(own, &changed.path)) {
+            return Err(format!("{} is not this project's file any more.", changed.path.display()));
+        }
         self.doc.disk = Some(changed.found);
         self.start_save(None, changed.then)
     }
 
     /// Marks the open project's file as open here, and says whether another window has it open.
     pub fn mark_open(&mut self) -> bool {
-        if self.open_mark.as_ref().map(|m| &m.0) == self.doc.path.as_ref() {
+        // (Without a mark of its own it asks again: the window that had it may be gone.)
+        if self.open_mark.as_ref().is_some_and(|(p, mark)| mark.is_some() && Some(p) == self.doc.path.as_ref()) {
             return false;
         }
         // (The old mark goes first: it may be the same file by another name.)
@@ -1230,6 +1238,12 @@ impl SpliceApp {
                     Ok(disk) => {
                         self.doc.saved_as(&path, project, generation, disk);
                         self.mark_open();
+                        // (Saved otherwise, under another name perhaps: the question is answered.)
+                        self.changed_file = None;
+                        self.unsaved = None;
+                        if matches!(self.dialog, Some(Dialog::Changed(_))) {
+                            self.dialog = None;
+                        }
                         self.prefs.add_recent(&path);
                         self.save_prefs();
                         self.notify(format!("Saved {}", path.display()));
@@ -1241,6 +1255,7 @@ impl SpliceApp {
                     }
                     Err(e) => {
                         self.show_error("Could not save the project", e.clone());
+                        self.unsaved = Some(e.clone());
                         self.together_saved(Err(e.clone()));
                         self.doc.save_failed();
                         if let Some(then) = then {
@@ -1274,10 +1289,14 @@ impl SpliceApp {
                     self.doc.save_failed();
                     let why = changed.why();
                     self.notify_failure(format!("Could not save the project: {why}"));
+                    self.unsaved = Some(why.clone());
                     self.together_saved(Err(why.clone()));
-                    if let Some(then) = &changed.then {
-                        self.save_kept_it(then, &why);
+                    if let Some(then) = changed.then.take() {
+                        // (What was called off while the save was on its way does not follow a later one.)
+                        let off = self.agent.called_off.take().is_some_and(|c| c == then);
+                        self.save_kept_it(&then, &why);
                         self.end_blocking_save();
+                        changed.then = (!off).then_some(then);
                     }
                     // (Asked once for all: what an earlier save was to go on with still follows.)
                     changed.then = changed.then.or(self.changed_file.take().and_then(|c| c.then));

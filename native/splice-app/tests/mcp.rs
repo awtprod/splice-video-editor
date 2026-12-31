@@ -814,6 +814,45 @@ fn without_a_window_each_change_is_kept_at_once() {
     t.join().unwrap().expect("a clean end");
 }
 
+/// What `save_project` says is how the save went, whatever else ends or fails meanwhile.
+#[test]
+fn without_a_window_a_save_is_told_from_media_that_cannot_be_read() {
+    let dir = common::scratch("mcp-broken");
+    let (config, folder) = (dir.join("config"), dir.join("in"));
+    std::fs::create_dir(&folder).unwrap();
+    let project = folder.join("p.splice");
+    // (Many, so that they are still being read when the save is over.)
+    let media: Vec<Value> = (0..600)
+        .map(|n| {
+            let file = folder.join(format!("{n}.mov"));
+            std::fs::write(&file, b"nothing").unwrap();
+            json!({ "id": format!("m{n}"), "name": "m", "src": file.display().to_string(), "type": "video", "duration": 4 })
+        })
+        .collect();
+    let of = json!({ "name": "p", "width": 64, "height": 36, "fps": 25, "media": media, "clips": [] });
+    std::fs::write(
+        &project,
+        splice_model::migrate::save_native(&splice_model::migrate::open_any(&of.to_string()).unwrap().project),
+    )
+    .unwrap();
+    let (mut c, input, output) = Client::new();
+    let open = Some(project.clone());
+    let t = std::thread::spawn(move || {
+        let startup = Startup { project: open, config_dir: Some(config), ..Startup::default() };
+        alone::run(startup, None, false, input, output)
+    });
+    let marked = || std::fs::read_to_string(&project).unwrap_or_default().contains("Kept");
+    c.call("add_marker", marker("Kept")).expect("made");
+    assert_eq!(c.call("save_project", json!({})), Ok(json!("Saved.")));
+    assert!(marked(), "saved when it says so");
+    // And a save that fails is told, also of a project without changes.
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::fs::write(&folder, b"in the way").unwrap();
+    assert!(c.call("save_project", json!({})).is_err());
+    drop(c);
+    t.join().unwrap().expect("a clean end");
+}
+
 /// What a window has saved meanwhile is not replaced; the program is told, and can save beside it.
 #[test]
 fn without_a_window_a_newer_save_is_not_replaced() {
@@ -830,6 +869,9 @@ fn without_a_window_a_newer_save_is_not_replaced() {
     window.editor.apply(splice_model::edit::ops::add_marker).expect("a second marker");
     window.save(None).expect("its own file");
     let theirs = std::fs::read(&project).unwrap();
+    // (Also with nothing of its own to save.)
+    let why = c.call("save_project", json!({})).expect_err("it holds another version");
+    assert!(why.contains("changed by another window"), "{why}");
     c.call("add_marker", marker("Two")).expect("made");
     for _ in 0..2 {
         let why = c.call("save_project", json!({})).expect_err("it would be lost");

@@ -571,11 +571,19 @@ fn the_writer_publishes_in_order_and_never_older_over_newer() {
 /// Two windows with one project open: `first` has saved a fifth picture track since the `second`
 /// opened it, and the second has two more of its own.
 fn two_windows(dir: &Path) -> (splice_app::app::SpliceApp, splice_app::app::SpliceApp, std::path::PathBuf) {
+    two_windows_by(dir, dir)
+}
+
+/// The second window opens the file in `dir` by the name it has in `seen`.
+fn two_windows_by(
+    dir: &Path,
+    seen: &Path,
+) -> (splice_app::app::SpliceApp, splice_app::app::SpliceApp, std::path::PathBuf) {
     let path = dir.join("p.splice");
     let mut first = common::app(dir);
     first.doc.save(Some(&path)).unwrap();
     let mut second = common::app(dir);
-    second.run(Command::Open(path.clone())).unwrap();
+    second.run(Command::Open(seen.join("p.splice"))).unwrap();
     first.run(Command::AddTrack(TrackKind::Video)).unwrap();
     first.run(Command::Save).unwrap();
     common::settle(&mut first);
@@ -670,6 +678,73 @@ fn a_file_that_is_gone_or_the_same_is_saved_without_a_question() {
     assert_eq!(video_tracks(&reopen(&path)), 7);
 }
 
+/// A file that is there and cannot be read may hold anybody's work.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_read_is_not_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = common::scratch("sv-unreadable");
+    let (real, link) = (dir.join("real"), dir.join("link"));
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    // (Opened by its own name, and through a linked folder.)
+    for opened in [&real, &link] {
+        let (_first, mut second, path) = two_windows_by(&real, opened);
+        let may = |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        may(0o000);
+        if std::fs::read(&path).is_ok() {
+            println!("everything can be read here (root): not tested");
+            return;
+        }
+        save(&mut second);
+        may(0o644);
+        assert_eq!(video_tracks(&reopen(&path)), 5, "the first window's work is still there");
+        let told = second.status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+        assert!(told.contains("cannot be read") && second.doc.dirty(), "{told}");
+    }
+}
+
+/// Saved under another name while the question is still open: it is answered, and an answer that comes
+/// late writes nothing.
+#[test]
+fn the_question_goes_with_a_save_elsewhere() {
+    use splice_app::dialogs::Dialog;
+    let dir = common::scratch("sv-answered");
+    let (_first, mut second, path) = two_windows(&dir);
+    let copy = dir.join("copy.splice");
+    save(&mut second);
+    let asked = second.changed_file.clone().expect("it asks");
+    second.dialog = Some(Dialog::Changed(Box::new(asked.clone())));
+    second.run(Command::SaveAs(copy.clone())).unwrap();
+    common::settle(&mut second);
+    assert!(second.changed_file.is_none() && second.dialog.is_none());
+    let before = std::fs::read(&copy).unwrap();
+    second.run(Command::AddTrack(TrackKind::Video)).unwrap();
+    assert!(second.replace_changed(asked).unwrap_err().contains("not this project's file any more"));
+    common::settle(&mut second);
+    assert_eq!((video_tracks(&reopen(&path)), std::fs::read(&copy).unwrap()), (5, before));
+}
+
+/// The file asked about is still the project's own when it is gone by then, also through a linked folder.
+#[cfg(unix)]
+#[test]
+fn a_file_that_went_away_while_it_was_asked_about_is_saved() {
+    use splice_app::dialogs::Then;
+    let dir = common::scratch("sv-gone-linked");
+    let (real, link) = (dir.join("real"), dir.join("link"));
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let (_first, mut second, path) = two_windows_by(&real, &link);
+    second.start_save(None, Some(Then::Quit)).unwrap();
+    common::settle(&mut second);
+    let asked = second.changed_file.take().expect("it asks");
+    std::fs::remove_file(&path).unwrap();
+    second.replace_changed(asked).unwrap();
+    common::settle(&mut second);
+    assert_eq!(video_tracks(&reopen(&path)), 6);
+    assert!(second.close_now, "and it goes on with quitting");
+}
+
 /// Under another name both versions are kept, and the new file is the document's own from then on.
 #[test]
 fn save_as_keeps_both_versions() {
@@ -735,6 +810,12 @@ fn a_project_open_in_another_window_is_named_when_it_opens() {
         .unwrap();
     assert!(!open(&mut second), "the first has gone on to another");
     assert!(open(&mut first));
+    // The one that came second is seen once it has saved, when the other has gone on.
+    let rate = splice_model::FrameRate::whole(25).unwrap();
+    second.run(Command::NewProject { name: "N".into(), width: 640, height: 360, rate }).unwrap();
+    first.run(Command::AddTrack(TrackKind::Video)).unwrap();
+    save(&mut first);
+    assert!(open(&mut second));
 }
 
 /// Leaving with a save that finds another version there: the project stays, the question is asked,
