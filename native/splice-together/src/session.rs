@@ -226,11 +226,9 @@ struct Door {
 impl Drop for Door {
     fn drop(&mut self) {
         self.shut.store(true, Ordering::Release);
-        // (Wakes the thread that waits for the next one, which then lets the port go.)
-        let here = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
-        if TcpStream::connect_timeout(&here, Duration::from_millis(500)).is_ok()
-            && let Some(t) = self.thread.take()
-        {
+        // (It lets the port go before this is over: the next door may want it.)
+        if let Some(t) = self.thread.take() {
+            t.thread().unpark();
             let _ = t.join();
         }
     }
@@ -238,18 +236,25 @@ impl Drop for Door {
 
 impl Door {
     fn open(port: u16, others: bool, key: &Arc<Key>, tx: &Sender<Event>) -> std::io::Result<Door> {
+        // (Windows gives a port to two when one of them listens on all addresses, and one only on this
+        // computer's own: who comes from here is then sent to the second, whoever they want.)
+        let here = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        if port != 0 && TcpStream::connect_timeout(&here, Duration::from_millis(100)).is_ok() {
+            return Err(std::io::ErrorKind::AddrInUse.into());
+        }
         let on = if others { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
         let door = TcpListener::bind((on, port))?;
+        // (Whether it is to be shut is looked at as well. A connection to wake it by may end elsewhere.)
+        door.set_nonblocking(true)?;
         let port = door.local_addr()?.port();
         let (shut, greeted) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
         let (closed, key, tx) = (shut.clone(), key.clone(), tx.clone());
         let thread = std::thread::Builder::new().name("splice-together".into()).spawn(move || {
-            for s in door.incoming() {
-                if closed.load(Ordering::Acquire) {
-                    return;
-                }
-                let Ok(s) = s else {
-                    std::thread::sleep(Duration::from_millis(50));
+            while !closed.load(Ordering::Acquire) {
+                // (On Windows a line is like the door that it came in by.)
+                let come = door.accept().and_then(|(s, _)| s.set_nonblocking(false).map(|()| s));
+                let Ok(s) = come else {
+                    std::thread::park_timeout(Duration::from_millis(50));
                     continue;
                 };
                 if greeted.fetch_add(1, Ordering::AcqRel) >= GREETED {
@@ -403,4 +408,39 @@ pub fn join(
     };
     let line = greeting.talk(FROM_HUB, told).map_err(|e| format!("The connection was lost: {e}."))?;
     Ok((Way { says: Says::Line(line), hears, too_much: Cell::default() }, welcome))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn door(port: u16, others: bool) -> std::io::Result<Door> {
+        Door::open(port, others, &Arc::new(Key::new().expect("a key")), &channel().0)
+    }
+
+    /// Also where the system would give it to both.
+    #[test]
+    fn a_port_that_somebody_else_has_is_left_to_them() {
+        for others in [false, true] {
+            let on = if others { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
+            let theirs = TcpListener::bind((on, 0)).expect("a port");
+            let port = theirs.local_addr().expect("an address").port();
+            assert!(door(port, others).is_err(), "{others}");
+        }
+    }
+
+    /// Who comes from this computer is sent to somebody else, who came to the same port later.
+    #[test]
+    fn a_door_is_shut_whoever_else_is_at_its_port() {
+        let door = door(0, true).expect("opened");
+        let port = door.port;
+        let theirs = TcpListener::bind((Ipv4Addr::LOCALHOST, port));
+        assert!(!cfg!(windows) || theirs.is_ok(), "Windows gives it to both");
+        let (tx, shut) = channel();
+        std::thread::spawn(move || {
+            drop(door);
+            let _ = tx.send(());
+        });
+        shut.recv_timeout(Duration::from_secs(10)).expect("shut");
+    }
 }

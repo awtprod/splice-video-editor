@@ -267,6 +267,8 @@ fn agents_leave_when_they_are_no_longer_let_in() {
 
 #[test]
 fn the_door_opens_to_others_and_who_is_in_stays() {
+    // (The port that everybody tries first: another test could take it while the door is opened anew.)
+    let _held = std::net::TcpListener::bind(("127.0.0.1", 24874));
     let (mut sharing, mut a) = host(&film(2));
     let mut ann = guest(&sharing.invitation(), "Ann", false).expect("in");
     let port = sharing.invitation().port;
