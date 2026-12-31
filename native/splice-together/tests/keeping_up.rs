@@ -425,3 +425,51 @@ fn who_was_cut_off_keeps_what_still_goes_on_it() {
     assert!(p.clip("c3").is_none() && p.clips.len() == 6);
     assert!(r.people[1].told.len() == 1 && r.people[1].told[0].contains("c1"), "{:?}", r.people[1].told);
 }
+
+/// All that was done without the line goes as one when it is back: of that too only what somebody else
+/// touches in that moment is lost, once or twice, before it is sent or on its way.
+#[test]
+fn who_comes_back_loses_no_more_than_what_others_touch_just_then() {
+    let flags = |n: u32| (n & 1 > 0, n & 2 > 0, n & 4 > 0, n & 8 > 0);
+    for (n, (sent, heard, again, late)) in (0..16).map(|n| (n, flags(n))) {
+        let mut r = two();
+        r.settle();
+        let steps: [fn(&mut Editor) -> bool; 4] =
+            [|e| volume(e, "c1", 0.5), |e| volume(e, "c2", 0.5), |e| title(e, 300), |e| delete(e, "c4", false)];
+        assert!(steps.iter().all(|step| step(&mut r.people[1].editor)));
+        r.cut(1, true, false);
+        if sent {
+            r.sends(1);
+        }
+        let touched: &[&str] = if again { &["c1", "c4"] } else { &["c1"] };
+        for clip in touched {
+            assert!(volume(&mut r.people[0].editor, clip, 0.9));
+            r.sends(0);
+            r.hub_hears(0);
+            while heard && r.hears(1) {}
+        }
+        if late {
+            r.sends(1);
+            // (The line is lost once more, with that on it or not.)
+            r.cut(1, true, false);
+        }
+        r.settle();
+        r.all_alike();
+        let p = r.hub.state();
+        let loud = |id: &str| p.clip(id).and_then(|c| c.volume);
+        assert_eq!((loud("c1"), loud("c2"), p.clips.len()), (Some(0.9), Some(0.5), 6 + touched.len() - 1), "{n}");
+        assert_eq!(loud("c4"), again.then_some(0.9), "{n}");
+        assert!((1..=touched.len()).contains(&r.people[1].told.len()), "{n}: {:?}", r.people[1].told);
+        // What is left is what can be undone.
+        let left = steps.len() - touched.len();
+        assert_eq!(r.people[1].editor.undo_depth(), left, "{n}");
+        for _ in 0..left {
+            assert!(r.people[1].editor.undo(), "{n}");
+            r.settle();
+        }
+        r.all_alike();
+        let mut theirs = editor(&film(6), "x");
+        assert!(touched.iter().all(|clip| volume(&mut theirs, clip, 0.9)));
+        assert!(alike(r.hub.state(), theirs.project()), "{n}");
+    }
+}

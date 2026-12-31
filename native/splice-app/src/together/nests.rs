@@ -39,12 +39,10 @@ impl Document {
         let mut rest = change.clone();
         for f in &mut self.nests {
             let inner = rest.take_nested(&f.media);
-            f.parent.absorb(&rest)?;
             // (So that what is written back when the nest is left holds what was done here alone.)
-            let around = f.parent.project().clone();
-            if let Some(with) = beneath(&around, f, &inner) {
-                f.parent.absorb(&Change::between(&around, &with))?;
-            }
+            let around = rest.on(f.parent.project())?;
+            let within = beneath(&around, f, &inner).map(|with| Change::between(&around, &with));
+            f.parent.absorb_all(&[&rest, &within.unwrap_or_default()])?;
             let entered = nested(f.parent.project(), f).and_then(|p| ValidProject::check(p).ok());
             f.entered = entered.unwrap_or_else(|| f.entered.clone());
             rest = inner;

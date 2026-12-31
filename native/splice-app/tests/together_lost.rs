@@ -20,6 +20,7 @@ use splice_app::dialogs::{Dialog, Then};
 use splice_app::document::{Document, find_recoveries, relative_to};
 use splice_app::keymap::Action;
 use splice_app::together::{Do, find};
+use splice_model::edit::project_ops::ClipLook;
 use splice_model::{ClipId, Time, ValidProject};
 use splice_together::session::share;
 use splice_together::words::{Ask, HOST, Tell};
@@ -430,6 +431,65 @@ fn what_was_removed_meanwhile_does_not_come_back_with_the_line() {
     until(&mut [&mut host, &mut guest], "being back", |a| !lost(a[1]));
     same(&mut [&mut host, &mut guest]);
     assert_eq!(root(&host).to_project(), as_it_is.to_project());
+}
+
+/// What the line's coming back has cost is no step to undo, also around a nest that was entered with
+/// the step after it still being typed, and where others were in the nest too.
+#[test]
+fn what_was_not_kept_is_no_step_around_an_open_nest() {
+    let dir = common::scratch("together-around");
+    let mut host = with_clips(&dir);
+    // (Titles, which have no sound that goes with them.)
+    let titles: Vec<ClipId> = (1..4)
+        .map(|n| {
+            host.new_title(Time::from_secs(10 * n)).expect("a title");
+            host.selection.iter().next().expect("it is selected").clone()
+        })
+        .collect();
+    host.selection = [clips(&host, "V1")[2].as_str().into()].into();
+    host.nest_selection("Inside").expect("a nest");
+    let nest = host.doc.project().media.iter().find(|m| m.nested_project.is_some()).unwrap().id.clone();
+    let opacity = |clip: &ClipId, v: f64| {
+        let look = ClipLook { opacity: Some(v), ..Default::default() };
+        Command::SetLook(clip.clone(), look)
+    };
+    host.prefs.together.name = "Host".into();
+    together(&mut host, Do::Share);
+    let (mut guest, wire) = joined_by_wire(&dir, &mut host);
+    let before = guest.doc.editor.undo_depth();
+
+    // What the host does does not get to the guest, who deletes two clips, of which the host has deleted one as
+    // well and changed the other, and types something into a third.
+    wire.deaf.store(true, Ordering::Release);
+    let done = count(&host);
+    host.run(Command::Delete { ids: titles[..1].to_vec(), ripple: false }).expect("deleted");
+    host.run(opacity(&titles[1], 70.0)).expect("the host's");
+    host.enter_nest(&nest).expect("into it");
+    split(&mut host, 0.5);
+    host.exit_nest().expect("out of it");
+    until(&mut [&mut host], "its counting", |a| count(a[0]) > done);
+    let done = count(&host);
+    guest.run(Command::Delete { ids: titles[..2].to_vec(), ripple: false }).expect("deleted");
+    // (That goes out by itself.)
+    guest.unseen_frame(&eframe::egui::Context::default(), false);
+    guest.doc.editor.typing(Some("opacity".into()));
+    guest.run(opacity(&titles[2], 20.0)).expect("typed");
+    guest.doc.editor.typing(None);
+    guest.enter_nest(&nest).expect("into it");
+    assert_eq!(guest.doc.nests[0].parent.undo_depth(), before + 2);
+    until(&mut [&mut host, &mut guest], "the third", |a| count(a[0]) > done);
+    wire.cut();
+    wire.deaf.store(false, Ordering::Release);
+    until(&mut [&mut host, &mut guest], "being noticed", |a| lost(a[1]));
+    until(&mut [&mut host, &mut guest], "being back", |a| !lost(a[1]));
+    same(&mut [&mut host, &mut guest]);
+    assert!(said(&guest).contains("not kept"), "{}", said(&guest));
+    assert_eq!(guest.doc.nests[0].parent.undo_depth(), before + 1);
+    guest.exit_nest().expect("out of it");
+    guest.run(Command::Action(Action::Undo)).expect("undo");
+    same(&mut [&mut host, &mut guest]);
+    let look = |c: &ClipId| root(&host).clip(c).map(|c| c.opacity);
+    assert_eq!([look(&titles[0]), look(&titles[1]), look(&titles[2])], [None, Some(Some(70.0)), Some(None)]);
 }
 
 /// The files a project names from its own folder.
