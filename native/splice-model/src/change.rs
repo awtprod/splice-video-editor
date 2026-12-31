@@ -898,6 +898,21 @@ impl Change {
         out
     }
 
+    /// Whether `next`, which comes after this, only sets the very same values once more: a number that is
+    /// drawn along, or a text that is typed. (Another marker, or another setting of the clip, is not that.)
+    pub fn sets_the_same(&self, next: &Change) -> bool {
+        fn nest(a: &MediaDiff, b: &MediaDiff) -> bool {
+            let nested = match (&a.nested, &b.nested) {
+                (Some(a), Some(b)) => a.sets_the_same(b),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            nested && same_values(&a.fields, &b.fields)
+        }
+        same_values(&self.fields, &next.fields)
+            && same_things(&self.media, &next.media, nest)
+            && same_things(&self.clips, &next.clips, same_value)
+    }
+
     /// Whether anybody gets a LUT by this that they did not have.
     fn brings_luts(&self) -> bool {
         let nests = self.media.changed.iter().filter_map(|(_, d)| d.nested.as_deref());
@@ -973,7 +988,7 @@ impl Change {
 
     /// `p` with as much of this done to it as nothing is in the way of (which need not be a project
     /// that can be), if that is anything.
-    pub(crate) fn part_on(&self, p: &Project) -> Option<Project> {
+    pub fn part_on(&self, p: &Project) -> Option<Project> {
         let next = Laying::lay(How::Free, self, p).0.ok()?;
         (!Change::between(p, &next).is_empty()).then_some(next)
     }
@@ -1106,6 +1121,33 @@ fn as_here(p: &mut Project) {
 fn nested_here(n: &mut Project) {
     as_here(n);
     n.duration = Some(n.timeline_end().max(n.frame_rate.frames(1)));
+}
+
+/// See [`Change::sets_the_same`].
+fn same_value(a: &Diff, b: &Diff) -> bool {
+    // (A list of things is no value: a keyframe more is something else than the one before.)
+    fn plain(v: &Value) -> bool {
+        v.as_array().map_or(!v.is_object(), |all| all.iter().all(plain))
+    }
+    match (a, b) {
+        (Diff::Set(_, a), Diff::Set(_, b)) => [a, b].into_iter().flatten().all(plain),
+        (Diff::Fields(a), Diff::Fields(b)) => same_values(a, b),
+        (Diff::Items(a), Diff::Items(b)) => same_things(a, b, same_value),
+        _ => false,
+    }
+}
+
+fn same_values(a: &Fields, b: &Fields) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|((name, a), (other, b))| name == other && same_value(a, b))
+}
+
+fn same_things<C>(a: &Items<C>, b: &Items<C>, same: fn(&C, &C) -> bool) -> bool {
+    let in_place = |i: &Items<C>| i.gone.is_empty() && i.added.is_empty() && i.order.is_none() && !i.none;
+    let mut both = a.changed.iter().zip(&b.changed);
+    in_place(a)
+        && in_place(b)
+        && a.changed.len() == b.changed.len()
+        && both.all(|(a, b)| a.0 == b.0 && same(&a.1, &b.1))
 }
 
 fn bring(luts: &mut Luts, l: &Arc<Lut>) {

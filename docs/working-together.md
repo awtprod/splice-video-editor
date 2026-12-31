@@ -34,7 +34,7 @@ You can work on alone after **Stop sharing**; the others keep a copy of the proj
 
 The project is saved where it is shared: in the window that shared it, in its file. **Save** in another window has it saved there. For a copy of your own, leave the project first: what is open stays open, and you can save it. The window that shares it also keeps it for recovery, as always.
 
-If the connection is lost, Splice tries for a minute to get back in, and you can go on working: what you did meanwhile is sent then, step by step. A step that is in the way of what somebody else has done is not kept, and all others are. If you save while it is lost, that makes a copy in a file of its own, which stays as it was when you are back in. After that minute, or if the project is not shared any more, what you have open is a copy of your own.
+If the connection is lost, Splice tries for a minute to get back in, and you can go on working: what you did meanwhile is sent then, step by step. A step that is in the way of what somebody else has done is not kept, nor is what you did on top of it; everything else is. If you save while it is lost, that makes a copy in a file of its own, which stays as it was when you are back in. After that minute, or if the project is not shared any more, what you have open is a copy of your own.
 
 If you open another project while something you did has not reached the shared one, you leave the shared one with a copy of your own, and Splice asks whether to save that.
 

@@ -3,12 +3,12 @@
 //!
 //! The project that is open is always what the hub has with one's own latest steps laid on top.
 //! Each step is sent by itself, without waiting for the word on the last: if one is in somebody's
-//! way, only that one goes, and what rests on it. While the line is lost the steps wait, and each is
-//! still one when it is back.
+//! way, only that one goes, and what rests on it. While the line is lost the steps wait, and go like
+//! that when it is back.
 
 use std::collections::VecDeque;
 
-use splice_model::change::{Change, Clash, Does, Thing, Why};
+use splice_model::change::{Change, Clash, Why};
 use splice_model::schema::Project;
 use splice_model::{Code, ModelError, ValidProject};
 
@@ -25,9 +25,20 @@ struct Step {
     n: Option<u64>,
     change: Box<Change>,
     said: String,
+    /// The hub's project with those before it, if that is known.
+    before: Option<ValidProject>,
     /// Something came in that is in its way: it is not in the open project any more, and the user
     /// has been told. (The hub is about to say the same.)
     out: bool,
+}
+
+impl Step {
+    /// What takes it back, right after it was done.
+    fn back(&self) -> Option<Change> {
+        let was = self.before.as_ref()?;
+        let now = self.change.on(was).ok()?;
+        Some(Change::between(&now, was))
+    }
 }
 
 pub struct Seat {
@@ -38,8 +49,6 @@ pub struct Seat {
     steps: VecDeque<Step>,
     /// The hub's project with those steps.
     seen: ValidProject,
-    /// The same without the last of them, if that is known.
-    before: Option<ValidProject>,
     /// How many have been sent.
     n: u64,
     /// The whole project has been asked for: what comes before it is about nothing.
@@ -96,7 +105,7 @@ impl Seat {
     /// `project`: as the hub has it, and as it is open here.
     pub fn new(me: Who, project: ValidProject) -> Seat {
         let seen = project.clone();
-        Seat { me, settled: project, steps: VecDeque::new(), seen, before: None, n: 0, astray: false }
+        Seat { me, settled: project, steps: VecDeque::new(), seen, n: 0, astray: false }
     }
 
     /// What the hub has, as far as it is known here.
@@ -120,21 +129,24 @@ impl Seat {
         if ValidProject::ptr_eq(&self.seen, root) || self.steps.len() >= STEPS {
             return;
         }
-        let mut change = Box::new(Change::between(&self.seen, root));
-        // (The same with other things in it is this one from now on, and not looked at again.)
-        let mut before = std::mem::replace(&mut self.seen, root.clone());
+        let mut change = Change::between(&self.seen, root);
+        let mut before = self.seen.clone();
         let mut said = said.to_owned();
-        // (A number that is drawn along is set again and again: as long as it waits, that is one step.)
-        let goes_on = |s: &Step| s.n.is_none() && about(&s.change) == about(&change);
-        if self.before.is_some() && self.steps.back().is_some_and(goes_on) {
-            before = self.before.take().unwrap_or(before);
-            *change = Change::between(&before, root);
-            let last = self.steps.pop_back().map(|s| s.said).unwrap_or_default();
-            said = if said.is_empty() { last } else { said };
+        // What takes back the last step that waits is none, and neither is it; and a number that is drawn
+        // along is set again and again, which is one step.
+        if let Some(Step { n: None, change: last, said: name, before: Some(was), .. }) = self.steps.back() {
+            let both = Change::between(was, root);
+            if both.is_empty() || last.sets_the_same(&change) {
+                (change, before) = (both, was.clone());
+                said = if said.is_empty() { name.clone() } else { said };
+                self.steps.pop_back();
+            }
         }
+        // (The same with other things in it is this one from now on, and not looked at again.)
+        self.seen = root.clone();
         if !change.is_empty() {
-            self.before = Some(before);
-            self.steps.push_back(Step { n: None, change, said, out: false });
+            let change = Box::new(change);
+            self.steps.push_back(Step { n: None, change, said, before: Some(before), out: false });
         }
     }
 
@@ -155,25 +167,23 @@ impl Seat {
     }
 
     /// Lays one's own steps onto what the hub has now, and what was done in `root`, the project that is
-    /// open, since the last of them. `had`: what the hub had of `root`. `refused`: why it did not take
-    /// a step that was there until now.
-    fn catch_up(&mut self, had: ValidProject, refused: Option<String>, root: &ValidProject) -> Moved {
+    /// open, since the last of them. `refused`: a step that the hub did not take, and why.
+    fn catch_up(&mut self, refused: Option<(Step, String)>, root: &ValidProject) -> Moved {
         let since = Change::between(&self.seen, root);
-        let mut lost: Vec<String> = refused.into_iter().collect();
-        let mut kept: Vec<usize> = Vec::new();
-        self.seen = self.settled.clone();
+        let was = std::mem::replace(&mut self.seen, self.settled.clone());
+        // Why each that is lost now is, and what takes it back.
+        let mut lost: Vec<(String, Option<Change>)> = Vec::new();
+        lost.extend(refused.map(|(s, why)| (why, s.back())));
         for mut s in std::mem::take(&mut self.steps) {
-            let was_out = s.out;
             match s.change.on(&self.seen) {
                 Ok(next) => {
-                    self.before = Some(std::mem::replace(&mut self.seen, next));
+                    s.before = Some(std::mem::replace(&mut self.seen, next));
                     s.out = false;
-                    // (What comes back was not open.)
-                    kept.extend((!was_out).then_some(self.steps.len()));
                 }
                 Err(clash) => {
-                    s.out = true;
-                    lost.extend((!was_out).then(|| in_the_way(&clash, &self.seen)));
+                    if !std::mem::replace(&mut s.out, true) {
+                        lost.push((in_the_way(&clash, &self.seen), s.back()));
+                    }
                     // (The hub need not hear of it then.)
                     if s.n.is_none() {
                         continue;
@@ -183,19 +193,16 @@ impl Seat {
             self.steps.push_back(s);
         }
         // What was done since then goes on top. (Not a part of it: half a gesture is nobody's.)
-        let (next, since) = match since.on(&self.seen) {
-            Ok(next) => (next, Some(&since)),
-            Err(clash) => {
-                lost.push(in_the_way(&clash, &self.seen));
-                (self.seen.clone(), None)
-            }
-        };
+        let next = since.on(&self.seen).unwrap_or_else(|clash| {
+            lost.push((in_the_way(&clash, &self.seen), Some(Change::between(root, &was))));
+            self.seen.clone()
+        });
         let more = if lost.len() > 1 { format!(" ({} more like it)", lost.len() - 1) } else { String::new() };
-        let lost = lost.first().map(|why| {
-            // What the hub had, with what was open here and stays. (With something that was taken
-            // nothing is lost: it goes on what it went on before.)
-            let kept = kept.iter().map(|i| &*self.steps[*i].change).chain(since);
-            let without = kept.fold(had, |p, c| c.as_far_as_free(&p).0);
+        let lost = lost.first().map(|(why, _)| {
+            // What was open here without that, the latest taken back first. It need not go together: what
+            // stays may be where one of them had made room.
+            let backs = lost.iter().rev().filter_map(|(_, back)| back.as_ref());
+            let without = backs.fold(root.to_project(), |p, back| back.part_on(&p).unwrap_or(p));
             Lost { why: format!("{why}{more}"), back: Change::between(root, &without) }
         });
         Moved { change: Change::between(root, &next), lost }
@@ -206,33 +213,30 @@ impl Seat {
         if self.astray {
             return Ok(Moved::default());
         }
-        let had = self.settled.clone();
         let refused = match tell {
             Tell::Changed { change, .. } => {
                 self.settled = change.on(&self.settled).map_err(|c| self.astray(&c))?;
                 None
             }
             Tell::Taken { n, .. } | Tell::Refused { n, .. } => {
-                let Some(s) = self.steps.front().filter(|s| s.n == Some(*n)) else {
+                let first = self.steps.front().is_some_and(|s| s.n == Some(*n));
+                let Some(s) = first.then(|| self.steps.pop_front()).flatten() else {
                     return Err(self.astray(&"its number"));
                 };
-                if matches!(tell, Tell::Taken { .. }) {
-                    match s.change.on(&self.settled) {
-                        Ok(next) => self.settled = next,
-                        Err(clash) => return Err(self.astray(&clash)),
-                    }
-                }
-                let out = s.out;
-                self.steps.pop_front();
                 match tell {
-                    Tell::Refused { why, .. } if !out => Some(why.clone()),
-                    // (What is open is what it was: that was in it, or the user has been told that it is not.)
-                    _ => return Ok(Moved::default()),
+                    Tell::Refused { why, .. } if !s.out => Some((s, why.clone())),
+                    // (Of that the user has been told.)
+                    Tell::Refused { .. } => return Ok(Moved::default()),
+                    // (What is open is what it was, with this in what the hub has.)
+                    _ => {
+                        self.settled = s.change.on(&self.settled).map_err(|c| self.astray(&c))?;
+                        return Ok(Moved::default());
+                    }
                 }
             }
             _ => return Ok(Moved::default()),
         };
-        Ok(self.catch_up(had, refused, root))
+        Ok(self.catch_up(refused, root))
     }
 
     fn astray(&mut self, why: &dyn std::fmt::Display) -> Astray {
@@ -246,34 +250,24 @@ impl Seat {
         self.astray(&"the open project is another one");
         // (What others did is not in it, and that is no step.)
         self.seen = root.clone();
+        self.steps.iter_mut().for_each(|s| s.before = None);
     }
 
     /// The whole project as the hub has it now ([`Tell::Welcome`]), also after the line was lost.
     /// Of one's own steps that it did not get, those that go on it stay.
     pub fn again(&mut self, w: &Welcome, root: &ValidProject) -> Result<Moved, ModelError> {
         self.note(root, "");
-        let now = w.project.clone().open()?;
+        self.settled = w.project.clone().open()?;
         // (What it did get, though the word of it has not come here, is in it as far as nobody has
         // changed or removed it since.)
-        let mut had = std::mem::replace(&mut self.settled, now);
         self.steps.retain_mut(|s| {
             let taken = s.n.take().is_some_and(|n| w.taken.contains(&n));
-            if taken {
-                had = s.change.as_far_as_free(&had).0;
-            }
             !taken && !s.out
         });
         (self.me, self.astray) = (w.you, false);
-        let moved = self.catch_up(had, None, root);
+        let moved = self.catch_up(None, root);
         // (Or the open project could not take it in.)
         moved.change.on(root).map_err(|c| ModelError::new(Code::Refused, c.to_string()))?;
         Ok(moved)
     }
-}
-
-/// What a change is about: the same for two that only set other values.
-fn about(change: &Change) -> Vec<(Vec<&str>, Thing<'_>, Does<'_>)> {
-    let mut all = Vec::new();
-    change.each(&mut |nests, thing, does| all.push((nests.to_vec(), thing, does)));
-    all
 }

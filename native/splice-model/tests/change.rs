@@ -1,6 +1,8 @@
 //! Several people in one project (`splice_model::change`, `Editor::absorb`): what each does is laid
 //! onto what the others did, in full or not at all, and undo takes back only one's own.
 
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 use splice_model::change::{Change, Why};
 use splice_model::edit::ops::{self, ClipPatch, Move};
@@ -315,6 +317,65 @@ fn work_in_a_nested_sequence_goes_together_with_work_around_it() {
     let around = change.on(&p).unwrap();
     assert_eq!((around.clip("c").unwrap().volume, inside(&around)), (Some(0.25), inside(&p)));
     assert!(!change.ends_nest(&media));
+}
+
+/// Only the very same values count as set once more, not something else of the same kind: also in a nest.
+#[test]
+fn a_number_that_is_drawn_along_is_told_from_others() {
+    let p = base();
+    let step = |e: &mut Editor, edit: &dyn Fn(&mut Editor)| {
+        let was = e.project().clone();
+        edit(e);
+        Change::between(&was, e.project())
+    };
+    type Edit<'e> = &'e dyn Fn(&mut Editor);
+    let edits: [(&str, Edit, bool); 6] = [
+        ("the same", &|e| change(e, "a", volume(0.6)), true),
+        ("another setting", &|e| opacity(e, "a", 50.0), false),
+        ("another clip", &|e| change(e, "b", volume(0.6)), false),
+        (
+            "another clip away too",
+            &|e| {
+                change(e, "a", volume(0.6));
+                delete(e, "b", false);
+            },
+            false,
+        ),
+        ("the clip away", &|e| delete(e, "a", false), false),
+        ("more than that", &|e| change(e, "a", ClipPatch { speed: Some(2.0), ..volume(0.6) }), false),
+    ];
+    let within = |c: &Change, was: &ValidProject| {
+        // (What `c` does, done in a nest.)
+        let mut item = (*was.media[0]).clone();
+        (item.id, item.src, item.nested_project) = ("n".into(), String::new(), Some(Box::new(was.to_project())));
+        let around = Project { media: vec![Arc::new(item)], clips: Default::default(), ..was.to_project() };
+        let mut next = around.clone();
+        Arc::make_mut(&mut next.media[0]).nested_project = Some(Box::new(c.on(was).unwrap().to_project()));
+        Change::between(&around, &next)
+    };
+    for (what, edit, same) in edits {
+        let mut e = session(&p, "x");
+        let first = step(&mut e, &|e| change(e, "a", volume(0.5)));
+        let after = e.project().clone();
+        let next = step(&mut e, edit);
+        assert_eq!(first.sets_the_same(&next), same, "{what}");
+        assert_eq!(within(&first, &p).sets_the_same(&within(&next, &after)), same, "{what} in a nest");
+        assert!(!first.sets_the_same(&within(&next, &after)) && !first.sets_the_same(&Change::default()));
+    }
+    // Of a list without names a number is set again, but one thing more in it is another step.
+    for (lists, same) in
+        [([json!([1]), json!([2])], true), ([json!([{"at": 1}]), json!([{"at": 1}, {"at": 2}])], false)]
+    {
+        let mut e = session(&p, "x");
+        let [first, next] = lists.map(|list| {
+            step(&mut e, &|e| {
+                let mut next = e.project().to_project();
+                next.extra.insert("shots".into(), list.clone());
+                assert!(e.apply(|_, _, _| Ok(Some(ValidProject::check(next).unwrap()))).unwrap());
+            })
+        });
+        assert_eq!(first.sets_the_same(&next), same);
+    }
 }
 
 /// New clips and new orders come out as they were made.

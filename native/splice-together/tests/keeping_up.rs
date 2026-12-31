@@ -7,8 +7,10 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use common::{Dice, alike, anything, delete, editor, film, film_and_camera, opacity, put, title, volume};
-use splice_model::ValidProject;
+use serde_json::json;
+use splice_model::edit::captions::{self, CaptionPatch};
 use splice_model::edit::session::Editor;
+use splice_model::{Time, ValidProject};
 use splice_together::hub::{Hub, Say, To};
 use splice_together::seat::Seat;
 use splice_together::words::{Ask, HOST, Tell, Who};
@@ -622,8 +624,126 @@ fn what_a_window_did_not_take_in_stays() {
     assert!(!p.seat.take(&p.to.pop_front().expect("told"), &root).expect("followed").change.is_empty());
     p.seat.lose(&root);
     p.from.push_back(Ask::Again);
+    // (Also where the step that waits goes on.)
+    r.does(1, |e| volume(e, "c1", 0.6));
     r.settle();
     r.all_alike();
     let loud = |id: &str| r.hub.state().clip(id).and_then(|c| c.volume);
-    assert_eq!((loud("c1"), loud("c2")), (Some(0.5), Some(0.9)));
+    assert_eq!((loud("c1"), loud("c2")), (Some(0.6), Some(0.9)));
+}
+
+/// Different things of one list, and different settings of one clip, are steps of their own: only the one
+/// that somebody else touched is lost.
+#[test]
+fn different_things_in_a_row_are_not_one_step() {
+    let text = |e: &mut Editor, id: &str, t: &str| {
+        let patch = CaptionPatch { text: Some(t.into()), ..Default::default() };
+        e.apply(|p, ctx, _| captions::update_caption(p, id, &patch, ctx)).unwrap()
+    };
+    let colour = |e: &mut Editor, brightness: f64, contrast: f64| {
+        let mut next = e.project().to_project();
+        next.clips.make_mut(1).color =
+            serde_json::from_value(json!({"brightness": brightness, "contrast": contrast})).unwrap();
+        let next = ValidProject::check(next).unwrap();
+        e.apply(|_, _, _| Ok(Some(next))).unwrap()
+    };
+    let mut made = editor(&film(6), "id-");
+    for i in 0..4 {
+        let at = Time::from_secs(5 * i);
+        assert!(made.apply(|p, ctx, _| captions::add_caption(p, format!("k{i}"), at, ctx)).unwrap());
+    }
+    assert!(colour(&mut made, 100.0, 100.0));
+    let mut r = Room::new(made.project(), 1);
+    (0..4).for_each(|i| r.does(1, |e| text(e, &format!("k{i}"), "mine")));
+    r.does(1, |e| colour(e, 120.0, 100.0));
+    r.does(1, |e| colour(e, 120.0, 130.0));
+    assert!(text(&mut r.people[0].editor, "k2", "theirs") && colour(&mut r.people[0].editor, 100.0, 60.0));
+    r.sends(0);
+    r.hub_hears(0);
+    r.cut(1, true, false);
+    r.settle();
+    r.all_alike();
+    let p = r.hub.state();
+    let said: Vec<_> = p.captions.iter().flatten().map(|c| c.text.as_str()).collect();
+    assert_eq!(said, ["mine", "mine", "theirs", "mine"]);
+    let c = serde_json::to_value(&p.clip("c1").unwrap().color).unwrap();
+    assert_eq!((&c["brightness"], &c["contrast"]), (&json!(120.0), &json!(60.0)));
+    let told = &r.people[1].told;
+    assert!(told.len() == 1 && told[0].contains("(1 more like it)"), "{told:?}");
+    assert_eq!(r.people[1].editor.undo_depth(), 4);
+}
+
+/// What was done and taken back without the line is nothing, whatever somebody else does there.
+#[test]
+fn what_was_taken_back_is_not_told_as_lost() {
+    let mut r = two();
+    r.does(1, |e| delete(e, "c3", false));
+    r.does(1, |e| volume(e, "c1", 0.5));
+    r.does(1, Editor::undo);
+    r.does(1, Editor::undo);
+    assert!(volume(&mut r.people[0].editor, "c3", 0.9));
+    r.sends(0);
+    r.hub_hears(0);
+    r.cut(1, true, false);
+    r.settle();
+    r.all_alike();
+    assert_eq!(r.hub.state().clip("c3").and_then(|c| c.volume), Some(0.9));
+    assert!(r.people[1].told.is_empty(), "{:?}", r.people[1].told);
+}
+
+/// Of two steps that build on each other neither stays, and neither is left to undo.
+#[test]
+fn a_lost_step_goes_with_what_was_done_on_top_of_it() {
+    let mut r = two();
+    r.does(1, |e| volume(e, "c1", 0.5));
+    r.does(1, |e| delete(e, "c1", false));
+    assert!(volume(&mut r.people[0].editor, "c1", 0.9));
+    r.sends(0);
+    r.hub_hears(0);
+    r.cut(1, true, false);
+    r.settle();
+    r.all_alike();
+    assert_eq!(r.hub.state().clip("c1").and_then(|c| c.volume), Some(0.9));
+    let p = &r.people[1];
+    assert!(p.told.len() == 1 && p.told[0].contains("(1 more like it)"), "{:?}", p.told);
+    assert_eq!(p.editor.undo_depth(), 0);
+}
+
+/// A step for which a lost one had made room, and somebody else has too, stays and can be undone.
+#[test]
+fn what_stays_in_the_place_of_something_lost_can_be_undone() {
+    let mut r = two();
+    r.does(1, |e| delete(e, "c5", false));
+    r.does(1, |e| put(e, "c4", 50, 1));
+    assert!(put(&mut r.people[0].editor, "c5", 300, 2));
+    r.sends(0);
+    r.hub_hears(0);
+    r.cut(1, true, false);
+    r.settle();
+    r.all_alike();
+    let at = |r: &Room| r.hub.state().clip("c4").map(|c| c.start);
+    assert_eq!((at(&r), r.people[1].editor.undo_depth()), (Some(Time::from_secs(50)), 1));
+    assert!(r.people[1].editor.undo());
+    r.settle();
+    assert_eq!(at(&r), Some(Time::from_secs(40)));
+    // Also where what was lost made what the others are in: here the first number in the mixer.
+    let gain = |e: &mut Editor, track: &str, gain: f64| {
+        let mut next = serde_json::to_value(e.project().to_project()).unwrap();
+        next["trackMix"][track] = json!({ "gain": gain });
+        let next = ValidProject::check(serde_json::from_value(next).unwrap()).unwrap();
+        e.apply(|_, _, _| Ok(Some(next))).unwrap()
+    };
+    let mut r = two();
+    ["1", "2", "3"].iter().for_each(|track| r.does(1, |e| gain(e, track, 50.0)));
+    assert!(gain(&mut r.people[0].editor, "4", 80.0));
+    r.sends(0);
+    r.hub_hears(0);
+    r.cut(1, true, false);
+    r.settle();
+    assert_eq!(r.hub.state().track_mix.as_ref().unwrap().len(), 3);
+    while r.people[1].editor.undo() {
+        r.settle();
+    }
+    r.all_alike();
+    assert_eq!(r.hub.state().track_mix.as_ref().unwrap().len(), 1);
 }
