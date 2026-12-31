@@ -13,6 +13,7 @@
 //!
 //! The reference application has none and leaves the field alone.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -24,7 +25,7 @@ use crate::ids::ClipId;
 use crate::js::{self, array, finite, get, has, plain_object, string};
 use crate::schema::{Clip, ClipKind, Extra, Project};
 use crate::time::Time;
-use crate::track::{Target, Track};
+use crate::track::{Target, Track, footage};
 
 /// What a clip or a mask goes along with.
 #[skip_serializing_none]
@@ -248,11 +249,18 @@ struct Left<'a> {
     leads: Vec<Option<usize>>,
     /// Their pieces of a thing on a clip that is gone, each with the mask that has the track.
     pieces: HashMap<(ClipId, Target), Vec<(usize, Target)>>,
+    /// The file that each of them shows, once it has been looked up.
+    files: Vec<OnceCell<Option<String>>>,
 }
 
 impl<'a> Left<'a> {
     fn new(clips: &'a [Arc<Clip>]) -> Left<'a> {
-        Left { clips, leads: vec![None; clips.len()], pieces: HashMap::new() }
+        Left {
+            clips,
+            leads: vec![None; clips.len()],
+            pieces: HashMap::new(),
+            files: vec![Default::default(); clips.len()],
+        }
     }
 
     /// Another piece of clip `was` of `p`, which is gone, for what `f` says of clip `i`: one (of `now`)
@@ -265,10 +273,12 @@ impl<'a> Left<'a> {
         now: &Project,
         i: usize,
     ) -> Option<(ClipId, Target)> {
-        let (clips, leads, target) = (self.clips, &self.leads, f.target());
+        let (clips, leads, target, files) = (self.clips, &self.leads, f.target(), &self.files);
         let pieces = self.pieces.entry((was.id.clone(), target)).or_insert_with(|| {
             let others = clips.iter().enumerate().filter(|(_, c)| c.id != was.id);
-            others.filter_map(|(k, c)| Some((k, piece((p, was), target, (now, c))?))).collect()
+            let file = footage(p, was);
+            let same_file = |k: usize| file.is_some() && *files[k].get_or_init(|| footage(now, &clips[k])) == file;
+            others.filter_map(|(k, c)| Some((k, piece_if(was, target, c, || same_file(k))?))).collect()
         });
         let own = &clips[i];
         let together = |c: &Clip| c.end().min(own.end()) - c.start.max(own.start);
@@ -309,13 +319,15 @@ fn leads_to(leads: &[Option<usize>], k: usize, to: usize, known: &mut [Option<bo
 /// whose track is on the thing that `target` of `was` is on. It shows the same file too: another
 /// camera of a multicam clip is no piece, a clip that was let go of its subclip is one.
 pub fn piece((p, was): (&Project, &Clip), target: Target, (now, c): (&Project, &Clip)) -> Option<Target> {
+    piece_if(was, target, c, || footage(p, was).is_some_and(|f| footage(now, c) == Some(f)))
+}
+
+/// The same, where it is known otherwise whether both show `one_file`.
+fn piece_if(was: &Clip, target: Target, c: &Clip, one_file: impl FnOnce() -> bool) -> Option<Target> {
     let thing = target.of(was)?.track.as_ref()?;
     let same = |t: &Target| t.of(c).and_then(|m| m.track.as_ref()).is_some_and(|t| t.same_thing(thing));
     let found = Some(target).filter(same).or_else(|| tracked(c).into_iter().find(same))?;
-    let file = |p, c: &Clip| crate::track::footage(p, c);
-    (was.media_id == c.media_id && was.multicam_angle == c.multicam_angle
-        || file(p, was).is_some_and(|f| file(now, c) == Some(f)))
-    .then_some(found)
+    (was.media_id == c.media_id && was.multicam_angle == c.multicam_angle || one_file()).then_some(found)
 }
 
 /// Before `clips` of `p` are copied: what follows a clip that is not among them, while another piece

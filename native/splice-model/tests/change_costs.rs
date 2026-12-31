@@ -114,6 +114,52 @@ fn what_many_follow_goes_quickly() {
     assert!(followed < 5.0 * other, "{followed} s, and {other} s for one that nothing follows");
 }
 
+/// When many clips go at once that others follow, the file of each piece that is left is looked up once: the
+/// way to it can be long.
+#[test]
+fn the_files_of_what_is_left_are_looked_up_once() {
+    const GONE: i64 = 100;
+    let one = [Sample { time: 0, at: [0.1, 0.5], scale: 1.0, rotation: 0.0 }];
+    let track = json!({"file": "x", "runs": [{"anchor": [0.5, 0.5], "path": Samples::new(&one).unwrap()}]});
+    let item = |id: String| json!({"id": id, "name": "Film", "src": "/f.mov", "type": "video", "duration": 9_000});
+    // Subclips of subclips behind many other items, and another one of the same film.
+    let mut media = vec![item("m".into())];
+    media.extend((0..500).map(|i| item(format!("other{i}"))));
+    for i in 0..15 {
+        let mut part = item(format!("s{i}"));
+        part["parentMediaId"] = json!(if i == 0 { "m".into() } else { format!("s{}", i - 1) });
+        media.push(part);
+    }
+    let mut part = item("g".into());
+    part["parentMediaId"] = json!("s13");
+    media.push(part);
+    let film = |id: String, of: &str, lane: i64, start: i64, duration: i64| {
+        json!({"id": id, "mediaId": of, "type": "video", "track": lane, "start": start, "duration": duration, "in": 0,
+            "effects": {"masks": [{"shape": "ellipse", "track": track}]}})
+    };
+    let mut clips = Vec::new();
+    for i in 0..GONE {
+        clips.push(film(format!("followed{i}"), "g", 1, i, 1));
+        clips.push(film(format!("alone{i}"), "g", 2, 1_000 + i, 1));
+        clips.push(json!({"id": format!("t{i}"), "type": "title", "title": "Here", "track": 3, "start": i,
+            "duration": 1, "in": 0,
+            "follow": {"clip": format!("followed{i}"), "mask": 0, "home": [0.4, 0.5, 0.2, 0.0]}}));
+    }
+    clips.extend((0..200).map(|i| film(format!("left{i}"), "s14", 4 + i % 40, i / 40 * 20, 20)));
+    let v = json!({"name": "P", "width": 1920, "height": 1080, "fps": 25, "clips": clips, "media": media,
+        "trackCounts": {"video": 44, "audio": 1}});
+    let p = import_reference(&v, ImportOptions::default()).and_then(|i| i.valid()).expect("valid");
+    let ctx = Ctx { time: Time::ZERO, selected: None, linking: false, block: None };
+    let without = |which: &str| {
+        let ids: Vec<_> = (0..GONE).map(|i| format!("{which}{i}").into()).collect();
+        ops::delete_clips(&p, &ids, false, ctx, &mut Ids::counter("z")).unwrap().unwrap()
+    };
+    let on = follow::get_of(without("followed").clip("t0").unwrap(), None).map(|f| f.clip.to_string());
+    assert!(on.as_ref().is_some_and(|on| on.starts_with("left")), "{on:?}");
+    let (followed, alone) = (took(|| drop(without("followed"))), took(|| drop(without("alone"))));
+    assert!(followed < 20.0 * alone, "{followed} s, and {alone} s for ones that nothing follows");
+}
+
 /// Something that was put onto all clips, off again and on again is looked for in the steps before that
 /// without every clip being written out for each of those.
 #[test]
