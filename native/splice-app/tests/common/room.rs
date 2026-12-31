@@ -204,3 +204,24 @@ pub fn unheard(guest: &mut SpliceApp, work: impl FnOnce(&mut SpliceApp)) {
     work(guest);
     until(&mut [guest], "the word that it counts", |a| count(a[0]) > before);
 }
+
+/// Opens a project with a nested sequence that can be brought to where it does not write back
+/// ([`get_stuck`]).
+pub fn open_what_can_get_stuck(app: &mut SpliceApp, dir: &Path) {
+    let film = dir.join("collision.splice");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/sequence-id-collision.splice"), &film).unwrap();
+    app.run(Command::Open(film)).expect("opened");
+}
+
+/// Goes into that sequence and does what cannot be written back into the project.
+pub fn get_stuck(app: &mut SpliceApp) {
+    app.run(Command::EnterNest("id-3".to_string().into())).expect("inside");
+    let ancestor = app.doc.nests[0].parent.project().media[0].clone();
+    app.edit(|p, ctx, _| {
+        let mut next = p.to_project();
+        next.media.push(ancestor.clone());
+        splice_model::edit::commit(p, next, ctx)
+    })
+    .expect("done");
+    assert!(app.doc.root_project().is_err(), "it writes back");
+}

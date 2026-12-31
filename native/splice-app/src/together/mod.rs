@@ -153,6 +153,8 @@ struct Host {
     /// of unsaved work: there was none, or the user has said so.
     came: u64,
     settled: u64,
+    /// The same when the user was asked about unsaved work last.
+    asked: u64,
 }
 
 #[derive(Default)]
@@ -341,7 +343,7 @@ impl SpliceApp {
         posted.write(&sharing.invitation().here());
         let mut at = Shared::new(way, seat);
         at.members = vec![Member { id: HOST, name: self.together_name(), agent: false, place: Place::default() }];
-        at.host = Some(Host { sharing, posted, file, save_next: None, holds: false, came: 0, settled: 0 });
+        at.host = Some(Host { sharing, posted, file, save_next: None, holds: false, came: 0, settled: 0, asked: 0 });
         self.together.at = Some(Box::new(at));
         self.notify("This project is shared now: others on this computer can join it.");
         Ok(())
@@ -477,17 +479,20 @@ impl SpliceApp {
         self.together.at.as_deref_mut()?.host.as_mut()
     }
 
+    /// Whether `then` only asks what is to be opened: the open project stays until that is chosen.
+    fn chooses(then: &Then) -> bool {
+        match then {
+            Then::OpenDialog | Then::NewProject => true,
+            Then::Open(p) => crate::interchange::OpenAs::for_path(p) == crate::interchange::OpenAs::Foreign,
+            _ => false,
+        }
+    }
+
     /// The open project is about to be given up for `then`: if it is shared here, what the others
     /// have done comes in now, and what they do from now on waits, uncounted, until it is known
     /// whether it really goes. (It may not: the other project may not open.)
     pub(crate) fn together_waits(&mut self, then: &Then) {
-        let chooses = match then {
-            // (These only ask what is to be opened.)
-            Then::OpenDialog | Then::NewProject => true,
-            Then::Open(p) => crate::interchange::OpenAs::for_path(p) == crate::interchange::OpenAs::Foreign,
-            _ => false,
-        };
-        if chooses || self.as_host().is_none_or(|h| h.holds) {
+        if Self::chooses(then) || self.holds_others() || !self.shares() {
             return;
         }
         if let Err(why) = self.voice_lets_go().and_then(|()| self.doc.root_project().map(drop)) {
@@ -499,6 +504,11 @@ impl SpliceApp {
         at.way.say(Ask::Hold(true));
         at.host.iter_mut().for_each(|h| h.holds = true);
         self.hear_out();
+    }
+
+    /// Whether the others wait to hear whether the project that is shared here stays.
+    pub(crate) fn holds_others(&self) -> bool {
+        self.together.at.as_ref().and_then(|at| at.host.as_ref()).is_some_and(|h| h.holds)
     }
 
     /// The project stays: what the others have done meanwhile counts, and they go on.
@@ -523,9 +533,44 @@ impl SpliceApp {
         self.doc.dirty() && self.as_host().is_some_and(|h| h.came > h.settled)
     }
 
+    /// How often others have changed something that is not saved since the user was asked about that.
+    pub(crate) fn others_since_asked(&self) -> u64 {
+        if !self.doc.dirty() {
+            return 0;
+        }
+        self.together.at.as_ref().and_then(|at| at.host.as_ref()).map_or(0, |h| h.came - h.asked)
+    }
+
+    /// The user is asked now whether unsaved work may go.
+    pub(crate) fn together_asks(&mut self) {
+        self.as_host().into_iter().for_each(|h| h.asked = h.came);
+    }
+
+    /// In somebody else's project that is given up for `then`: whether what was done here last did not
+    /// get there, also not in a moment more. Then it is left, and what is open is a copy of the user's
+    /// own, which they are to be asked about. (Whoever quits finds it again at the next start.)
+    pub(crate) fn work_stays_behind(&mut self, then: &Then) -> bool {
+        if !self.doc.is_shared() || *then == Then::Quit || Self::chooses(then) {
+            return false;
+        }
+        self.last_words(Duration::from_secs(1));
+        if !self.on_its_way() {
+            return false;
+        }
+        self.together_ends();
+        self.keep_a_copy();
+        self.notify_failure(
+            "What you did last had not reached the shared project. You have left it, and what is open is a copy of your own.",
+        );
+        true
+    }
+
     /// Whether the open project can be given up for `then`. (Whether its unsaved work may go has
     /// been asked.) Not if others have done more since: it is to be asked again, while they go on.
     pub(crate) fn together_lets_go(&mut self, then: &Then) -> bool {
+        if self.work_stays_behind(then) {
+            return false;
+        }
         self.together_waits(then);
         let asks = self.as_host().is_some_and(|h| h.holds) && self.unsettled();
         if asks {
@@ -571,16 +616,22 @@ impl SpliceApp {
         {
             log::warn!("what others did last is not in the project: {why}");
         }
-        let until = Instant::now() + LAST_WORDS;
-        while self.on_its_way() && self.together.at.as_ref().is_some_and(|at| !at.is_lost()) && Instant::now() < until {
-            self.together_frame(None, false);
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        self.last_words(LAST_WORDS);
         if self.on_its_way() {
             // (It is offered at the next start.)
             self.keep_a_copy();
         }
         self.together_ends();
+    }
+
+    /// Has what was done here reach the project that all work in, if that takes no longer than `most`.
+    fn last_words(&mut self, most: Duration) {
+        let until = Instant::now() + most;
+        let waits = |a: &SpliceApp| a.waits_for_word() && a.together.at.as_ref().is_some_and(|at| !at.is_lost());
+        while waits(self) && Instant::now() < until {
+            self.together_frame(None, false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Whether something done here has not reached the project that all work in, or it is not known.

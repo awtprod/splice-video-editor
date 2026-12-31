@@ -68,7 +68,7 @@ work_together first: it says who is here and which work is taken on.
 alone what others have taken on, and what a person has selected or is working at, unless you were asked to \
 change it.
 - An answer ends with what others changed since your last call: times you read before may no longer hold \
-then. A call about something that has changed meanwhile is refused once, with nothing done: read it again.
+then. A call about something that has changed meanwhile is refused, with nothing done, until you have read it again.
 - undo takes back only your own changes. Never undo or redo to get at somebody else's: ask your user.
 - save_project has the project saved by the Splice that shares it. An export runs here and only while you are \
 connected: call wait_for_exports until it is done.";

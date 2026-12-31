@@ -87,30 +87,42 @@ struct Touched {
     nests: Vec<String>,
     what: What,
     id: String,
-    /// The stretch of the timeline that is not as it was.
-    span: Option<Span>,
+    /// Where on the timeline it is not as it was, in seconds, as far as that has not been looked at.
+    spans: Vec<(f64, f64)>,
 }
 
 /// What an agent has read, or is reading.
+#[derive(Clone)]
 struct Look {
     /// The last change that it shows.
     upto: u64,
     nests: Vec<String>,
+    /// The tool, and what it was asked for but for the page.
+    of: (String, serde_json::Map<String, Value>),
     /// What it lists: all of it, or what is in a stretch of time.
     what: Option<What>,
-    all: bool,
-    span: Option<(f64, f64)>,
-    /// All of it was in the answer; and what was.
     whole: bool,
+    span: Option<(f64, f64)>,
+    /// What was in the answer.
     ids: BTreeSet<String>,
 }
 
 impl Look {
-    fn shows(&self, t: &Touched) -> bool {
-        let there = |(a, b): (f64, f64)| t.span.is_some_and(|(c, d)| c.as_secs_f64() <= b && a <= d.as_secs_f64());
-        t.by <= self.upto
-            && t.nests == self.nests
-            && (self.ids.contains(&t.id) || self.what == Some(t.what) && (self.whole || self.span.is_some_and(there)))
+    /// Takes from `t` where it has been looked at, and says whether nothing of it is news any more.
+    fn shows(&self, t: &mut Touched) -> bool {
+        /// (What is asked about at the very end of what was looked at has been looked at.)
+        const NEAR: f64 = 1e-6;
+        if t.by > self.upto || t.nests != self.nests {
+            return false;
+        }
+        let listed = self.what == Some(t.what);
+        if self.ids.contains(&t.id) || listed && self.whole {
+            return true;
+        }
+        let Some((from, to)) = self.span.filter(|_| listed && !t.spans.is_empty()) else { return false };
+        let left = t.spans.iter().flat_map(|(a, b)| [(*a, b.min(from - NEAR)), (a.max(to + NEAR), *b)]);
+        t.spans = left.filter(|(a, b)| a <= b).collect();
+        t.spans.is_empty()
     }
 }
 
@@ -129,6 +141,8 @@ pub(super) struct News {
     /// The look that is under way; and those that were answered, and when.
     look: Option<Look>,
     looked: VecDeque<(Instant, Look)>,
+    /// A look at the first pages of a long list, and where the next one begins.
+    page: Option<(Look, u64)>,
 }
 
 type Span = (Time, Time);
@@ -244,10 +258,11 @@ impl News {
         let said = self.say(format!("{}: {}", super::who(did), did.what));
         let by = self.all;
         change.each(&mut |nests, thing, does| {
-            let mut touch = |what: What, id: String, span| {
+            let mut touch = |what: What, id: String, span: Option<Span>| {
                 let nests = nests.iter().map(|n| n.to_string()).collect();
                 if self.touched.len() < THINGS {
-                    self.touched.push(Touched { by, said: said.clone(), nests, what, id, span });
+                    let spans = span.map(|(a, b)| (a.as_secs_f64(), b.as_secs_f64())).into_iter().collect();
+                    self.touched.push(Touched { by, said: said.clone(), nests, what, id, spans });
                 } else {
                     self.more.insert((nests, what), by);
                 }
@@ -285,10 +300,10 @@ impl News {
     /// what a look had shown by then is no news to it, nor to any after it.
     pub fn call(&mut self, came: Instant, tool: &str, args: &Value, nests: &[String]) {
         while let Some((_, look)) = self.looked.pop_front_if(|(at, _)| came > *at) {
-            self.touched.retain(|t| !look.shows(t));
+            self.touched.retain_mut(|t| !look.shows(t));
             if let Some(what) = look.what {
                 self.left.take_if(|(by, _)| *by <= look.upto);
-                self.more.retain(|(n, w), by| *by > look.upto || !look.all || (n, *w) != (&look.nests, what));
+                self.more.retain(|(n, w), by| *by > look.upto || !look.whole || (n, *w) != (&look.nests, what));
             }
         }
         let list = What::listed_by(tool);
@@ -296,16 +311,21 @@ impl News {
         let ends = (args["from"].as_f64(), args["to"].as_f64());
         let span = (ends != (None, None) && args["track"].is_null())
             .then(|| (ends.0.unwrap_or(f64::MIN), ends.1.unwrap_or(f64::MAX)));
-        let begins = args["skip"].as_u64().unwrap_or(0) == 0;
-        self.look = (list.is_some() || tool == "get_clips").then(|| Look {
+        let skip = args["skip"].as_u64().unwrap_or(0);
+        let asked = args.as_object().into_iter().flatten().filter(|(k, v)| *k != "skip" && !v.is_null());
+        let of = (tool.to_string(), asked.map(|(k, v)| (k.clone(), v.clone())).collect());
+        // (With its last page a list has been seen as it was at the first.)
+        let goes_on = self.page.take_if(|(l, next)| *next == skip && l.of == of && l.nests == nests);
+        let begins = || Look {
             upto: self.all,
             nests: nests.to_vec(),
+            of,
             what: list.map(|(what, _)| what),
-            all,
-            span: span.filter(|_| begins),
-            whole: all && begins,
+            whole: all && skip == 0,
+            span: span.filter(|_| skip == 0),
             ids: BTreeSet::new(),
-        });
+        };
+        self.look = goes_on.map(|(look, _)| look).or_else(|| (list.is_some() || tool == "get_clips").then(begins));
     }
 
     /// The look that is under way, if there is one, has been answered with `text`.
@@ -322,11 +342,17 @@ impl News {
         }
         let Some(mut look) = self.look.take() else { return };
         let answer: Value = serde_json::from_str(text).unwrap_or_default();
-        if answer.is_null() || answer.get("goOnWith").is_some() {
+        let next = answer.get("goOnWith").map(|v| v["skip"].as_u64());
+        if let Some(Some(next)) = next {
+            self.page = Some((look.clone(), next));
+        }
+        if answer.is_null() || next.is_some() {
             // (What is not listed here may come on the next page.)
-            (look.whole, look.all, look.span) = (false, false, None);
+            (look.whole, look.span) = (false, None);
         }
         ids(&answer, &mut look.ids);
+        // (There is one of it, on every page.)
+        look.ids.extend(answer.get("captionStyle").map(|_| "captionStyle".to_string()));
         if self.looked.len() >= LOOKS {
             self.looked.pop_front();
         }
@@ -351,9 +377,7 @@ impl News {
         let meets = |t: &&Touched| {
             t.nests == nests
                 && (about.names.contains(&t.id)
-                    || t.span.is_some_and(|(a, b)| {
-                        about.spans.iter().any(|(from, to)| *from <= b.as_secs_f64() && a.as_secs_f64() <= *to)
-                    }))
+                    || t.spans.iter().any(|(a, b)| about.spans.iter().any(|(from, to)| from <= b && a <= to)))
         };
         let met: Vec<&Touched> = self.touched.iter().filter(meets).collect();
         let last = met.last()?;
@@ -537,13 +561,60 @@ mod tests {
         // (That track may be another one.)
         look(&mut news, "list_clips", json!({ "from": 0, "to": 30, "track": "V7" }), &[], none.clone());
         assert!(split(&news));
-        // (Nor may this be all of the stretch.)
+        // (Nor is this all of the stretch.)
         let first = json!({ "clips": [], "goOnWith": { "skip": 100 } });
         look(&mut news, "list_clips", json!({ "from": 11, "to": 13 }), &[], first);
-        look(&mut news, "list_clips", json!({ "from": 11, "to": 13, "skip": 100 }), &[], none.clone());
+        look(&mut news, "list_clips", json!({ "from": 11, "to": 13, "skip": 200 }), &[], none.clone());
         assert!(split(&news));
-        look(&mut news, "list_clips", json!({ "from": 11, "to": 13 }), &[], none);
+        look(&mut news, "list_clips", json!({ "from": 11, "to": 13 }), &[], none.clone());
         assert!(!split(&news));
+        // Where else it was is still news.
+        let at = |news: &News, t: f64| news.concerns("split", &json!({ "at": [t] }), &[], true).is_some();
+        let now = |news: &News| [10.5, 11.0, 12.0, 13.0, 13.5].map(|t| at(news, t));
+        assert_eq!(now(&news), [true, false, false, false, true]);
+        assert!(news.concerns("set_clip", &json!({ "clip": "b" }), &[], true).is_some());
+        look(&mut news, "list_clips", json!({ "from": 13, "to": 40 }), &[], none.clone());
+        assert_eq!(now(&news), [true, false, false, false, false]);
+        look(&mut news, "list_clips", json!({ "to": 11 }), &[], none);
+        assert!(news.touched.is_empty());
+    }
+
+    /// A long list comes in pages. With the last of them all of it has been seen, as it was when the
+    /// first was given.
+    #[test]
+    fn a_list_in_pages_is_read_with_its_last_page() {
+        let (a, b) = (clips(["One", "Two"], "Hi"), clips(["Uno", "Due"], "Ho"));
+        let mut news = News::default();
+        let done = |news: &mut News, n| news.add(&Change::between(&a, &b), &note(n), &a, &b);
+        done(&mut news, 1);
+        let about = |news: &News, id: &str| news.concerns("set", &json!({ "clip": id }), &[], true).is_some();
+        let page = |next: Option<u64>| {
+            let mut v = json!({ "clips": [{ "id": "other" }] });
+            if let Some(n) = next {
+                v["goOnWith"] = json!({ "skip": n });
+            }
+            v
+        };
+        let clips = |news: &mut News, args: Value, next| look(news, "list_clips", args, &[], page(next));
+        clips(&mut news, json!({}), Some(100));
+        clips(&mut news, json!({ "skip": 100, "track": null }), Some(200));
+        assert!(about(&news, "a"));
+        // (Something else may be asked in between; but this is not how that list goes on.)
+        look(&mut news, "get_project", json!({}), &[], json!({}));
+        clips(&mut news, json!({ "skip": 200, "track": "V1" }), None);
+        assert!(about(&news, "a"));
+        clips(&mut news, json!({ "skip": 200 }), None);
+        assert!(!about(&news, "a") && !about(&news, "b") && about(&news, "t"));
+
+        // What has been done since the first page is news after the last.
+        clips(&mut news, json!({}), Some(100));
+        done(&mut news, 2);
+        clips(&mut news, json!({ "skip": 100 }), None);
+        assert!(about(&news, "a"));
+        clips(&mut news, json!({ "skip": 100 }), None);
+        assert!(about(&news, "a"), "the last page alone");
+        clips(&mut news, json!({}), None);
+        assert!(!about(&news, "a"));
     }
 
     /// What there is one of in a sequence has the name of the tool for it, and a clip's markers their own.
@@ -570,6 +641,11 @@ mod tests {
         assert!(
             about("change_marker", json!({ "marker": "k1" })) && !about("change_marker", json!({ "marker": "k2" }))
         );
+        // (It is on every page of the captions, of which there may be many.)
+        let page = json!({ "captions": [], "goOnWith": { "skip": 200 }, "captionStyle": {} });
+        look(&mut news, "list_markers_and_captions", json!({}), &[], page);
+        assert!(news.concerns("set_caption_style", &json!({ "style": "x" }), &[], true).is_none());
+        let about = |tool: &str, args: Value| news.concerns(tool, &args, &[], true).is_some();
         // (It is still where it was, but not what it was.)
         assert!(about("set_clip", json!({ "clip": "a" })) && !about("split", json!({ "at": [1.0] })));
     }

@@ -1142,14 +1142,16 @@ impl SpliceApp {
         let target = match self.guard().check(&target, self.doc.path.as_deref())? {
             crate::guard::Dest::New(p) | crate::guard::Dest::Replaces(p) => p,
         };
+        if let Some(then) = &then {
+            // (What others do while it is written would be lost with what is left. Until now it is in it.)
+            self.together_waits(then);
+        }
         // Made before anything else: work that cannot be written back is refused, never
         // replaced by an older state.
         if let Err(e) = self.doc.root_project() {
             return Err(format!("{e} {}", self.recovery_note()));
         }
-        if let Some(then) = &then {
-            // (What others do while it is written would be lost with what is left. Until now it is in it.)
-            self.together_waits(then);
+        if then.is_some() {
             self.together_settled();
             self.doc.editor.edit_block = Some("Saving before continuing…".into());
             self.start_autosave();

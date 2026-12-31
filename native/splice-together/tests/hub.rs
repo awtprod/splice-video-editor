@@ -284,6 +284,29 @@ fn what_is_said_while_the_host_holds_everybody_up_counts_afterwards_in_order() {
     assert_eq!(h.take(HOST, Ask::Hold(false), now), Say::new());
 }
 
+/// Who leaves meanwhile, or gives up what they have taken on, has done so when they say it: the line
+/// may end before the others go on.
+#[test]
+fn who_leaves_while_held_up_is_gone() {
+    let mut h = hub(4);
+    let now = Instant::now();
+    let (a, b) = (come(&mut h, "Ann", true), come(&mut h, "Ben", true));
+    let one = claim(&mut h, a, &["c1"], None).expect("hers");
+    claim(&mut h, b, &["c2"], None).expect("his");
+    h.take(HOST, Ask::Hold(true), now);
+    let taken = |say: &Say| {
+        say.iter().find_map(|(_, t)| match t {
+            Tell::Claims(all) => Some(all.iter().map(|c| c.who).collect::<Vec<_>>()),
+            _ => None,
+        })
+    };
+    assert_eq!(taken(&h.take(a, Ask::Release(Some(one)), now)), Some(vec![b]));
+    assert_eq!(taken(&h.take(b, Ask::Bye, now)), Some(vec![]));
+    h.lose(b, now);
+    assert_eq!(h.members().map(|m| m.id).collect::<Vec<_>>(), [HOST, a]);
+    assert!(h.come_back(b, now).is_err(), "no place is kept for them");
+}
+
 /// Who loses the line meanwhile says what was not taken once more, and it counts once.
 #[test]
 fn who_loses_the_line_while_held_up_says_it_again() {

@@ -1119,6 +1119,27 @@ fn an_undo_reaches_into_a_nest_it_worked_in() {
     assert!(e.contains("not yours") && inside(&app) == both, "{e}");
 }
 
+/// What it does in a nest that does not write back stays there. Where others work in the project too,
+/// it is told that they do not have it.
+#[test]
+fn it_is_told_when_the_others_do_not_get_what_it_does() {
+    use common::room::{get_stuck, open_what_can_get_stuck, together};
+    let dir = common::scratch("mcp-stuck");
+    let mut app = common::app(&dir);
+    let a = let_in(&mut app);
+    open_what_can_get_stuck(&mut app, &dir);
+    let says = |app: &mut SpliceApp| {
+        let got = one(app, &a, "list_markers_and_captions", json!({})).expect("it is said");
+        got.to_string().contains("in the open nested sequence reaches the others")
+    };
+    together(&mut app, splice_app::together::Do::Share);
+    assert!(!says(&mut app));
+    get_stuck(&mut app);
+    assert!(says(&mut app));
+    app.run(Command::Action(Action::Undo)).expect("undone");
+    assert!(!says(&mut app));
+}
+
 /// A nest it had done more in than the history holds: what is left of it there does not say any
 /// more whether the user did something first, so that is not taken back with it.
 #[test]

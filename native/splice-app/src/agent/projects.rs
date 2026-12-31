@@ -394,6 +394,8 @@ impl SpliceApp {
     /// program's own question. (Another program that was refused, or said that the work may go,
     /// is not asked here.)
     fn leave_as_asked(&mut self, then: Then, asked: &mut Asked) -> Result<(), String> {
+        // (What has not reached somebody else's project is unsaved work from here on.)
+        self.work_stays_behind(&then);
         if self.doc.dirty() && !self.agent.outside.acts() {
             asked.told = "The user was asked about unsaved work.".into();
             asked.question = Some(then.clone());

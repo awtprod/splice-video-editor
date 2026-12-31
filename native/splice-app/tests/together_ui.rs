@@ -219,6 +219,35 @@ fn a_window_that_is_closed_asks_about_what_others_did_last() {
     assert_eq!(clips(h.state(), "V1").len(), 2);
 }
 
+/// The question about unsaved work may stay open while the others go on: what it asks about is said.
+#[test]
+fn the_question_about_unsaved_work_says_what_others_have_done_since() {
+    let Some((mut h, mut guest)) = shared("together-asks") else { return };
+    delete_the_first(h.state_mut());
+    both(&mut h, &mut guest, "the host's work", |a, g| clips(a, "V1") == clips(g, "V1"));
+    h.state_mut().request_quit();
+    h.step();
+    let since = |h: &Harness<'_, SpliceApp>, times: &str| {
+        let line = format!("Others have changed it {times} since this was asked. That is lost too if you do not save.");
+        h.query_by_label(&line).is_some()
+    };
+    assert!(h.query_by_label_contains("since this was asked").is_none());
+    for (n, times) in [(1, "once"), (2, "2 times")] {
+        delete_the_first(&mut guest);
+        both(&mut h, &mut guest, "the other's work", |a, g| {
+            clips(a, "V1").len() == 2 - n && clips(g, "V1").len() == 2 - n
+        });
+        h.step();
+        assert!(since(&h, times), "{times}");
+    }
+    shoot(&mut h, "together-unsaved-question");
+    // Asked anew, it is about all of it.
+    click(&mut h, "Cancel");
+    h.state_mut().request_quit();
+    h.step();
+    assert!(h.query_by_label_contains("since this was asked").is_none());
+}
+
 /// Exports that are not finished are asked about last, and that question may stay open for long:
 /// what others do meanwhile is not lost with it, also when the work until then was not to be saved.
 #[test]

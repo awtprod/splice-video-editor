@@ -1392,6 +1392,14 @@ impl SpliceApp {
                 egui::Modal::new(Id::unique("unsaved")).show(ctx, |ui| {
                     ui.heading("Save changes?");
                     ui.label(format!("{} has changes that are not saved.", self.doc.title().trim_start_matches("• ")));
+                    let more = self.others_since_asked();
+                    if more > 0 {
+                        // (The user may have been away.)
+                        let times = if more == 1 { "once".into() } else { format!("{more} times") };
+                        ui.strong(format!(
+                            "Others have changed it {times} since this was asked. That is lost too if you do not save."
+                        ));
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("Save").clicked() {
                             keep = false;

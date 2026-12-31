@@ -404,10 +404,18 @@ impl SpliceApp {
             }
         }
         let got = self.kept_together(got);
+        let behind = self.doc.root_project().err();
         let Some(at) = self.together.at.as_deref_mut() else { return got };
         if let Ok(seen) = &got {
             at.news.looked(&seen.text);
         }
+        let got = match (got, behind) {
+            (Ok(s), Some(why)) => {
+                let note = "Nothing that is done in the open nested sequence reaches the others for now.";
+                Ok(Seen { text: format!("{}\n\n{note} {why}", s.text), ..s })
+            }
+            (got, _) => got,
+        };
         let Some(news) = at.news.tell() else { return got };
         match got {
             Ok(s) => Ok(Seen { text: format!("{}\n\n{news}", s.text), ..s }),

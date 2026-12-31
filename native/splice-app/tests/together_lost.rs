@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use common::pipe::Client;
 use common::room::{
-    agent, agent_by_wire, count, joined, joined_by_wire, lost, meanwhile, parts, root, said, same, sharing, split,
-    together, unheard, until,
+    agent, agent_by_wire, count, get_stuck, joined, joined_by_wire, lost, meanwhile, open_what_can_get_stuck, parts,
+    root, said, same, sharing, split, together, unheard, until,
 };
 use common::stand::{Form, Says, Stand, call, clips, talk_to, told, with_clips};
 use serde_json::{Value, json};
@@ -160,6 +160,108 @@ fn a_project_that_stays_after_all_goes_on_being_shared() {
         assert_eq!(count(&host), 9);
     }
     same(&mut [&mut host, &mut guest]);
+}
+
+/// The host's window may be minimised, or behind others, when it is clear that the project stays.
+#[test]
+fn others_go_on_when_the_project_stays_in_a_window_nobody_sees() {
+    let dir = common::scratch("together-unseen");
+    let mut host = with_clips(&dir);
+    host.run(Command::SaveAs(dir.join("film.splice"))).expect("saved");
+    common::settle(&mut host);
+    together(&mut host, Do::Share);
+    let mut guest = joined(&dir, &mut host);
+    let goes_on = |host: &mut SpliceApp, guest: &mut SpliceApp, at: f64| {
+        assert!(host.doc.editor.edit_block.is_some());
+        let before = count(guest);
+        split(guest, at);
+        let (ctx, late) = (egui::Context::default(), Instant::now() + Duration::from_secs(20));
+        // (It counts, as they know, and is there.)
+        while count(guest) == before || clips(host, "V1").len() < clips(guest, "V1").len() {
+            assert!(Instant::now() < late, "they are still held up at {at}: {:?}", host.doc.editor.edit_block);
+            // (All that runs there while it is not drawn.)
+            host.unseen_frame(&ctx, false);
+            guest.unseen_frame(&ctx, false);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(host.together.at.is_some() && host.doc.editor.edit_block.is_none());
+    };
+    // Saved, and then the other project is not there.
+    split(&mut host, 0.5);
+    same(&mut [&mut host, &mut guest]);
+    host.start_save(None, Some(Then::Open(dir.join("nowhere.splice")))).expect("begun");
+    goes_on(&mut host, &mut guest, 1.0);
+    // A timeline that cannot be read.
+    let broken = dir.join("cut.fcpxml");
+    std::fs::write(&broken, "<fcpxml").unwrap();
+    host.run(Command::Save).expect("saved");
+    common::settle(&mut host);
+    host.leave_for(Then::ImportTimeline(broken));
+    host.run_pending();
+    goes_on(&mut host, &mut guest, 1.5);
+}
+
+/// What somebody did in another's project while nothing could reach it is asked about like unsaved work
+/// before they open something else.
+#[test]
+fn who_goes_elsewhere_is_asked_about_what_has_not_arrived() {
+    let dir = common::scratch("together-elsewhere");
+    let other = dir.join("other.splice");
+    Document::new("Other", 1920, 1080, splice_model::FrameRate::new(25, 1).unwrap()).save(Some(&other)).expect("saved");
+    let mut host = with_clips(&dir);
+    host.run(Command::SaveAs(dir.join("film.splice"))).expect("saved");
+    common::settle(&mut host);
+    together(&mut host, Do::Share);
+    let is_open = |a: &SpliceApp| a.doc.path.as_ref() == Some(&other);
+
+    // It has arrived, though the word of that has not: a moment does.
+    let mut guest = joined(&dir, &mut host);
+    split(&mut guest, 0.5);
+    guest.request_open(Some(other.clone()));
+    assert_eq!(asked_to_save(&guest), None);
+    guest.run_pending();
+    assert!(is_open(&guest) && guest.together.at.is_none());
+    until(&mut [&mut host], "their work", |a| count(a[0]) == 1);
+
+    // The host is about to open something else, which takes a while.
+    let mut guest = joined(&dir, &mut host);
+    split(&mut host, 1.0);
+    same(&mut [&mut host, &mut guest]);
+    host.start_save(None, Some(Then::Open(dir.join("nowhere.splice")))).expect("begun");
+    split(&mut guest, 1.5);
+    let mine = root(&guest);
+    guest.request_open(Some(other.clone()));
+    assert_eq!(asked_to_save(&guest), Some(Then::Open(other.clone())));
+    guest.run_pending();
+    assert!(root(&guest) == mine && guest.doc.dirty() && guest.together.at.is_none());
+    assert!(said(&guest).contains("had not reached the shared project"), "{}", said(&guest));
+    // They keep it, and go where they wanted to.
+    guest.dialog = None;
+    let copy = dir.join("copy.splice");
+    guest.start_save(Some(copy.clone()), Some(Then::Open(other.clone()))).expect("begun");
+    common::settle(&mut guest);
+    guest.run_pending();
+    assert!(is_open(&guest));
+    assert_eq!(clips_on_v1(Document::open(&copy).expect("it opens").project()), clips_on_v1(&mine));
+    until(&mut [&mut host], "their being gone", |a| a[0].together.at.as_ref().unwrap().members.len() == 1);
+    assert_eq!(clips(&host, "V1").len() + 1, clips_on_v1(&mine));
+}
+
+/// The same with what was done in a nested sequence that cannot be written back into the project.
+#[test]
+fn who_goes_elsewhere_from_a_nest_that_does_not_write_back_is_asked_too() {
+    let dir = common::scratch("together-stuck-elsewhere");
+    let mut host = common::app(&dir);
+    open_what_can_get_stuck(&mut host, &dir);
+    together(&mut host, Do::Share);
+    let mut guest = joined(&dir, &mut host);
+    get_stuck(&mut guest);
+    let mine = guest.doc.project().to_project();
+    let other = dir.join("other.splice");
+    Document::new("Other", 1920, 1080, splice_model::FrameRate::new(25, 1).unwrap()).save(Some(&other)).expect("saved");
+    guest.request_open(Some(other.clone()));
+    assert_eq!(asked_to_save(&guest), Some(Then::Open(other)));
+    assert!(guest.doc.dirty() && guest.doc.project().to_project() == mine && guest.together.at.is_none());
 }
 
 /// While the pointer is down, or something is recorded, nothing changes under it: also not when the
@@ -633,11 +735,8 @@ fn the_assistant_is_told_when_what_it_did_was_not_kept() {
 #[test]
 fn the_assistant_goes_on_in_a_nest_that_does_not_write_back() {
     let dir = common::scratch("together-stuck");
-    let film = dir.join("collision.splice");
-    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/sequence-id-collision.splice"), &film).unwrap();
     let mut host = common::app(&dir);
-    host.prefs.together.name = "Host".into();
-    host.run(Command::Open(film)).expect("opened");
+    open_what_can_get_stuck(&mut host, &dir);
     let script = vec![
         Says::Answer("So.", vec![("add_marker", json!({ "at": 1.0, "name": "Here" }))]),
         Says::Answer("Done.", vec![]),
@@ -646,15 +745,7 @@ fn the_assistant_goes_on_in_a_nest_that_does_not_write_back() {
     talk_to(&mut host, &service, Form::Claude);
     host.prefs.assistant.at_once = true;
     together(&mut host, Do::Share);
-    host.run(Command::EnterNest("id-3".to_string().into())).expect("inside");
-    let ancestor = host.doc.nests[0].parent.project().media[0].clone();
-    host.edit(|p, ctx, _| {
-        let mut next = p.to_project();
-        next.media.push(ancestor.clone());
-        splice_model::edit::commit(p, next, ctx)
-    })
-    .expect("done");
-    assert!(host.doc.root_project().is_err(), "it does not write back");
+    get_stuck(&mut host);
     // (It sees that another project is open.)
     host.take_assistant(None, false);
     host.tell_assistant("Put a marker at 1 second", false).expect("sent");

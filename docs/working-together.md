@@ -19,7 +19,7 @@ The others then join:
 
 Who is there shows at the right end of the menu bar: a round mark is a person, a square one an AI agent. In the timeline each of them has a colour, for the playhead with their name, for the clips they have selected and for what they have taken on. **Go to** in the window takes you to where somebody is working, also in a nested sequence.
 
-You can work on alone after **Stop sharing**; the others keep a copy of the project as it was then. Closing that window, or opening another project in it, ends the sharing too. What the others have done until that moment is still taken in, and Splice asks whether to save it as it does with your own changes. If you cancel, or the other project cannot be opened, everybody goes on. (A voice-over has to be stopped first.)
+You can work on alone after **Stop sharing**; the others keep a copy of the project as it was then. Closing that window, or opening another project in it, ends the sharing too. What the others have done until that moment is still taken in, and Splice asks whether to save it as it does with your own changes. If they go on while that question is open, it says so. If you cancel, or the other project cannot be opened, everybody goes on. (A voice-over has to be stopped first.)
 
 **Remove** sends one member away for good: neither the connection they had nor the invitation they came with lets them in again. Everybody else stays. An invitation holds until you stop sharing or remove somebody; then copy a new one for whoever is still to come.
 
@@ -35,6 +35,8 @@ You can work on alone after **Stop sharing**; the others keep a copy of the proj
 The project is saved where it is shared: in the window that shared it, in its file. **Save** in another window has it saved there. For a copy of your own, leave the project first: what is open stays open, and you can save it. The window that shares it also keeps it for recovery, as always.
 
 If the connection is lost, Splice tries for a minute to get back in, and you can go on working: what you did meanwhile is sent then. If you save while it is lost, that makes a copy in a file of its own, which stays as it was when you are back in. After that minute, or if the project is not shared any more, what you have open is a copy of your own.
+
+If you open another project while something you did has not reached the shared one, you leave the shared one with a copy of your own, and Splice asks whether to save that.
 
 ## AI agents
 

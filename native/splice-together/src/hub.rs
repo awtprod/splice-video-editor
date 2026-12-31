@@ -242,8 +242,9 @@ impl Hub {
     pub fn take(&mut self, who: Who, ask: Ask, now: Instant) -> Say {
         let Some(seated) = self.members.iter_mut().find(|s| s.member.id == who) else { return Vec::new() };
         seated.heard = now;
-        // (Where somebody is can be told all the same.)
-        if let Some(held) = self.held.as_mut().filter(|_| who != HOST && !matches!(ask, Ask::Place(_))) {
+        // (Where somebody is can be told all the same, and that they give up what they have taken on.)
+        let waits = who != HOST && !matches!(ask, Ask::Place(_) | Ask::Release(_) | Ask::Bye);
+        if let Some(held) = self.held.as_mut().filter(|_| waits) {
             if held.len() >= HELD {
                 return self.let_go(who);
             }

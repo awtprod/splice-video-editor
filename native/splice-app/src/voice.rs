@@ -289,6 +289,7 @@ impl SpliceApp {
             self.voice.then = Some(then);
         } else if self.doc.dirty() {
             self.discard_on_exit = false;
+            self.together_asks();
             self.dialog = Some(Dialog::Unsaved(then));
         } else {
             self.continue_with(then);

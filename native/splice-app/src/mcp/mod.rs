@@ -556,6 +556,11 @@ impl SpliceApp {
             self.take_writes();
             self.take_export();
             self.take_outside(hands_off);
+            if self.holds_others() {
+                // (They wait to hear whether another project really opens here.)
+                self.take_interchange();
+                self.run_pending();
+            }
             // (An export waits for the noise of its clips to be measured.)
             self.denoise_housekeeping(ctx);
             if self.agent.outside.busy() || self.writer.pending > 0 || self.queue.unfinished() > 0 {

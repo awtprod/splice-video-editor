@@ -77,7 +77,7 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "list_markers_and_captions",
             kind: Kind::Look,
-            about: "The timeline's markers and captions with their ids, times and text. At most 200 captions at a time.",
+            about: "The timeline's markers and captions with their ids, times and text. At most 200 of each at a time.",
             schema: object(
                 &[
                     ("from", seconds("Only what is after this.")),
@@ -471,7 +471,6 @@ fn list_marks(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     let markers: Vec<Value> = crate::markers::rows(&p)
         .into_iter()
         .filter(|m| inside(m.at))
-        .take(200)
         .map(|m| {
             json!({ "id": m.id, "time": secs(m.at), "name": m.name, "color": m.color, "note": m.note,
                     "length": m.duration.map(secs), "onClip": m.clip.map(|c| c.to_string()) })
@@ -484,7 +483,11 @@ fn list_marks(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         .map(|c| json!({ "id": c.id, "start": secs(c.start), "end": secs(c.start + c.duration), "text": c.text }))
         .collect();
     let mut v = page(rows, skip(a), 200, "captions");
-    v["markers"] = markers.into();
+    let mut more = page(markers, skip(a), 200, "markers");
+    v["markers"] = more["markers"].take();
+    if let Some(next) = more.get("goOnWith").filter(|_| v.get("goOnWith").is_none()) {
+        v["goOnWith"] = next.clone();
+    }
     if p.captions.is_some() {
         v["captionStyle"] = splice_model::edit::caption_style::caption_style(&p).into();
     }
