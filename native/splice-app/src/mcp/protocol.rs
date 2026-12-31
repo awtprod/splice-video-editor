@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -245,8 +246,8 @@ impl Server {
         self.tools().map(row).collect()
     }
 
-    /// Takes a client's message.
-    pub fn take(&self, m: &Value) -> Reaction {
+    /// Takes a client's message, which came at `came`.
+    pub fn take(&self, m: &Value, came: Instant) -> Reaction {
         let Some(method) = m["method"].as_str().filter(|_| m["jsonrpc"] == "2.0") else {
             // (An answer to a question; none is ever asked.)
             let answers = m.get("result").is_some() || m.get("error").is_some();
@@ -298,13 +299,13 @@ impl Server {
             }
             "tools/list" if modern => json!({ "tools": self.told(), "ttlMs": 0, "cacheScope": "private" }),
             "tools/list" => json!({ "tools": self.told() }),
-            "tools/call" => return self.call(id, &m["params"], modern),
+            "tools/call" => return self.call(id, &m["params"], modern, came),
             _ => return Reaction::Say(refuse(id, NO_METHOD, format!("Method not found: {method}"))),
         };
         Reaction::Say(respond(id, result, modern))
     }
 
-    fn call(&self, id: &Value, params: &Value, modern: bool) -> Reaction {
+    fn call(&self, id: &Value, params: &Value, modern: bool, came: Instant) -> Reaction {
         let name = params["name"].as_str().unwrap_or_default();
         let Some(tool) = self.tools().find(|t| t.name == name) else {
             return Reaction::Say(refuse(id, INVALID_PARAMS, format!("Unknown tool: {name}")));
@@ -317,7 +318,7 @@ impl Server {
         };
         let (tx, rx) = channel();
         let gone = Arc::new(AtomicBool::new(false));
-        let (says, came, shut) = (String::new(), std::time::Instant::now(), self.shut.clone());
+        let (says, shut) = (String::new(), self.shut.clone());
         (self.send)(Job { tool, args, says, came, answer: tx, gone: gone.clone(), shut });
         Reaction::Later(Pending { id: id.clone(), modern, answer: rx, gone })
     }

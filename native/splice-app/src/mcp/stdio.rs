@@ -3,7 +3,7 @@
 //! the open window.
 
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,8 +20,21 @@ const LAST: Duration = Duration::from_secs(5);
 /// The calls under way, by their ids.
 type Under = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
 
+/// What comes in, and when the last of it did. Calls that are sent at once are taken one after another:
+/// none of them was thought of with the answer to another.
+struct Heard<R>(R, Instant);
+
+impl<R: Read> Read for Heard<R> {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(to);
+        self.1 = Instant::now();
+        n
+    }
+}
+
 /// Answers what comes in until there is no more.
-pub fn talk(server: &Server, mut input: impl BufRead, output: impl Write + Send + 'static) {
+pub fn talk(server: &Server, input: impl Read, output: impl Write + Send + 'static) {
+    let mut input = BufReader::new(Heard(input, Instant::now()));
     let output = Arc::new(Mutex::new(output));
     let say = move |v: &Value| {
         let mut o = output.lock().unwrap_or_else(|e| e.into_inner());
@@ -35,6 +48,7 @@ pub fn talk(server: &Server, mut input: impl BufRead, output: impl Write + Send 
         if !matches!(input.read_until(b'\n', &mut line), Ok(n) if n > 0) {
             break;
         }
+        let came = input.get_ref().1;
         if line.trim_ascii().is_empty() {
             continue;
         }
@@ -56,7 +70,7 @@ pub fn talk(server: &Server, mut input: impl BufRead, output: impl Write + Send 
                 }
                 continue;
             }
-            match server.take(m) {
+            match server.take(m, came) {
                 Reaction::Nothing => {}
                 Reaction::Say(v) => said.push(v),
                 Reaction::Later(p) if batch => said.push(p.response(p.answer.recv().ok())),

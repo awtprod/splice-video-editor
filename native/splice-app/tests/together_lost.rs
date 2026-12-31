@@ -711,6 +711,22 @@ fn an_agent_looks_again_before_it_changes_what_others_have_changed() {
     let words: Vec<_> = p.captions.as_ref().unwrap().iter().map(|c| c.text.as_str()).collect();
     assert_eq!(words, ["First, corrected", "Old words"]);
 
+    // Nor is what a look shows known to a call that came in one list with it: they are done one after another.
+    let n = also(&mut host, "set_track", json!({ "track": "V1", "locked": true }));
+    let mut c = meanwhile(&mut [&mut host], move || {
+        knows(&mut c, n);
+        let one = |id: u32, name: &str, args: Value| {
+            let params = json!({ "name": name, "arguments": args });
+            json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params })
+        };
+        let unlock = json!({ "track": "V1", "locked": false });
+        c.say(&json!([one(9001, "get_project", json!({})), one(9002, "set_track", unlock.clone())]));
+        let got = c.hear();
+        assert!(got[1]["id"] == 9002 && got[1].to_string().contains("Nothing was done"), "{got}");
+        assert!(c.call("set_track", unlock).is_ok());
+        c
+    });
+
     // What was done while the line was lost is news too.
     wire.deaf.store(true, Ordering::Release);
     wire.cut();
