@@ -234,6 +234,21 @@ pub fn commit(before: &ValidProject, mut after: Project, ctx: super::ops::Ctx) -
     Ok(Some(ValidProject::checked_edit(after)))
 }
 
+/// `after`, made from `before` by laying somebody else's edits onto it, as a project that is known
+/// to be valid. Those passed the gate where they were made: locks, links and handles are not asked
+/// about again, only whether the two together are a project that can be.
+pub(crate) fn settled(before: &ValidProject, mut after: Project) -> Result<ValidProject> {
+    after.duration = Some(after.timeline_end());
+    if media_same(before, &after) && settings_eq(before, &after) {
+        let delta = Delta::compute(before, &after);
+        validate_delta(before, &after, &delta)?;
+        no_new_overlaps(&after, &delta)?;
+    } else {
+        crate::migrate::validate_native(&after)?;
+    }
+    Ok(ValidProject::checked_edit(after))
+}
+
 fn locked_refusal<T>(clip: &Clip) -> Result<T> {
     fail(Code::TrackLocked, format!("Unlock {} track {} before editing.", clip.kind.as_str(), clip.track.index()))
 }

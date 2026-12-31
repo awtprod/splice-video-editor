@@ -10,6 +10,9 @@
 //! - the project saves and reopens (`open_native(save_native(..))`) as the same project;
 //! - a trim never moves its edge against the drag, however small the drag (a fraction of a frame);
 //! - undo then redo returns the identical state.
+//!
+//! And of two people who each make such a sequence from the same state: what differs is laid onto
+//! the other's state in full or not at all, both ways alike, and undo takes back only one's own.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
@@ -24,7 +27,13 @@ use splice_model::migrate::{ImportOptions, export_reference, import_reference};
 use splice_model::schema::{ClipKind, Project, SourceMarks};
 use splice_model::{Time, validate};
 
-fn start_projects() -> Vec<Project> {
+/// (Read once: it takes most of a second.)
+fn start_projects() -> &'static [Project] {
+    static ALL: std::sync::LazyLock<Vec<Project>> = std::sync::LazyLock::new(read_start_projects);
+    &ALL
+}
+
+fn read_start_projects() -> Vec<Project> {
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../conformance/traces");
     let mut out = Vec::new();
     for name in ["fuzz-23.976.jsonl.gz", "fuzz-25.jsonl.gz", "fuzz-29.97df.jsonl.gz"] {
@@ -398,6 +407,141 @@ fn invariants_hold_after_any_operations() {
     }
 }
 
+/// A project with everything that has an id in the order of the ids: the same for two that differ
+/// only in the order in which others' things came in.
+fn contents(p: &Project) -> Value {
+    fn sort(v: &mut Value) {
+        match v {
+            Value::Array(a) => {
+                a.iter_mut().for_each(sort);
+                if a.iter().all(|v| v["id"].is_string()) {
+                    a.sort_by(|x, y| x["id"].as_str().cmp(&y["id"].as_str()));
+                }
+            }
+            Value::Object(o) => o.values_mut().for_each(sort),
+            _ => {}
+        }
+    }
+    let mut v = serde_json::to_value(Project { duration: None, ..p.clone() }).expect("json");
+    sort(&mut v);
+    v
+}
+
+/// What came of two people's work from one state.
+#[derive(Default, Debug)]
+struct Two {
+    together: usize,
+    clashed: usize,
+    alike: usize,
+    undone: usize,
+    overtaken: usize,
+}
+
+fn two_people(start: usize, mine: &[Step], theirs: &[Step], seen: &mut Two) -> Result<(), String> {
+    use splice_model::ValidProject;
+    use splice_model::change::Change;
+    let projects = start_projects();
+    let base = ValidProject::check(projects[start % projects.len()].clone()).map_err(|e| format!("start: {e}"))?;
+    let (mut me, mut them) = (Editor::new(base.clone()), Editor::new(base.clone()));
+    them.ids = splice_model::edit::Ids::counter("g1-");
+    for (who, steps) in [(&mut me, mine), (&mut them, theirs)] {
+        for s in steps {
+            apply(who, s);
+        }
+    }
+    let (a, b) = (me.project().clone(), them.project().clone());
+
+    // Laid onto what it was made from it is the other state, also when it has been sent somewhere.
+    let (by_me, by_them) = (Change::between(&base, &a), Change::between(&base, &b));
+    for (change, to) in [(&by_me, &a), (&by_them, &b)] {
+        let text = serde_json::to_string(change).expect("json");
+        let sent: Change = serde_json::from_str(&text).map_err(|e| format!("it does not come back: {e}"))?;
+        if sent != *change {
+            return Err("sent, it is another change".into());
+        }
+        let got = sent.on(&base).map_err(|e| format!("not onto its own state: {e}"))?;
+        if !Change::between(&got, to).is_empty() || got.clips != to.clips || contents(&got) != contents(to) {
+            return Err("laid onto its own state it gives another".into());
+        }
+    }
+    // Together: both ways the same, and a project that can be; or neither way.
+    let both = match (by_them.on(&a), by_me.on(&b)) {
+        (Ok(x), Ok(y)) => {
+            if contents(&x) != contents(&y) {
+                return Err("mine onto theirs is not theirs onto mine".into());
+            }
+            ValidProject::check(x.to_project()).map_err(|e| format!("together: {e}"))?;
+            x
+        }
+        (Err(_), Err(_)) => {
+            seen.clashed += 1;
+            let (free, left) = by_them.as_far_as_free(&a);
+            ValidProject::check(free.to_project()).map_err(|e| format!("as far as free: {e}"))?;
+            return if left.is_empty() { Err("nothing was in the way, and yet it clashed".into()) } else { Ok(()) };
+        }
+        (x, y) => return Err(format!("only one way: {:?} and {:?}", x.err(), y.err())),
+    };
+    seen.together += 1;
+    me.absorb(&by_them).map_err(|e| format!("absorbed: {e}"))?;
+    if contents(me.project()) != contents(&both) {
+        return Err("absorbed is not laid onto".into());
+    }
+    // (What both did alike, one's undo takes back for both.)
+    let mut said = [by_me.clone(), Change::between(&b, &both)].map(|c| serde_json::to_value(c).expect("json"));
+    for v in &mut said {
+        if let Some(clips) = v["clips"].as_object_mut() {
+            clips.retain(|k, _| k == "gone" || k == "changed");
+        }
+    }
+    let alike = said[0] != said[1];
+    seen.alike += usize::from(alike);
+    // Undo takes back all of mine and nothing of theirs, and redo brings it again.
+    let mut whole = true;
+    loop {
+        match me.try_undo() {
+            Ok(true) => ValidProject::check(me.project().to_project()).map(drop).map_err(|e| format!("undone: {e}"))?,
+            Ok(false) => break,
+            Err(_) => whole = false,
+        }
+    }
+    if !whole {
+        seen.overtaken += 1;
+        return Ok(());
+    }
+    seen.undone += 1;
+    if !alike && contents(me.project()) != contents(&b) {
+        return Err("with mine undone, it is not theirs alone".into());
+    }
+    while me.try_redo().map_err(|e| format!("redone: {e}"))? {}
+    if contents(me.project()) != contents(&both) {
+        return Err("done again, it is not what it was".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn two_people_at_once() {
+    use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+    let cases = std::env::var("SPLICE_PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(96);
+    let seed: u64 = std::env::var("SPLICE_PROPTEST_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(20_261_231);
+    let config = Config { cases, failure_persistence: None, ..Config::default() };
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    let mut runner = TestRunner::new_with_rng(config, TestRng::from_seed(RngAlgorithm::ChaCha, &bytes));
+    let some = || proptest::collection::vec(step(), 1..5);
+    let seen = std::cell::RefCell::new(Two::default());
+    let result = runner.run(&(0usize..1000, some(), some()), |(start, mine, theirs)| {
+        two_people(start, &mine, &theirs, &mut seen.borrow_mut())
+            .map_err(|e| proptest::test_runner::TestCaseError::fail(format!("{e} ({start}, {mine:?}, {theirs:?})")))
+    });
+    if let Err(error) = result {
+        panic!("seed {seed}: {error}");
+    }
+    let seen = seen.into_inner();
+    println!("{seen:?}");
+    assert!(seen.together > 10 && seen.clashed > 10 && seen.undone > seen.alike + 10, "{seen:?}");
+}
+
 /// Sequences that once broke an invariant, pinned so every platform runs them.
 #[test]
 fn regressions() {
@@ -476,8 +620,8 @@ fn renamed(p: &Project) -> String {
 fn a_row_is_what_placing_one_by_one_gives() {
     let ctx = ops::Ctx { time: Time::ZERO, selected: None, linking: true, block: None };
     let (mut rows, mut cut, mut left_out) = (0, 0, 0);
-    for (n, p) in start_projects().into_iter().enumerate() {
-        let p = splice_model::ValidProject::check(p).expect("valid");
+    for (n, p) in start_projects().iter().enumerate() {
+        let p = splice_model::ValidProject::check(p.clone()).expect("valid");
         let items: Vec<ops::RowItem> = (0..5)
             .map(|k| {
                 let m = &p.media[(n + k * k) % p.media.len()];
