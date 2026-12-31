@@ -198,6 +198,7 @@ before-state that removes the cause.
 | sub-tick keyframe time | interpolates with a key time that is not a whole tick (9/26 s) | keeps the key at its nearest tick | the same interpolation with the key at that tick |
 | extract without sync lock | an extract cuts and closes up every unlocked track, also one whose sync lock is off | leaves that track as it is, as every other ripple does | the reference's logic without the clips of those tracks, which are then put back as they were |
 | extract past a linked clip | an extract that cuts or moves a clip and leaves its linked partner (locked, or without sync lock) pulls the two apart, and mostly ends their link | refuses: `edit.link-aligned`, naming the track and what to do | that refusal |
+| a title's start | a title begins no earlier (played backwards: ends no later) than what it was cut from, though it has no footage | it begins where it is dragged to | the reference's logic with an hour before each such title, given back |
 
 ### In importing, opening and validating
 

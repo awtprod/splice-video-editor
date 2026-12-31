@@ -452,6 +452,7 @@ impl SpliceApp {
         self.interchange.as_ref().is_some_and(|j| j.for_tool)
             || !self.pending.is_empty()
             || self.writer.pending > 0
+            || self.changed_file.is_some()
             || self.dialog.as_ref().is_some_and(|d| !d.only_tells())
     }
 
@@ -464,6 +465,7 @@ impl SpliceApp {
             match &self.dialog {
                 Some(Dialog::Unsaved(t)) if t == then => self.dialog = None,
                 Some(Dialog::File(b)) if b.then.as_ref() == Some(then) => self.dialog = None,
+                Some(Dialog::Changed(c)) if c.then.as_ref() == Some(then) => self.dialog = None,
                 // (The project is still saved.)
                 Some(Dialog::Saving(_)) => self.agent.called_off = Some(then.clone()),
                 _ => {}

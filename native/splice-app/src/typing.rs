@@ -25,8 +25,8 @@ pub struct Typing {
     /// again is another.
     field: Option<Id>,
     fields: u64,
-    /// Something was clicked in this frame, or chosen by a screen reader: what changes now need not
-    /// come from that field.
+    /// Something but that field was clicked in this frame, or chosen by a screen reader: what changes
+    /// now need not come from the field.
     elsewhere: bool,
 }
 
@@ -64,10 +64,20 @@ impl SpliceApp {
     /// of this frame come back in the next one.
     pub(crate) fn hold_keys(&mut self, ctx: &egui::Context) -> bool {
         let t = &mut self.typing;
-        t.elsewhere = ctx.input(|i| {
-            let other = |e: &Event| matches!(e, Event::PointerButton { .. } | Event::AccessKitActionRequest(_));
-            i.events.iter().any(other)
+        let field = t.field.and_then(|f| ctx.read_response(f));
+        // (Not what lies over it, a list for one.)
+        let in_field = |at: egui::Pos2| {
+            field.as_ref().is_some_and(|f| f.interact_rect.contains(at) && ctx.layer_id_at(at) == Some(f.layer_id))
+        };
+        let clicked: Vec<Option<egui::Pos2>> = ctx.input(|i| {
+            let at = |e: &Event| match e {
+                Event::PointerButton { pos, .. } => Some(Some(*pos)),
+                Event::AccessKitActionRequest(_) => Some(None),
+                _ => None,
+            };
+            i.events.iter().filter_map(at).collect()
         });
+        t.elsewhere = !clicked.into_iter().all(|at| at.is_some_and(in_field));
         let key = |e: &Event| {
             matches!(e, Event::Key { .. } | Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut | Event::Ime(_))
         };

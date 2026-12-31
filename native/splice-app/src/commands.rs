@@ -604,7 +604,7 @@ impl SpliceApp {
 
     /// What the status line says that an edit lost is taken back, or put right, when a later edit has made it
     /// untrue (corners that crossed on the way to their places).
-    fn correct_notes(&mut self) {
+    pub(crate) fn correct_notes(&mut self) {
         let (now, status) = (self.doc.project(), &mut self.status);
         let marks = &mut self.timeline.marks;
         if marks.noted_in.as_ref().is_some_and(|seen| ValidProject::ptr_eq(seen, now)) {
@@ -664,6 +664,7 @@ impl SpliceApp {
                 }
                 let notes = d.notes.clone();
                 self.replace_document(d);
+                let elsewhere = self.mark_open();
                 self.notify(if reference {
                     format!(
                         "Opened {} from the reference application; Save As writes it in the native format.",
@@ -674,6 +675,12 @@ impl SpliceApp {
                 });
                 if !notes.is_empty() {
                     self.notify(notes.join(" "));
+                }
+                if elsewhere {
+                    self.notify_too(format!(
+                        "{} is open in another window too: only one of them can save without being asked.",
+                        path.display()
+                    ));
                 }
             }
             Command::PlaybackResolution(r) => {
@@ -712,6 +719,7 @@ impl SpliceApp {
                 let entry = self.recoveries.get(i).cloned().ok_or("That autosave is gone.")?;
                 let d = Document::recover(&entry)?;
                 self.replace_document(d);
+                self.mark_open();
                 self.recoveries.clear();
                 self.notify("Recovered the autosaved project. Save it to keep it.");
             }
