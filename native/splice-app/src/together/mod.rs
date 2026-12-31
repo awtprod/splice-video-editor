@@ -109,6 +109,8 @@ struct Lost {
     since: Instant,
     next: Instant,
     trying: Option<Reached>,
+    /// The project as it was when it was last looked at for what the user has done since.
+    seen: Option<ValidProject>,
 }
 
 /// The project that is open is one that others work in too, or can.
@@ -697,10 +699,18 @@ impl SpliceApp {
 
     /// Sends what was done here since it was last sent. `said`: what it was, if somebody knows.
     pub(crate) fn together_send(&mut self, said: &str) {
-        let Some(at) = self.together.at.as_deref_mut().filter(|at| !at.is_lost()) else { return };
+        let Some(at) = self.together.at.as_deref_mut() else { return };
         // (While the open nests do not write back, it waits.)
         let Ok(root) = self.doc.root_project() else { return };
-        if let Some(ask) = at.seat.send(&root, said) {
+        if let Some(lost) = &mut at.lost {
+            // (Each step is one of its own when the line is back.)
+            if lost.seen.as_ref().is_none_or(|p| !ValidProject::ptr_eq(p, &root)) {
+                at.seat.note(&self.doc.as_shared(&root), said);
+                lost.seen = Some(root);
+            }
+            return;
+        }
+        while let Some(ask) = at.seat.send(&root, said) {
             if self.together.agent.is_some()
                 && let Ask::Change { change, .. } = &ask
             {
@@ -824,8 +834,8 @@ impl SpliceApp {
         {
             // (It leads from the open project to that of all: it always goes on it.)
             log::warn!("what others did does not go on the open project: {clash}");
-            if let Some(at) = self.together.at.as_deref_mut() {
-                at.seat.lose();
+            if let (Some(at), Ok(root)) = (self.together.at.as_deref_mut(), self.doc.root_project()) {
+                at.seat.lose(&root);
                 at.way.say(Ask::Again);
             }
         }
@@ -951,7 +961,7 @@ impl SpliceApp {
             return self.over("The project is not shared any more: something went wrong in Splice.".into());
         }
         let now = Instant::now();
-        at.lost = Some(Lost { since: now, next: now, trying: None });
+        at.lost = Some(Lost { since: now, next: now, trying: None, seen: None });
         // (Whoever waits for a word waits for nothing: it does not come over another line.)
         let waits = at.saving.drain(..).chain(at.claiming.drain(..));
         waits.for_each(|tx| drop(tx.send(Err(NO_WORD.into()))));

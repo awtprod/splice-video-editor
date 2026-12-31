@@ -29,7 +29,7 @@ fn change(h: &mut Hub, who: Who, f: impl FnOnce(&mut Editor) -> bool) -> Tell {
     let mut e = editor(h.state(), &format!("t-{who}-"));
     assert!(f(&mut e), "the edit was refused");
     let change = Box::new(Change::between(h.state(), e.project()));
-    let say = h.take(who, Ask::Change { n: 1, change, said: String::new(), apart: false }, Instant::now());
+    let say = h.take(who, Ask::Change { n: 1, change, said: String::new() }, Instant::now());
     let own = say.into_iter().find(|(to, _)| *to == To::One(who));
     own.expect("an answer").1
 }
@@ -283,7 +283,7 @@ fn what_is_said_while_the_host_holds_everybody_up_counts_afterwards_in_order() {
     let work = |h: &Hub, who: Who, n, clip: &str, v| {
         let mut e = editor(h.state(), &format!("t-{who}-"));
         assert!(volume(&mut e, clip, v));
-        Ask::Change { n, change: Box::new(Change::between(h.state(), e.project())), said: String::new(), apart: false }
+        Ask::Change { n, change: Box::new(Change::between(h.state(), e.project())), said: String::new() }
     };
     assert_eq!(h.take(a, Ask::Hold(true), now), Say::new(), "the host alone");
     assert_eq!(h.take(HOST, Ask::Hold(true), now), vec![(To::One(HOST), Tell::Held)]);
@@ -346,7 +346,7 @@ fn who_loses_the_line_while_held_up_says_it_again() {
     let mut e = editor(h.state(), "t-");
     assert!(title(&mut e, 100));
     let change = Box::new(Change::between(h.state(), e.project()));
-    let ask = || Ask::Change { n: 1, change: change.clone(), said: String::new(), apart: false };
+    let ask = || Ask::Change { n: 1, change: change.clone(), said: String::new() };
     h.take(HOST, Ask::Hold(true), now);
     h.take(a, ask(), now);
     h.lose(a, now);

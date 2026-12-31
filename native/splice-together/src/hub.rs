@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use splice_model::change::{Change, Does, Thing, Whole};
 use splice_model::{Time, ValidProject};
 
-use crate::seat;
 use crate::words::{self, Ask, Claim, Did, HOST, Member, Place, Tell, Welcome, Who};
 
 /// The most members at once.
@@ -21,7 +20,7 @@ const TOLD: usize = 60;
 const CLAIM_ENDS: Duration = Duration::from_secs(600);
 const COMES_BACK: Duration = Duration::from_secs(120);
 /// How many of a member's changes are remembered: more are not on their way at once.
-const REMEMBERED: usize = seat::ON_THEIR_WAY;
+const REMEMBERED: usize = crate::seat::ON_THEIR_WAY;
 /// How much of what the members say waits while the host holds them up: more than all of them can
 /// have on their way.
 const HELD: usize = MEMBERS * REMEMBERED * 2;
@@ -257,7 +256,7 @@ impl Hub {
         let there: Vec<Who> = heard.chain(&self.lost).map(|s| s.member.id).collect();
         let mut say = self.release(|c| !there.contains(&c.who));
         say.extend(match ask.tidied() {
-            Ask::Change { n, change, said, apart } => self.change(who, n, change, said, apart),
+            Ask::Change { n, change, said } => self.change(who, n, change, said),
             Ask::Place(place) => {
                 if let Some(s) = self.members.iter_mut().find(|s| s.member.id == who) {
                     s.member.place = place.clone();
@@ -314,16 +313,13 @@ impl Hub {
         say
     }
 
-    fn change(&mut self, who: Who, n: u64, mut change: Box<Change>, said: String, apart: bool) -> Say {
+    fn change(&mut self, who: Who, n: u64, change: Box<Change>, said: String) -> Say {
         let refuse = |why: String| vec![(To::One(who), Tell::Refused { n, why })];
         let Some(Member { name, agent, .. }) = self.member(who).cloned() else { return Vec::new() };
-        let (next, clashes) = seat::lay(&change, apart, &self.state);
-        if let Some(clash) = clashes.first() {
-            *change = Change::between(&self.state, &next);
-            if change.is_empty() {
-                return refuse(seat::in_the_way(clash, &self.state));
-            }
-        }
+        let next = match change.on(&self.state) {
+            Ok(next) => next,
+            Err(clash) => return refuse(crate::seat::in_the_way(&clash, &self.state)),
+        };
         if agent && let Some(why) = self.claimed(who, &change, &next) {
             return refuse(why);
         }

@@ -137,15 +137,12 @@ pub struct Welcome {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Ask {
-    /// Theirs number `n`. `said`: what it is, in their own words. `apart`: it is more than one step, so
-    /// that what is in nobody's way is done though something else in it is ([`crate::seat::lay`]).
+    /// Theirs number `n`. `said`: what it is, in their own words.
     Change {
         n: u64,
         change: Box<Change>,
         #[serde(default)]
         said: String,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        apart: bool,
     },
     Place(Place),
     /// They are called something else.
@@ -229,7 +226,7 @@ impl Ask {
     pub(crate) fn tidied(self) -> Ask {
         match self {
             Ask::Place(p) => Ask::Place(p.tidied()),
-            Ask::Change { n, change, said, apart } => Ask::Change { n, change, said: line(&said), apart },
+            Ask::Change { n, change, said } => Ask::Change { n, change, said: line(&said) },
             Ask::Claim(mut c) => {
                 (c.nests, c.clips) = (ids(c.nests, 64), ids(c.clips, CLIPS));
                 c.what = line(&c.what);

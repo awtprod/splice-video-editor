@@ -27,6 +27,8 @@ struct Person {
 struct Room {
     hub: Hub,
     people: Vec<Person>,
+    /// How much the hub has heard.
+    heard: usize,
 }
 
 impl Room {
@@ -47,7 +49,7 @@ impl Room {
             let Some((To::One(_), Tell::Welcome(w))) = say.first() else { panic!("no welcome") };
             people.push(person(who, &w.ids));
         }
-        Room { hub, people }
+        Room { hub, people, heard: 0 }
     }
 
     fn deliver(&mut self, say: Say) {
@@ -68,6 +70,7 @@ impl Room {
     /// The hub hears one thing of somebody.
     fn hub_hears(&mut self, i: usize) -> bool {
         let Some(ask) = self.people[i].from.pop_front().map(sent) else { return false };
+        self.heard += 1;
         let who = self.people[i].seat.me;
         let say = self.hub.take(who, ask, Instant::now());
         self.deliver(say);
@@ -83,10 +86,7 @@ impl Room {
             Tell::Welcome(w) => p.seat.again(w, &root).expect("a project"),
             t => match p.seat.take(t, &root) {
                 Ok(m) => m,
-                Err(_) => {
-                    p.from.push_back(Ask::Again);
-                    return true;
-                }
+                Err(_) => panic!("what the hub has can always be followed"),
             },
         };
         p.editor.absorb(&moved.change).expect("what is told fits the project that is open");
@@ -99,10 +99,18 @@ impl Room {
 
     fn sends(&mut self, i: usize) -> bool {
         let p = &mut self.people[i];
-        let ask = p.seat.send(&p.editor.project().clone(), "");
-        let some = ask.is_some();
-        p.from.extend(ask);
-        some
+        let (root, before) = (p.editor.project().clone(), p.from.len());
+        while let Some(ask) = p.seat.send(&root, "") {
+            p.from.push_back(ask);
+        }
+        p.from.len() > before
+    }
+
+    /// Somebody does something, and their window looks what that was.
+    fn does(&mut self, i: usize, what: impl FnOnce(&mut Editor) -> bool) {
+        let p = &mut self.people[i];
+        assert!(what(&mut p.editor));
+        p.seat.note(&p.editor.project().clone(), "");
     }
 
     /// The line to somebody is cut, whatever was on it, and they come back. (The hub may not have
@@ -180,7 +188,13 @@ fn whatever_they_do_all_end_with_the_same() {
                 cuts += 1;
             }
             match dice.below(5) {
-                0 => anything(&mut room.people[i].editor, &mut dice),
+                0 => {
+                    let p = &mut room.people[i];
+                    anything(&mut p.editor, &mut dice);
+                    if dice.below(3) > 0 {
+                        p.seat.note(&p.editor.project().clone(), "");
+                    }
+                }
                 1 => {
                     room.sends(i);
                 }
@@ -341,8 +355,8 @@ fn what_stays_of_a_step_is_what_is_undone() {
         }
         r.settle();
         r.all_alike();
-        // (Told of as one, they go or stay as one; but not after the line was lost.)
-        let stays = one_sent || cut && !heard;
+        // (Told of as one, they go or stay as one, also after the line was lost.)
+        let stays = one_sent;
         let (told, depth) = (&r.people[1].told, r.people[1].editor.undo_depth());
         assert_eq!((told.len(), depth), (1, usize::from(stays)), "{n}: {told:?}");
         assert_eq!(r.hub.state().clip("c1").and_then(|c| c.volume), stays.then_some(0.5), "{n}");
@@ -407,16 +421,15 @@ fn who_was_cut_off_keeps_what_still_goes_on_it() {
     let mut r = two();
     r.settle();
     // Cut off: both go on by themselves.
-    volume(&mut r.people[1].editor, "c1", 0.5);
-    volume(&mut r.people[1].editor, "c2", 0.5);
-    title(&mut r.people[1].editor, 300);
+    r.does(1, |e| volume(e, "c1", 0.5));
+    r.does(1, |e| volume(e, "c2", 0.5));
+    r.does(1, |e| title(e, 300));
     volume(&mut r.people[0].editor, "c1", 0.9);
     delete(&mut r.people[0].editor, "c3", false);
     r.sends(0);
     r.hub_hears(0);
-    r.people[1].to.clear();
     // Back again: the whole project comes, theirs is laid onto it.
-    r.people[1].from.push_back(Ask::Again);
+    r.cut(1, true, false);
     r.settle();
     r.all_alike();
     let p = r.hub.state();
@@ -426,17 +439,17 @@ fn who_was_cut_off_keeps_what_still_goes_on_it() {
     assert!(r.people[1].told.len() == 1 && r.people[1].told[0].contains("c1"), "{:?}", r.people[1].told);
 }
 
-/// All that was done without the line goes as one when it is back: of that too only what somebody else
-/// touches in that moment is lost, once or twice, before it is sent or on its way.
+/// Of what was done without the line only what somebody else touches is lost when it is back: also just
+/// then, before it is sent or on its way, and when the line is lost once more with the word on it.
 #[test]
 fn who_comes_back_loses_no_more_than_what_others_touch_just_then() {
-    let flags = |n: u32| (n & 1 > 0, n & 2 > 0, n & 4 > 0, n & 8 > 0);
-    for (n, (sent, heard, again, late)) in (0..16).map(|n| (n, flags(n))) {
+    let flags = |n: u32| (n & 1 > 0, n & 2 > 0, n & 4 > 0, n & 8 > 0, n & 16 > 0);
+    for (n, (sent, heard, again, late, arrived)) in (0..32).map(|n| (n, flags(n))) {
         let mut r = two();
         r.settle();
         let steps: [fn(&mut Editor) -> bool; 4] =
             [|e| volume(e, "c1", 0.5), |e| volume(e, "c2", 0.5), |e| title(e, 300), |e| delete(e, "c4", false)];
-        assert!(steps.iter().all(|step| step(&mut r.people[1].editor)));
+        steps.into_iter().for_each(|step| r.does(1, step));
         r.cut(1, true, false);
         if sent {
             r.sends(1);
@@ -450,7 +463,7 @@ fn who_comes_back_loses_no_more_than_what_others_touch_just_then() {
         }
         if late {
             r.sends(1);
-            // (The line is lost once more, with that on it or not.)
+            while arrived && r.hub_hears(1) {}
             r.cut(1, true, false);
         }
         r.settle();
@@ -459,7 +472,11 @@ fn who_comes_back_loses_no_more_than_what_others_touch_just_then() {
         let loud = |id: &str| p.clip(id).and_then(|c| c.volume);
         assert_eq!((loud("c1"), loud("c2"), p.clips.len()), (Some(0.9), Some(0.5), 6 + touched.len() - 1), "{n}");
         assert_eq!(loud("c4"), again.then_some(0.9), "{n}");
-        assert!((1..=touched.len()).contains(&r.people[1].told.len()), "{n}: {:?}", r.people[1].told);
+        // Each is told of once, by its name or as one more.
+        let told = r.people[1].told.join(" ");
+        let more = told.matches("1 more").count();
+        assert_eq!(r.people[1].told.len() + more, touched.len(), "{n}: {told}");
+        assert!(told.contains("c1") && told.contains("c4") == (again && more == 0), "{n}: {told}");
         // What is left is what can be undone.
         let left = steps.len() - touched.len();
         assert_eq!(r.people[1].editor.undo_depth(), left, "{n}");
@@ -472,4 +489,141 @@ fn who_comes_back_loses_no_more_than_what_others_touch_just_then() {
         assert!(touched.iter().all(|clip| volume(&mut theirs, clip, 0.9)));
         assert!(alike(r.hub.state(), theirs.project()), "{n}");
     }
+}
+
+/// Two put something in one place while the line of one of them is lost, or just when it is back: that
+/// costs who comes back what they put there, and nothing else.
+#[test]
+fn one_thing_in_the_place_of_another_costs_nothing_else() {
+    for (before, moved) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut r = two();
+        r.settle();
+        for clip in ["c0", "c1", "c2"] {
+            r.does(1, |e| volume(e, clip, 0.5));
+        }
+        r.does(1, |e| if moved { put(e, "c5", 300, 1) } else { title(e, 300) });
+        r.does(1, |e| delete(e, "c3", false));
+        if !before {
+            r.cut(1, true, false);
+            r.sends(1);
+        }
+        assert!(if moved { put(&mut r.people[0].editor, "c4", 300, 1) } else { title(&mut r.people[0].editor, 300) });
+        r.sends(0);
+        r.hub_hears(0);
+        if before {
+            r.cut(1, true, false);
+        }
+        r.settle();
+        r.all_alike();
+        let p = r.hub.state();
+        assert!(p.clip("c3").is_none() && p.clips.len() == if moved { 5 } else { 6 });
+        assert!(["c0", "c1", "c2"].iter().all(|c| p.clip(c).and_then(|c| c.volume) == Some(0.5)));
+        assert_eq!((r.people[1].told.len(), r.people[1].editor.undo_depth()), (1, 4), "{:?}", r.people[1].told);
+    }
+}
+
+/// A number that is drawn along without the line is one step, and what is done beyond the most steps that
+/// can wait gets there as well.
+#[test]
+fn steps_that_wait_do_not_pile_up() {
+    let mut r = two();
+    r.settle();
+    (1..=300).for_each(|i| r.does(1, |e| volume(e, "c1", 0.001 * f64::from(i))));
+    r.does(1, |e| opacity(e, "c1", 50.0));
+    r.sends(1);
+    assert_eq!(r.people[1].from.len(), 2);
+    // (One that is on its way is not touched any more.)
+    r.does(1, |e| opacity(e, "c1", 40.0));
+    r.settle();
+    assert_eq!(r.hub.state().clip("c1").and_then(|c| c.opacity), Some(40.0));
+    // One that comes to nothing is none, and the one before it is not taken for it.
+    r.does(1, |e| volume(e, "c2", 0.5));
+    r.does(1, |e| volume(e, "c3", 0.5));
+    r.does(1, Editor::undo);
+    r.does(1, |e| opacity(e, "c2", 50.0));
+    r.does(1, Editor::undo);
+    r.does(1, |e| volume(e, "c2", 0.7));
+    r.settle();
+    r.all_alike();
+    let loud = |r: &Room, id: &str| r.hub.state().clip(id).and_then(|c| c.volume);
+    assert_eq!((loud(&r, "c1"), loud(&r, "c2"), loud(&r, "c3")), (Some(0.3), Some(0.7), None));
+    (0..700).for_each(|i| r.does(1, |e| volume(e, &format!("c{}", i % 6), f64::from(i + 1) / 1000.0)));
+    let heard = r.heard;
+    r.cut(1, true, false);
+    r.settle();
+    r.all_alike();
+    assert_eq!((loud(&r, "c3"), loud(&r, "c2"), r.heard - heard), (Some(0.7), Some(0.699), 201));
+    assert!(r.people[1].told.is_empty());
+}
+
+/// What somebody was told is not kept does not come back when what was in its way is gone: neither a step
+/// that waits, nor one that was on its way when the line was lost.
+#[test]
+fn what_was_not_kept_does_not_come_back_by_itself() {
+    for on_its_way in [false, true] {
+        let mut r = two();
+        r.settle();
+        r.does(1, |e| volume(e, "c1", 0.5));
+        if on_its_way {
+            r.sends(1);
+        }
+        for step in [(|e| volume(e, "c1", 0.9)) as fn(&mut Editor) -> bool, Editor::undo] {
+            assert!(step(&mut r.people[0].editor));
+            r.sends(0);
+            r.hub_hears(0);
+            // (Of the undo it hears by the project that comes when the line is back.)
+            while r.people[1].told.is_empty() && r.hears(1) {}
+        }
+        if on_its_way {
+            r.cut(1, true, false);
+        }
+        r.settle();
+        r.all_alike();
+        assert_eq!(r.hub.state().clip("c1").and_then(|c| c.volume), None);
+        assert_eq!((r.people[1].told.len(), r.people[1].editor.undo_depth()), (1, 0));
+    }
+}
+
+/// One step comes back just when another is lost: that is no part of what is lost.
+#[test]
+fn what_is_lost_is_told_apart_from_what_comes_back() {
+    let mut r = two();
+    r.settle();
+    r.does(1, |e| volume(e, "c1", 0.5) && volume(e, "c3", 0.5));
+    r.does(1, |e| volume(e, "c2", 0.5));
+    r.sends(1);
+    let host = |r: &mut Room, step: fn(&mut Editor) -> bool| {
+        assert!(step(&mut r.people[0].editor));
+        r.sends(0);
+        r.hub_hears(0);
+    };
+    host(&mut r, |e| volume(e, "c1", 0.9));
+    while r.hears(1) {}
+    host(&mut r, |e| e.undo() && volume(e, "c2", 0.9));
+    let p = &mut r.people[1];
+    let root = p.editor.project().clone();
+    let lost = p.seat.take(&p.to.pop_front().expect("told"), &root).expect("followed").lost.expect("one is lost");
+    let without = lost.back.on(&root).expect("it leads from there");
+    let loud = |id: &str| without.clip(id).and_then(|c| c.volume);
+    assert_eq!((loud("c1"), loud("c2"), loud("c3")), (Some(0.9), None, None));
+}
+
+/// A window that could not take in what others did asks for everything again, and takes back nothing of theirs.
+#[test]
+fn what_a_window_did_not_take_in_stays() {
+    let mut r = two();
+    r.settle();
+    r.does(1, |e| volume(e, "c1", 0.5));
+    assert!(volume(&mut r.people[0].editor, "c2", 0.9));
+    r.sends(0);
+    r.hub_hears(0);
+    let p = &mut r.people[1];
+    let root = p.editor.project().clone();
+    assert!(!p.seat.take(&p.to.pop_front().expect("told"), &root).expect("followed").change.is_empty());
+    p.seat.lose(&root);
+    p.from.push_back(Ask::Again);
+    r.settle();
+    r.all_alike();
+    let loud = |id: &str| r.hub.state().clip(id).and_then(|c| c.volume);
+    assert_eq!((loud("c1"), loud("c2")), (Some(0.5), Some(0.9)));
 }

@@ -578,6 +578,64 @@ fn a_copy_saved_while_the_line_is_lost_leaves_the_names_of_files_alone() {
     assert!(copy.project().media.iter().all(|m| splice_app::document::resolve_media(m, copy.base_dir()).is_some()));
 }
 
+/// Each thing done without the line is a step of its own when it is back: what is in somebody's way goes,
+/// all else stays. Also around a copy saved meanwhile, whose names for files nobody hears of.
+#[test]
+fn what_is_done_without_the_line_goes_step_by_step() {
+    let dir = common::scratch("together-steps");
+    let (mut host, _) = from_its_folder(&dir, with_clips(&dir));
+    let title = |a: &mut SpliceApp, at: i64| {
+        a.new_title(Time::from_secs(at)).expect("a title");
+        a.selection.iter().next().expect("it is selected").clone()
+    };
+    let titles = [20, 30, 40].map(|at| title(&mut host, at));
+    let before = names(host.doc.project());
+    together(&mut host, Do::Share);
+    let (mut guest, wire) = joined_by_wire(&dir, &mut host);
+    common::wait_probes(&mut guest);
+    same(&mut [&mut host, &mut guest]);
+    let (steps, done) = (guest.doc.editor.undo_depth(), count(&host));
+
+    wire.deaf.store(true, Ordering::Release);
+    wire.cut();
+    until(&mut [&mut host, &mut guest], "being noticed", |a| lost(a[1]));
+    let opacity = |clip: &ClipId, v: f64| {
+        let look = ClipLook { opacity: Some(v), ..Default::default() };
+        Command::SetLook(clip.clone(), look)
+    };
+    let step = |guest: &mut SpliceApp, what: Command| {
+        guest.pending.push(what);
+        guest.run_pending();
+    };
+    step(&mut guest, opacity(&titles[0], 20.0));
+    title(&mut guest, 60);
+    std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+    step(&mut guest, Command::SaveAs(dir.join("elsewhere/copy.splice")));
+    common::settle(&mut guest);
+    assert_ne!(names(guest.doc.project()), before);
+    step(&mut guest, opacity(&titles[1], 20.0));
+    step(&mut guest, opacity(&titles[2], 20.0));
+    let theirs = title(&mut host, 60);
+    host.run_pending();
+    until(&mut [&mut host], "its counting", |a| count(a[0]) > done);
+    step(&mut host, opacity(&titles[2], 90.0));
+    until(&mut [&mut host], "its counting", |a| count(a[0]) == done + 2);
+
+    wire.deaf.store(false, Ordering::Release);
+    until(&mut [&mut host, &mut guest], "being back", |a| !lost(a[1]));
+    assert!(said(&guest).contains("not kept") && said(&guest).contains("1 more"), "{}", said(&guest));
+    same(&mut [&mut host, &mut guest]);
+    let p = root(&host);
+    let looks = titles.each_ref().map(|t| p.clip(t).and_then(|c| c.opacity));
+    assert_eq!(looks, [Some(20.0), Some(20.0), Some(90.0)]);
+    let others = p.clips.iter().filter(|c| c.title.as_ref().is_some_and(|t| !t.is_empty()) && !titles.contains(&c.id));
+    let there: Vec<&ClipId> = others.map(|c| &c.id).collect();
+    assert_eq!(there, [&theirs]);
+    assert_eq!((names(&p), names(guest.doc.project())), (before.clone(), before));
+    assert_eq!(count(&host), done + 4, "the two that stay, and no word of the names");
+    assert_eq!(guest.doc.editor.undo_depth(), steps + 2);
+}
+
 /// Cameras call their files alike. What a file is called from one copy's folder, another one is called
 /// from the next copy's.
 #[test]

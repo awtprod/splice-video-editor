@@ -244,6 +244,12 @@ impl Document {
         self.autosave_key = autosave_key(None);
     }
 
+    /// `root`, the whole project, with the names that files have where it is shared.
+    pub(crate) fn as_shared(&self, root: &ValidProject) -> ValidProject {
+        let names = self.shared_names.as_ref().filter(|names| !names.is_empty());
+        names.and_then(|names| renamed_files(root, &|v| names.get(v).cloned())).unwrap_or_else(|| root.clone())
+    }
+
     /// The files by other names in every state of every open sequence ([`Editor::rename_files`]).
     fn rename_files(&mut self, name: &dyn Fn(&str) -> Option<String>) {
         self.editor.rename_files(name);
