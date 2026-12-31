@@ -10,6 +10,7 @@ use splice_model::change::Change;
 use splice_model::edit::project_ops;
 use splice_model::edit::session::Editor;
 use splice_together::hub::{Hub, MEMBERS, Say, To};
+use splice_together::seat::ON_THEIR_WAY;
 use splice_together::words::{Ask, Claim, HOST, Place, Tell, Who};
 
 fn hub(clips: i64) -> Hub {
@@ -221,10 +222,108 @@ fn who_lost_the_line_comes_back_with_what_they_had() {
     [ann, ben].into_iter().for_each(|who| drop(h.take(HOST, Ask::Remove(who), now)));
     h.take(b, Ask::Bye, now);
     assert!([ann, ben, b, HOST].iter().all(|w| h.come_back(*w, now).is_err()));
-    // An agent not where agents are not let in any more.
+    // An agent not where agents are not let in any more, nor anybody while there is no room: both may
+    // change, and who they were is kept for that.
     let c = come(&mut h, "Claude", true);
-    h.agents = false;
-    assert!(h.come_back(c, now).expect_err("kept out").contains("AI agents"));
+    for lost in [false, true] {
+        if lost {
+            h.lose(c, now);
+        }
+        h.agents = false;
+        assert!(h.come_back(c, now).expect_err("kept out").contains("AI agents"));
+        assert_eq!(h.is_now(c).is_some(), !lost);
+    }
+    h.agents = true;
+    let mut last = HOST;
+    while h.members().count() < MEMBERS {
+        last = come(&mut h, "", false);
+    }
+    assert!(h.come_back(c, now).expect_err("full").contains("no more can join"));
+    h.leave(last);
+    assert!(h.come_back(c, now).is_ok() && h.come("x", false, now).is_err());
+    assert!(h.come_back(c, now).is_ok(), "who is in has a place");
+}
+
+/// While the host may be about to leave the project, nobody hears that something counts.
+#[test]
+fn what_is_said_while_the_host_holds_everybody_up_counts_afterwards_in_order() {
+    let mut h = hub(4);
+    let now = Instant::now();
+    let (a, b) = (come(&mut h, "Ann", false), come(&mut h, "Ben", false));
+    let work = |h: &Hub, who: Who, n, clip: &str, v| {
+        let mut e = editor(h.state(), &format!("t-{who}-"));
+        assert!(volume(&mut e, clip, v));
+        Ask::Change { n, change: Box::new(Change::between(h.state(), e.project())), said: String::new() }
+    };
+    assert_eq!(h.take(a, Ask::Hold(true), now), Say::new(), "the host alone");
+    assert_eq!(h.take(HOST, Ask::Hold(true), now), vec![(To::One(HOST), Tell::Held)]);
+    let was = h.state().clone();
+    let (one, two) = (work(&h, a, 1, "c1", 0.5), work(&h, b, 1, "c3", 0.7));
+    assert_eq!((h.take(a, one, now), h.take(b, two, now), h.take(a, Ask::Save, now)), Default::default());
+    assert_eq!(*h.state(), was);
+    // Where they are is told all the same, and the host does what it likes.
+    assert!(matches!(&h.take(a, Ask::Place(Place::default()), now)[..], [(_, Tell::Place(..))]));
+    assert!(matches!(change(&mut h, HOST, |e| volume(e, "c2", 0.4)), Tell::Taken { .. }));
+    assert_eq!(h.take(a, Ask::Hold(false), now), Say::new(), "and the host alone lets them go on");
+
+    let say = h.take(HOST, Ask::Hold(false), now);
+    let taken: Vec<Who> = say
+        .iter()
+        .filter_map(|(to, t)| match (to, t) {
+            (To::One(w), Tell::Taken { .. }) => Some(*w),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(taken, [a, b]);
+    assert_eq!(say.last(), Some(&(To::One(HOST), Tell::Save(a))));
+    let of = |id: &str| h.state().clips.find(id).and_then(|c| c.volume);
+    assert_eq!((of("c1"), of("c2"), of("c3")), (Some(0.5), Some(0.4), Some(0.7)));
+    // From here on it is as it was before.
+    let three = work(&h, a, 2, "c1", 0.9);
+    assert!(h.take(a, three, now).iter().any(|(to, t)| *to == To::One(a) && matches!(t, Tell::Taken { .. })));
+    assert_eq!(h.take(HOST, Ask::Hold(false), now), Say::new());
+}
+
+/// Who loses the line meanwhile says what was not taken once more, and it counts once.
+#[test]
+fn who_loses_the_line_while_held_up_says_it_again() {
+    let mut h = hub(2);
+    let now = Instant::now();
+    let a = come(&mut h, "Ann", false);
+    let mut e = editor(h.state(), "t-");
+    assert!(title(&mut e, 100));
+    let change = Box::new(Change::between(h.state(), e.project()));
+    let ask = || Ask::Change { n: 1, change: change.clone(), said: String::new() };
+    h.take(HOST, Ask::Hold(true), now);
+    h.take(a, ask(), now);
+    h.lose(a, now);
+    let (me, say) = h.come_back(a, now).expect("back");
+    assert!(matches!(&say[0].1, Tell::Welcome(w) if w.taken.is_empty()));
+    assert_eq!(h.take(me, ask(), now), Say::new());
+    let say = h.take(HOST, Ask::Hold(false), now);
+    assert_eq!(say.iter().filter(|(_, t)| matches!(t, Tell::Taken { .. })).count(), 1);
+    assert_eq!(h.state().clips.iter().count(), 3);
+}
+
+#[test]
+fn no_more_waits_than_everybody_can_have_on_their_way() {
+    let mut h = hub(1);
+    let now = Instant::now();
+    let (a, b) = (come(&mut h, "Ann", false), come(&mut h, "Ben", false));
+    h.take(HOST, Ask::Hold(true), now);
+    let mut said = 0;
+    let say = loop {
+        let say = h.take(a, Ask::Name("Ann".into()), now);
+        if !say.is_empty() {
+            break say;
+        }
+        said += 1;
+    };
+    assert!((MEMBERS * ON_THEIR_WAY..100_000).contains(&said), "{said}");
+    assert!(matches!(&say[0], (To::Last(w), Tell::Over(_)) if *w == a), "{say:?}");
+    assert_eq!(h.members().map(|m| m.id).collect::<Vec<_>>(), [HOST, b]);
+    h.take(HOST, Ask::Hold(false), now);
+    assert_eq!(h.members().count(), 2);
 }
 
 #[test]

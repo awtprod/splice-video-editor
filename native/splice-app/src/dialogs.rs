@@ -1007,15 +1007,15 @@ impl SpliceApp {
         if self.agent.called_off.take().is_some_and(|c| c == then) {
             return;
         }
+        // (That question may stay open for long.)
+        if then == Then::Quit && self.queue_holds_quit() {
+            return;
+        }
         if !self.together_lets_go(&then) {
             return self.leave_for(then);
         }
         match then {
-            Then::Quit => {
-                if !self.queue_holds_quit() {
-                    self.close_now = true;
-                }
-            }
+            Then::Quit => self.close_now = true,
             Then::OpenDialog => self.open_file_dialog(Purpose::Open),
             Then::Join(to) => self.start_joining(*to),
             Then::NewProject => {
@@ -1416,6 +1416,7 @@ impl SpliceApp {
                             if then == Then::Quit {
                                 self.discard_on_exit = true;
                             }
+                            self.together_settled();
                             self.continue_with(then.clone());
                         }
                         if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {

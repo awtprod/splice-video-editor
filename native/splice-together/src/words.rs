@@ -161,6 +161,9 @@ pub enum Ask {
     Remove(Who),
     /// The host alone: where the project's file is now.
     File(Option<String>),
+    /// The host alone: what the others say from now on waits, or waits no more. (While the project
+    /// is about to be left, nobody is told that something counts which would then be lost.)
+    Hold(bool),
     /// They leave.
     Bye,
 }
@@ -191,6 +194,8 @@ pub enum Tell {
     Saved(Result<(), String>),
     /// Where the project's file is now.
     File(Option<String>),
+    /// To the host: that was all until the others are not held up any more ([`Ask::Hold`]).
+    Held,
     /// It is over, and why. (The last thing somebody hears.)
     Over(String),
     /// The host has sent them away. (So is this.)

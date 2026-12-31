@@ -379,13 +379,13 @@ impl SpliceApp {
         }
         let tool = job.tool;
         let looks = matches!(tool.kind, Kind::Look | Kind::Picture);
-        at.news.call(job.came, looks && tool.name != "work_together");
+        at.news.call(job.came, tool.name, &job.args, &nests);
         // (These are about nothing that it could have read wrongly.)
         let always = looks || ["undo", "release_work", "save_project"].contains(&tool.name);
         let changes = tool.kind == Kind::Change;
-        if !always && let Some(what) = at.news.concerns(tool.name, &job.args, &nests, changes) {
+        if !always && let Some((what, how)) = at.news.concerns(tool.name, &job.args, &nests, changes) {
             return Some(format!(
-                "Nothing was done, because what this call is about has changed since you last looked. {what}. Read it again (list_clips, list_markers_and_captions), then call this once more for how it is now."
+                "Nothing was done, because what this call is about has changed since you last read it. {what}. Read it again with {how}, then call this once more for how it is now."
             ));
         }
         a.doing.clone_from(&job.says);
@@ -405,8 +405,8 @@ impl SpliceApp {
         }
         let got = self.kept_together(got);
         let Some(at) = self.together.at.as_deref_mut() else { return got };
-        if got.is_ok() {
-            at.news.looked();
+        if let Ok(seen) = &got {
+            at.news.looked(&seen.text);
         }
         let Some(news) = at.news.tell() else { return got };
         match got {

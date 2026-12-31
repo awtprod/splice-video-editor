@@ -145,8 +145,14 @@ struct Host {
     posted: find::Posted,
     /// The project's file, as the others were told.
     file: Option<PathBuf>,
-    /// Who wants it saved once the save under way is done.
+    /// Who wants it saved once the save under way is done, or once it is not left after all.
     save_next: Option<Who>,
+    /// The others are held up ([`Ask::Hold`]): the project is about to be left.
+    holds: bool,
+    /// How often others have changed something, and how often when it was last clear what becomes
+    /// of unsaved work: there was none, or the user has said so.
+    came: u64,
+    settled: u64,
 }
 
 #[derive(Default)]
@@ -335,7 +341,7 @@ impl SpliceApp {
         posted.write(&sharing.invitation().here());
         let mut at = Shared::new(way, seat);
         at.members = vec![Member { id: HOST, name: self.together_name(), agent: false, place: Place::default() }];
-        at.host = Some(Host { sharing, posted, file, save_next: None });
+        at.host = Some(Host { sharing, posted, file, save_next: None, holds: false, came: 0, settled: 0 });
         self.together.at = Some(Box::new(at));
         self.notify("This project is shared now: others on this computer can join it.");
         Ok(())
@@ -441,51 +447,100 @@ impl SpliceApp {
         self.together_send("");
         // (The hub hears of it after everything that was said until now, and ends the way to here.)
         drop(self.together.at.as_deref_mut().and_then(|at| at.host.take()));
-        let until = Instant::now() + LAST_WORDS;
-        while let Some(at) = self.together.at.as_deref() {
-            match at.way.next() {
-                Ok(Some(Tell::Save(_))) => {}
-                Ok(Some(tell)) => self.hear_together(tell),
-                Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(1)),
-                Ok(None) => {
-                    log::warn!("the shared project did not end in time: something others did last may be missing");
-                    break;
-                }
-                Err(Ended) => break,
-            }
-        }
+        self.hear_out();
         self.together.at = None;
         Ok(())
     }
 
-    /// The open project is about to be given up for `then`, and whether its unsaved work may go has
-    /// been asked: if it is shared here, that ends now. False when the others' last work came in
-    /// with that, so that it is to be asked again.
-    pub(crate) fn together_lets_go(&mut self, then: &Then) -> bool {
+    /// Takes in what the others have done until the hub says that this was all.
+    fn hear_out(&mut self) {
+        let mut until = Instant::now() + LAST_WORDS;
+        while let Some(at) = self.together.at.as_deref_mut() {
+            match at.way.next() {
+                Ok(Some(Tell::Held)) | Err(Ended) => return,
+                Ok(Some(Tell::Save(who))) => at.host.iter_mut().for_each(|h| h.save_next = Some(who)),
+                Ok(Some(tell)) => {
+                    self.hear_together(tell);
+                    until = Instant::now() + LAST_WORDS;
+                }
+                Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(1)),
+                Ok(None) => {
+                    log::warn!("the shared project did not answer: something others did last may be missing");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The host's side of the project that is shared here.
+    fn as_host(&mut self) -> Option<&mut Host> {
+        self.together.at.as_deref_mut()?.host.as_mut()
+    }
+
+    /// The open project is about to be given up for `then`: if it is shared here, what the others
+    /// have done comes in now, and what they do from now on waits, uncounted, until it is known
+    /// whether it really goes. (It may not: the other project may not open.)
+    pub(crate) fn together_waits(&mut self, then: &Then) {
         let chooses = match then {
             // (These only ask what is to be opened.)
             Then::OpenDialog | Then::NewProject => true,
             Then::Open(p) => crate::interchange::OpenAs::for_path(p) == crate::interchange::OpenAs::Foreign,
-            Then::Quit => self.queue.unfinished() > 0,
             _ => false,
         };
-        if chooses || !self.shares() {
-            return true;
+        if chooses || self.as_host().is_none_or(|h| h.holds) {
+            return;
         }
-        let saved = !self.doc.dirty();
-        if let Err(why) = self.end_sharing() {
+        if let Err(why) = self.voice_lets_go().and_then(|()| self.doc.root_project().map(drop)) {
             log::warn!("what others did last is not in the project that is left: {why}");
+            return;
         }
-        !(saved && self.doc.dirty())
+        self.together_send("");
+        let Some(at) = self.together.at.as_deref_mut() else { return };
+        at.way.say(Ask::Hold(true));
+        at.host.iter_mut().for_each(|h| h.holds = true);
+        self.hear_out();
+    }
+
+    /// The project stays: what the others have done meanwhile counts, and they go on.
+    fn together_goes_on(&mut self) {
+        let Some(at) = self.together.at.as_deref_mut() else { return };
+        let Some(h) = at.host.as_mut().filter(|h| h.holds) else { return };
+        h.holds = false;
+        let save = h.save_next.take_if(|_| !self.doc.is_saving());
+        at.way.say(Ask::Hold(false));
+        if let Some(who) = save {
+            self.save_for(who);
+        }
+    }
+
+    /// It is clear what becomes of all unsaved work that is there now, also the others'.
+    pub(crate) fn together_settled(&mut self) {
+        self.as_host().into_iter().for_each(|h| h.settled = h.came);
+    }
+
+    /// Whether others have done something since that is not saved.
+    fn unsettled(&mut self) -> bool {
+        self.doc.dirty() && self.as_host().is_some_and(|h| h.came > h.settled)
+    }
+
+    /// Whether the open project can be given up for `then`. (Whether its unsaved work may go has
+    /// been asked.) Not if others have done more since: it is to be asked again, while they go on.
+    pub(crate) fn together_lets_go(&mut self, then: &Then) -> bool {
+        self.together_waits(then);
+        let asks = self.as_host().is_some_and(|h| h.holds) && self.unsettled();
+        if asks {
+            self.together_goes_on();
+        }
+        !asks
     }
 
     /// Goes on with `then`, for which unsaved work was asked about before something else was
-    /// chosen. Others may have worked on since: then it is asked again.
+    /// chosen. If others have worked on since, it is asked again.
     pub(crate) fn chosen_for(&mut self, then: Then) {
-        if self.shares() {
-            self.leave_for(then);
-        } else {
+        if self.together_lets_go(&then) {
             self.pending.extend(then.command());
+        } else {
+            self.leave_for(then);
         }
     }
 
@@ -506,6 +561,11 @@ impl SpliceApp {
     /// Splice closes: what is still on its way goes out first.
     pub(crate) fn together_exit(&mut self) {
         self.together.joining = None;
+        self.together_waits(&Then::Quit);
+        if self.unsettled() {
+            // (Nobody was asked about that: it is kept for the next start.)
+            self.discard_on_exit = false;
+        }
         if self.shares()
             && let Err(why) = self.end_sharing()
         {
@@ -529,6 +589,12 @@ impl SpliceApp {
         at.is_lost() || !self.doc.root_project().is_ok_and(|root| at.seat.level(&root))
     }
 
+    /// Whether it will be known whether what was done here stays. (While the open nests do not write
+    /// back into the project, nothing of it goes out.)
+    pub(crate) fn waits_for_word(&self) -> bool {
+        self.on_its_way() && self.doc.root_project().is_ok()
+    }
+
     /// Each frame, also one that is not drawn: what was done here goes out, and what others did
     /// comes in, unless the user has `hands_on` something.
     pub(crate) fn together_frame(&mut self, ctx: Option<&egui::Context>, hands_on: bool) {
@@ -536,6 +602,11 @@ impl SpliceApp {
         self.join_as_agent();
         if self.together.at.is_none() {
             return;
+        }
+        // (Nothing can be edited while another project is on its way in, or this one is saved for that.)
+        let left = self.close_now || self.doc.editor.edit_block.is_some() || !self.pending.is_empty();
+        if !left {
+            self.together_goes_on();
         }
         self.release_unasked();
         // (A recording goes into the sequence it was begun in.)
@@ -559,7 +630,7 @@ impl SpliceApp {
             }
             self.together_send("");
         }
-        self.come_back(ctx);
+        self.come_back(ctx, hands_on || self.voice.recording());
         self.tell_others(ctx);
     }
 
@@ -671,6 +742,7 @@ impl SpliceApp {
                 }
             }
             Tell::File(file) => self.doc.source_path = file_of(file.as_deref()),
+            Tell::Held => {}
             Tell::Over(why) => self.over(why),
             Tell::Removed => {
                 if let Some(a) = &mut self.together.agent {
@@ -684,6 +756,7 @@ impl SpliceApp {
     /// Lays into the open sequences what the others did.
     fn take_in(&mut self, moved: Moved) {
         let was = self.doc.levels();
+        self.as_host().filter(|_| !moved.change.is_empty()).into_iter().for_each(|h| h.came += 1);
         if !moved.change.is_empty()
             && let Err(clash) = self.absorb(&moved.change)
         {
@@ -827,8 +900,9 @@ impl SpliceApp {
         );
     }
 
-    /// Gets back into the project after the line was lost.
-    fn come_back(&mut self, ctx: Option<&egui::Context>) {
+    /// Gets back into the project after the line was lost: when the user's hands are not on it, as
+    /// what the others did meanwhile comes in with that.
+    fn come_back(&mut self, ctx: Option<&egui::Context>, hands_on: bool) {
         let Some(at) = self.together.at.as_deref_mut() else { return };
         let (Some(lost), Some(to)) = (&mut at.lost, at.to.clone()) else { return };
         ctx.inspect(|c| c.request_repaint_after(Duration::from_millis(250)));
@@ -847,6 +921,9 @@ impl SpliceApp {
             }
             return;
         };
+        if hands_on {
+            return;
+        }
         match rx.try_recv() {
             Err(TryRecvError::Empty) => {}
             Ok(Ok((way, w))) => {

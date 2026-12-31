@@ -15,11 +15,11 @@ The others then join:
 
 - **From another Splice window on the same computer:** the project is listed in the same place there. Press **Join**.
 - **AI agents:** see [below](#ai-agents).
-- **From another computer:** tick **People on other computers may join**, press **Copy the invitation** and send it to them. They paste it in the same window in their Splice.
+- **From another computer:** tick **People on other computers may join**, press **Copy the invitation** and send it to them. They paste it in the same window in their Splice. If you untick it again, nobody more gets in from another computer. Who is in stays in, but cannot come back after losing the connection: leave it ticked while you work with them.
 
 Who is there shows at the right end of the menu bar: a round mark is a person, a square one an AI agent. In the timeline each of them has a colour, for the playhead with their name, for the clips they have selected and for what they have taken on. **Go to** in the window takes you to where somebody is working, also in a nested sequence.
 
-You can work on alone after **Stop sharing**; the others keep a copy of the project as it was then. Closing that window, or opening another project in it, ends the sharing too. What the others have done until that moment is still taken in, and Splice asks whether to save it as it does with your own changes. (A voice-over has to be stopped first.)
+You can work on alone after **Stop sharing**; the others keep a copy of the project as it was then. Closing that window, or opening another project in it, ends the sharing too. What the others have done until that moment is still taken in, and Splice asks whether to save it as it does with your own changes. If you cancel, or the other project cannot be opened, everybody goes on. (A voice-over has to be stopped first.)
 
 **Remove** sends one member away for good: neither the connection they had nor the invitation they came with lets them in again. Everybody else stays. An invitation holds until you stop sharing or remove somebody; then copy a new one for whoever is still to come.
 
@@ -45,7 +45,7 @@ Set it up once: **Copy the command for Claude Code** and run it in a terminal, o
 What keeps several of them, and you, out of each other's way:
 
 - **They say what they take on.** An agent can claim clips or a stretch of the timeline, with a word on what it will do there. You see it on the timeline and in the window. Another agent's change to these clips, or to what lies in that stretch, is refused, and so is removing the nested sequence they are in. A claim is about clips: captions, markers, the tracks' switches and faders and the sequence's settings stay open to all. **You can change everything, always.** A claim ends when the agent releases it or leaves, when nothing has been heard of it for ten minutes, or when it has lost the connection and is not back within two.
-- **They hear what others did.** Each answer an agent gets ends with what has changed since the last one. If it is about to change something that somebody else has changed, it is stopped until it has looked again.
+- **They hear what others did.** Each answer an agent gets ends with what has changed since the last one. If it is about to change something that somebody else has changed, it is stopped until it has read that very thing again.
 - **You can end it.** **Remove** sends an agent away, and it does not come back by itself. Untick **AI agents may join** to have none.
 
 One session is one member. Subagents that share a session's connection count as one too, and share its undo; for members of their own, start several sessions, or add the server several times with names of their own (`--as Colour`, `--as Sound`).

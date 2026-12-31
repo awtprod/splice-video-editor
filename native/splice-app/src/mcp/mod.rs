@@ -519,7 +519,7 @@ impl SpliceApp {
     fn outside_did(&mut self, job: Job, got: Result<crate::agent::eyes::Seen, String>) {
         // (Where others work too, a change counts once it is in the project that all have.)
         self.together_send(&job.says);
-        if self.on_its_way() {
+        if self.waits_for_word() {
             self.agent.outside.now = Some((job, Later::Shared(got)));
             return;
         }

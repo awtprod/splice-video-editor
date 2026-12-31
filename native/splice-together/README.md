@@ -26,7 +26,8 @@ What a change is (`Change::between` two projects), when it goes onto another pro
 - Who is in gets a **pass** of their own, their number sealed with a key only the hub has. After a lost line they come back with that, not with the invitation: so a new secret keeps out who was removed and nobody else. For two minutes what they have taken on is kept, and the hub says which of their changes it has, so that none counts twice.
 - The door is open to this computer only (`127.0.0.1`) until the user lets in others.
 - Everything read is bounded: 4 kB until the secret was right, 16 who are greeted at once with 10 seconds in all for each, 32 members, 64 MB for a message from a member, 512 MB for the project. Names and texts are cut to length and to one line.
-- A member that does not keep up (4,096 messages or 256 MB waiting), is silent for 45 seconds or asks for the whole project more than 8 times in a minute is let go. It joins again by itself and lays what it did onto what it finds.
+- A member that does not keep up (4,096 messages or 256 MB waiting), or is silent for 45 seconds has lost the line. It comes back by itself and lays what it did onto what it finds. One that asks for the whole project more than 8 times in a minute is let go for good.
+- The host can **hold** the others for a moment (`Ask::Hold`): what they say waits in the hub, and nobody hears that it counts. That is for when the window is about to close the project or open another one. If it does, the sharing ends and nothing is lost that somebody was told is kept; if it does not (the other project cannot be opened, the user cancels), what waited is taken in order.
 - Both sides have to be the same version of Splice: a project has fields that an older one would drop.
 
 ## Tests

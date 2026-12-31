@@ -250,7 +250,7 @@ impl SpliceApp {
         self.agents_switch(ui, asked);
         let Some(at) = self.together.at.as_deref() else { return };
         let mut others = at.to_others();
-        let about = "Splice then listens on your network, and only who has the invitation gets in. Over the internet both computers need the same private network, such as a VPN. The others need the media files too.";
+        let about = "Splice then listens on your network, and only who has the invitation gets in. Over the internet both computers need the same private network, such as a VPN. The others need the media files too. Once this is off, who is in stays in, but cannot get back in from another computer after losing the connection.";
         if ui.checkbox(&mut others, "People on other computers may join").on_hover_text(about).changed() {
             asked.push(Do::Others(others));
         }

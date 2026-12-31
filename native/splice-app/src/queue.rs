@@ -573,12 +573,17 @@ impl SpliceApp {
                 let quit = |ui: &mut Ui, text: &str| ui.add_enabled(ready, egui::Button::new(text)).clicked();
                 let kept = quit(ui, if parts.is_empty() { "Quit" } else { "Quit and keep them" });
                 let dropped = !parts.is_empty() && quit(ui, "Quit and drop them");
-                if dropped {
-                    self.queue.drop_unfinished();
-                }
                 if kept || dropped {
-                    self.close_now = true;
                     *keep = false;
+                    // (Others may have worked on while this was asked.)
+                    if self.together_lets_go(&crate::dialogs::Then::Quit) {
+                        if dropped {
+                            self.queue.drop_unfinished();
+                        }
+                        self.close_now = true;
+                    } else {
+                        self.leave_for(crate::dialogs::Then::Quit);
+                    }
                 }
             });
         });

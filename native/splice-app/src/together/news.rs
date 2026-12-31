@@ -1,24 +1,26 @@
 //! What others did since an agent last looked. An agent works from what it has read, which may be
 //! old by the time it acts: a cut meant for a clip that has moved would hit another one.
 //!
-//! It is told in words with its next answer, whatever that is about. But only when it has looked at
-//! the project since is a call taken to know of it: several may have been thought of at once, from
-//! the same old picture.
+//! It is told in words with its next answer, whatever that is about. But only when it has read the
+//! very thing again is a call taken to know of it. (Several calls may have been thought of at once,
+//! from the same old picture.)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::Value;
 use splice_model::change::{Change, Does, Thing};
 use splice_model::schema::Project;
 use splice_model::{Time, ValidProject};
-use splice_together::words::{Did, HOST, Place, inside};
+use splice_together::words::{Did, Place, inside};
 
-/// The most changes and things told apart: with more, everything counts as changed.
-const CHANGES: usize = 500;
+/// The most things told apart: of what is changed beyond that, everything counts as changed.
 const THINGS: usize = 20_000;
 /// How many changes are told in words.
 const TOLD: usize = 8;
+/// The most looks that are remembered at once.
+const LOOKS: usize = 64;
 /// The most clips an agent is shown to work on.
 const CLIPS: usize = 200;
 
@@ -39,36 +41,94 @@ const SETTINGS: [(&str, &[&str]); 5] = [
 /// The tools about a track, not only something on it.
 const OF_TRACKS: [&str; 3] = ["set_track", "set_automation", "set_sound_effects"];
 
-/// Something that was changed.
-struct Touched {
-    /// Which of [`News::did`] did it.
-    by: usize,
-    nests: Vec<String>,
-    id: String,
-    /// The stretch of the timeline that is not as it was.
-    span: Option<(Time, Time)>,
-    /// Whatever the agent would do now is about it.
-    all: bool,
+/// What of a sequence a thing belongs to, as the tools that read it have it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum What {
+    Clips,
+    /// Captions and their style, and markers, also those of clips.
+    Words,
+    Media,
+    /// The tracks and the sequence's settings.
+    Own,
 }
 
-/// How much of the news there was at some time.
-#[derive(Clone, Copy, Default)]
-struct Until {
-    did: usize,
-    more: usize,
+impl What {
+    fn of_field(name: &str) -> What {
+        if ["captions", "captionStyle", "markers"].contains(&name) { What::Words } else { What::Own }
+    }
+
+    /// What the tool `name` lists, and the arguments with which that is only some of it.
+    fn listed_by(name: &str) -> Option<(What, &'static [&'static str])> {
+        Some(match name {
+            "list_clips" => (What::Clips, &["track", "from", "to"]),
+            "list_markers_and_captions" => (What::Words, &["from", "to"]),
+            "list_media" => (What::Media, &["search", "bin", "unused"]),
+            "get_project" => (What::Own, &[]),
+            _ => return None,
+        })
+    }
+
+    /// How an agent reads it again.
+    fn how(self) -> &'static str {
+        match self {
+            What::Clips => "list_clips (of all tracks; from and to are enough where it is about a time)",
+            What::Words => "list_markers_and_captions",
+            What::Media => "list_media",
+            What::Own => "get_project",
+        }
+    }
+}
+
+/// Something that was changed.
+struct Touched {
+    /// With which change, and what is said of that.
+    by: u64,
+    said: Arc<str>,
+    nests: Vec<String>,
+    what: What,
+    id: String,
+    /// The stretch of the timeline that is not as it was.
+    span: Option<Span>,
+}
+
+/// What an agent has read, or is reading.
+struct Look {
+    /// The last change that it shows.
+    upto: u64,
+    nests: Vec<String>,
+    /// What it lists: all of it, or what is in a stretch of time.
+    what: Option<What>,
+    all: bool,
+    span: Option<(f64, f64)>,
+    /// All of it was in the answer; and what was.
+    whole: bool,
+    ids: BTreeSet<String>,
+}
+
+impl Look {
+    fn shows(&self, t: &Touched) -> bool {
+        let there = |(a, b): (f64, f64)| t.span.is_some_and(|(c, d)| c.as_secs_f64() <= b && a <= d.as_secs_f64());
+        t.by <= self.upto
+            && t.nests == self.nests
+            && (self.ids.contains(&t.id) || self.what == Some(t.what) && (self.whole || self.span.is_some_and(there)))
+    }
 }
 
 #[derive(Default)]
 pub(super) struct News {
-    did: Vec<Did>,
+    /// How many changes there were.
+    all: u64,
     touched: Vec<Touched>,
-    /// There were more than can be told apart.
-    more: usize,
-    /// How many of all of them have been told in words.
-    told: usize,
-    /// What a look that is under way shows, and what the last one did, with when it was answered.
-    looks: Option<Until>,
-    looked: Option<(Instant, Until)>,
+    /// Where more was changed than is told apart, and with which change last.
+    more: BTreeMap<(Vec<String>, What), u64>,
+    /// The nested sequence that was open is gone: with which change, and what is said of that.
+    left: Option<(u64, String)>,
+    /// What has not been told in words yet: the last of it, and how many there are.
+    tell: VecDeque<Arc<str>>,
+    untold: usize,
+    /// The look that is under way; and those that were answered, and when.
+    look: Option<Look>,
+    looked: VecDeque<(Instant, Look)>,
 }
 
 type Span = (Time, Time);
@@ -168,35 +228,47 @@ impl About {
 }
 
 impl News {
+    fn say(&mut self, what: String) -> Arc<str> {
+        let what: Arc<str> = what.into();
+        self.all += 1;
+        self.untold += 1;
+        self.tell.push_back(what.clone());
+        if self.tell.len() > TOLD {
+            self.tell.pop_front();
+        }
+        what
+    }
+
     /// Notes what somebody did to the project, which was `was` before and is `now`.
     pub fn add(&mut self, change: &Change, did: &Did, was: &ValidProject, now: &ValidProject) {
-        if self.did.len() >= CHANGES || self.touched.len() >= THINGS {
-            self.more += 1;
-            return;
-        }
-        let by = self.did.len();
-        self.did.push(did.clone());
+        let said = self.say(format!("{}: {}", super::who(did), did.what));
+        let by = self.all;
         change.each(&mut |nests, thing, does| {
-            let mut touch = |id: String, span| {
+            let mut touch = |what: What, id: String, span| {
                 let nests = nests.iter().map(|n| n.to_string()).collect();
-                self.touched.push(Touched { by, nests, id, span, all: false });
+                if self.touched.len() < THINGS {
+                    self.touched.push(Touched { by, said: said.clone(), nests, what, id, span });
+                } else {
+                    self.more.insert((nests, what), by);
+                }
             };
             match (thing, does) {
                 (Thing::Field(name), _) => {
                     let parts = parts_of(name, inside(was, nests), inside(now, nests));
-                    parts.into_iter().for_each(|id| touch(id, None));
+                    parts.into_iter().for_each(|id| touch(What::of_field(name), id, None));
                 }
-                (Thing::Media(id), _) => touch(id.into(), None),
+                (Thing::Media(id), _) => touch(What::Media, id.into(), None),
                 (Thing::Clip(id), does) => {
                     let of = |p| inside(p, nests).and_then(|p| p.clips.find(id));
                     let markers = |p| of(p).and_then(|c| c.markers.as_ref());
                     let marked = matches!(&does, Does::Changed(fields) if fields.contains(&"markers"));
                     if marked {
                         let ids = unlike(markers(was), markers(now), |m| m.id.as_deref());
-                        ids.into_iter().for_each(|id| touch(id, None));
+                        ids.into_iter().for_each(|id| touch(What::Words, id, None));
                     }
                     let stays = matches!(&does, Does::Changed(fields) if !fields.iter().any(|f| WHERE.contains(f)));
-                    touch(id.into(), if stays { None } else { both(span(was, nests, id), span(now, nests, id)) });
+                    let span = if stays { None } else { both(span(was, nests, id), span(now, nests, id)) };
+                    touch(What::Clips, id.into(), span);
                 }
             }
         });
@@ -204,73 +276,104 @@ impl News {
 
     /// The nested sequence an agent had open, `name`, is gone: it is in the one around it now.
     pub fn left(&mut self, name: &str) {
-        let what = format!("the nested sequence “{name}” that you had open is gone. The one around it is open now");
-        let by = self.did.len();
-        self.did.push(Did { who: HOST, name: "Splice".into(), agent: false, what });
-        self.touched.push(Touched { by, nests: Vec::new(), id: String::new(), span: None, all: true });
+        let what = format!("The nested sequence “{name}” that you had open is gone. The one around it is open now");
+        self.say(what.clone());
+        self.left = Some((self.all, what));
     }
 
-    /// A call begins that was sent at `came`: what a look had shown by then is no news to it, nor to
-    /// any after it. `looks`: it is a look itself.
-    pub fn call(&mut self, came: Instant, looks: bool) {
-        if let Some((_, seen)) = self.looked.take_if(|(at, _)| came > *at) {
-            self.did.drain(..seen.did);
-            self.touched.retain_mut(|t| {
-                let new = t.by >= seen.did;
-                t.by = t.by.saturating_sub(seen.did);
-                new
-            });
-            self.more -= seen.more;
-            self.told = self.told.saturating_sub(seen.did + seen.more);
+    /// A call of `tool` with `args` begins that was sent at `came`, in the sequence inside `nests`:
+    /// what a look had shown by then is no news to it, nor to any after it.
+    pub fn call(&mut self, came: Instant, tool: &str, args: &Value, nests: &[String]) {
+        while let Some((_, look)) = self.looked.pop_front_if(|(at, _)| came > *at) {
+            self.touched.retain(|t| !look.shows(t));
+            if let Some(what) = look.what {
+                self.left.take_if(|(by, _)| *by <= look.upto);
+                self.more.retain(|(n, w), by| *by > look.upto || !look.all || (n, *w) != (&look.nests, what));
+            }
         }
-        self.looks = looks.then_some(Until { did: self.did.len(), more: self.more });
+        let list = What::listed_by(tool);
+        let all = list.is_some_and(|(_, some)| some.iter().all(|k| args[*k].is_null()));
+        let ends = (args["from"].as_f64(), args["to"].as_f64());
+        let span = (ends != (None, None) && args["track"].is_null())
+            .then(|| (ends.0.unwrap_or(f64::MIN), ends.1.unwrap_or(f64::MAX)));
+        let begins = args["skip"].as_u64().unwrap_or(0) == 0;
+        self.look = (list.is_some() || tool == "get_clips").then(|| Look {
+            upto: self.all,
+            nests: nests.to_vec(),
+            what: list.map(|(what, _)| what),
+            all,
+            span: span.filter(|_| begins),
+            whole: all && begins,
+            ids: BTreeSet::new(),
+        });
     }
 
-    /// The look that is under way, if there is one, has been answered.
-    pub fn looked(&mut self) {
-        if let Some(seen) = self.looks.take() {
-            self.looked = Some((Instant::now(), seen));
+    /// The look that is under way, if there is one, has been answered with `text`.
+    pub fn looked(&mut self, text: &str) {
+        fn ids(v: &Value, all: &mut BTreeSet<String>) {
+            match v {
+                Value::Array(a) => a.iter().for_each(|v| ids(v, all)),
+                Value::Object(o) => {
+                    all.extend(o.get("id").and_then(Value::as_str).map(str::to_string));
+                    o.values().for_each(|v| ids(v, all));
+                }
+                _ => {}
+            }
         }
+        let Some(mut look) = self.look.take() else { return };
+        let answer: Value = serde_json::from_str(text).unwrap_or_default();
+        if answer.is_null() || answer.get("goOnWith").is_some() {
+            // (What is not listed here may come on the next page.)
+            (look.whole, look.all, look.span) = (false, false, None);
+        }
+        ids(&answer, &mut look.ids);
+        if self.looked.len() >= LOOKS {
+            self.looked.pop_front();
+        }
+        self.looked.push_back((Instant::now(), look));
     }
 
     /// What of it a call of `tool` with `args` is about, made in the sequence inside `nests`: who did
-    /// what. `changes`: it would change something, not only go somewhere.
-    pub fn concerns(&self, tool: &str, args: &Value, nests: &[String], changes: bool) -> Option<String> {
-        if self.more > 0 && changes {
-            return Some("very many things".into());
+    /// what, and how to read it again. `changes`: it would change something, not only go somewhere.
+    pub fn concerns(&self, tool: &str, args: &Value, nests: &[String], changes: bool) -> Option<(String, String)> {
+        let how = |all: BTreeSet<What>| all.into_iter().map(What::how).collect::<Vec<_>>().join(", ");
+        if let Some((_, what)) = &self.left {
+            return Some((what.clone(), how([What::Clips].into())));
         }
-        let about = if changes { About::of(tool, args) } else { About::default() };
+        if !changes {
+            return None;
+        }
+        let more: BTreeSet<What> = self.more.keys().filter(|(n, _)| n == nests).map(|(_, w)| *w).collect();
+        if !more.is_empty() {
+            return Some(("Very many things".into(), how(more)));
+        }
+        let about = About::of(tool, args);
         let meets = |t: &&Touched| {
-            t.all
-                || about.names.contains(&t.id)
-                || t.nests == nests
-                    && t.span.is_some_and(|(a, b)| {
+            t.nests == nests
+                && (about.names.contains(&t.id)
+                    || t.span.is_some_and(|(a, b)| {
                         about.spans.iter().any(|(from, to)| *from <= b.as_secs_f64() && a.as_secs_f64() <= *to)
-                    })
+                    }))
         };
-        let by: BTreeSet<usize> = self.touched.iter().filter(meets).map(|t| t.by).collect();
-        let last = by.iter().next_back()?;
+        let met: Vec<&Touched> = self.touched.iter().filter(meets).collect();
+        let last = met.last()?;
+        let by: BTreeSet<u64> = met.iter().map(|t| t.by).collect();
         let more = if by.len() > 1 { format!(", and {} more like it", by.len() - 1) } else { String::new() };
-        let did = &self.did[*last];
-        Some(format!("{}: {}{more}", super::who(did), did.what))
+        Some((format!("{}{more}", last.said), how(met.iter().map(|t| t.what).collect())))
     }
 
     /// What has not been told in words yet.
     pub fn tell(&mut self) -> Option<String> {
-        let n = self.did.len() + self.more - self.told;
+        let n = std::mem::take(&mut self.untold);
+        let new = std::mem::take(&mut self.tell);
         if n == 0 {
             return None;
         }
-        let new = &self.did[self.told.min(self.did.len())..];
-        let new = &new[new.len().saturating_sub(TOLD)..];
         let mut out = String::from("Since your last call others have changed the project:");
         if n > new.len() {
             out.push_str(&format!("\n- ({} changes more)", n - new.len()));
         }
-        self.told += n;
-        for d in new {
-            out.push_str(&format!("\n- {}: {}", super::who(d), d.what));
-        }
+        new.iter().for_each(|what| out.push_str(&format!("\n- {what}")));
         Some(out)
     }
 }
@@ -297,6 +400,8 @@ mod tests {
 
     use serde_json::json;
 
+    use splice_together::words::HOST;
+
     use super::*;
 
     fn note(n: usize) -> Did {
@@ -312,15 +417,26 @@ mod tests {
         read.and_then(|i| i.valid()).expect("valid")
     }
 
+    const TICK: Duration = Duration::from_millis(2);
+
+    /// A look of `tool` with `args` that is answered with `says`, before the next call is sent.
+    fn look(news: &mut News, tool: &str, args: Value, nests: &[String], says: Value) {
+        news.call(Instant::now(), tool, &args, nests);
+        news.looked(&says.to_string());
+        std::thread::sleep(TICK);
+        news.call(Instant::now(), "rename", &json!({}), nests);
+    }
+
     #[test]
     fn it_is_news_until_a_look_that_showed_it_was_answered_before_the_call_was_sent() {
         let (a, b) = (project(&[("c1", "One"), ("c2", "Two")], 1.0), project(&[("c1", "Uno"), ("c2", "Two")], 0.5));
         let mut news = News::default();
         let add = |news: &mut News, n| news.add(&Change::between(&a, &b), &note(n), &a, &b);
         let about = |news: &News, id: &str| news.concerns("change_caption", &json!({ "caption": id }), &[], true);
-        let (early, tick) = (Instant::now(), || std::thread::sleep(Duration::from_millis(2)));
+        let (early, list) = (Instant::now(), "list_markers_and_captions");
         add(&mut news, 1);
-        assert!(about(&news, "c1").is_some_and(|w| w.contains("Ann: work 1")) && about(&news, "c2").is_none());
+        assert!(about(&news, "c1").is_some_and(|(what, how)| what.contains("Ann: work 1") && how == list));
+        assert!(about(&news, "c2").is_none());
         let track = |news: &News, t: &str| news.concerns("set_track", &json!({ "track": t }), &[], true).is_some();
         assert!(track(&news, "A1") && !track(&news, "V1") && !track(&news, "A2"));
         // (That is about the track, not about what is put on it.)
@@ -328,23 +444,106 @@ mod tests {
 
         // Told in words once, which is no look; and something comes while the look is under way.
         assert!(news.tell().is_some_and(|t| t.contains("work 1")) && news.tell().is_none());
-        news.call(Instant::now(), true);
+        news.call(Instant::now(), list, &json!({}), &[]);
         add(&mut news, 2);
         assert!(about(&news, "c1").is_some());
-        news.looked();
-        tick();
+        news.looked("{}");
+        std::thread::sleep(TICK);
         // Sent before the answer to that look, a call cannot know what it showed.
-        news.call(early, false);
-        assert_eq!(news.touched.iter().map(|t| t.by).collect::<BTreeSet<_>>(), [0, 1].into());
-        news.call(Instant::now(), false);
-        assert!(about(&news, "c1").is_some_and(|w| w.contains("work 2")));
+        news.call(early, "rename", &json!({}), &[]);
+        assert!(about(&news, "c1").is_some_and(|(what, _)| what.contains("and 1 more like it")));
+        news.call(Instant::now(), "rename", &json!({}), &[]);
+        assert!(about(&news, "c1").is_some_and(|(what, _)| what.ends_with("work 2")));
         assert!(news.tell().is_some_and(|t| t.contains("work 2") && !t.contains("work 1")));
-        news.call(Instant::now(), true);
-        news.looked();
-        tick();
-        news.call(Instant::now(), false);
-        assert!(about(&news, "c1").is_none() && news.touched.is_empty() && news.did.is_empty());
-        assert!(news.tell().is_none());
+        look(&mut news, list, json!({}), &[], json!({}));
+        assert!(about(&news, "c1").is_none() && track(&news, "A1"));
+        look(&mut news, "get_project", json!({}), &[], json!({}));
+        assert!(news.touched.is_empty() && news.tell().is_none());
+    }
+
+    /// Two clips and what is said of each, in the sequence and in one nested in it.
+    fn clips(names: [&str; 2], text: &str) -> ValidProject {
+        let clip = |id: &str, media: &str, start: f64, name: &str| {
+            json!({ "id": id, "mediaId": media, "type": "video", "track": 1, "start": start, "duration": 5, "in": 0,
+                "name": name })
+        };
+        let film = json!({ "id": "m", "name": "A", "src": "/a.mov", "type": "video", "duration": 60 });
+        let seq = |clips: Value| {
+            json!({ "name": "Film", "width": 1920, "height": 1080, "fps": 25, "clips": clips, "media": [film],
+                "captions": [{ "id": "t", "text": text, "start": 0, "duration": 1 }] })
+        };
+        let inner = seq(json!([clip("a", "m", 0.0, names[0]), clip("b", "m", 10.0, names[1])]));
+        let mut v = seq(json!([clip("a", "m", 0.0, names[0]), clip("b", "m", 10.0, names[1])]));
+        v["media"] = json!([film, { "id": "n", "name": "Inside", "type": "video", "duration": 15, "src": "",
+            "nestedProject": inner }]);
+        v["clips"].as_array_mut().unwrap().push(json!({ "id": "n1", "mediaId": "n", "type": "video", "track": 2,
+            "start": 0, "duration": 15, "in": 0 }));
+        let read = splice_model::migrate::import_reference(&v, Default::default());
+        read.and_then(|i| i.valid()).expect("valid")
+    }
+
+    /// Whatever else an agent looks at, and however little of the right thing, it does not count.
+    #[test]
+    fn a_look_is_only_at_what_it_shows() {
+        let (a, b) = (clips(["One", "Two"], "Hi"), clips(["Uno", "Due"], "Ho"));
+        let mut news = News::default();
+        news.add(&Change::between(&a, &b), &note(1), &a, &b);
+        let nest = vec!["n".to_string()];
+        let still = |news: &News, nests: &[String]| -> String {
+            let about = |what: &str, id| news.concerns("set", &json!({ what: id }), nests, true).is_some();
+            ["a", "b", "t"].into_iter().filter(|id| about("clip", *id)).collect()
+        };
+        assert_eq!((still(&news, &[]), still(&news, &nest)), ("abt".into(), "abt".into()));
+
+        look(&mut news, "wait_for_exports", json!({}), &[], json!({ "id": "a" }));
+        look(&mut news, "get_project", json!({}), &[], json!({ "media": [] }));
+        look(&mut news, "list_media", json!({}), &[], json!([{ "id": "m" }]));
+        assert_eq!(still(&news, &[]), "abt");
+        look(&mut news, "get_clips", json!({ "clips": ["b"] }), &[], json!([{ "id": "b", "name": "Due" }]));
+        assert_eq!((still(&news, &[]), still(&news, &nest)), ("at".into(), "abt".into()));
+        // Only some of them, with more to come; then the rest.
+        let page = json!({ "clips": [{ "id": "b" }], "goOnWith": { "skip": 1 } });
+        look(&mut news, "list_clips", json!({}), &nest, page);
+        assert_eq!(still(&news, &nest), "at");
+        look(&mut news, "list_clips", json!({ "track": "V2" }), &nest, json!({ "clips": [{ "id": "n1" }] }));
+        assert_eq!(still(&news, &nest), "at");
+        look(&mut news, "list_clips", json!({ "skip": 1 }), &nest, json!({ "clips": [{ "id": "a" }] }));
+        assert_eq!((still(&news, &[]), still(&news, &nest)), ("at".into(), "t".into()));
+        look(&mut news, "list_clips", json!({}), &[], json!({ "clips": [] }));
+        assert_eq!((still(&news, &[]), still(&news, &nest)), ("t".into(), "t".into()));
+        // (Captions have no place in what is noted, so that a stretch alone does not do.)
+        look(&mut news, "list_markers_and_captions", json!({ "from": 40 }), &[], json!({ "captions": [] }));
+        assert_eq!(still(&news, &[]), "t");
+        look(&mut news, "list_markers_and_captions", json!({ "to": 4 }), &[], json!({ "captions": [{ "id": "t" }] }));
+        assert_eq!((still(&news, &[]), still(&news, &nest)), (String::new(), "t".into()));
+    }
+
+    /// What is not there any more is in no list: it has been seen that it is gone where a whole
+    /// stretch was looked at.
+    #[test]
+    fn a_look_at_a_stretch_shows_what_is_gone_from_it() {
+        let a = clips(["One", "Two"], "Hi");
+        let gone = {
+            let mut p = a.to_project();
+            p.clips.retain(|c| c.id.as_str() != "b");
+            ValidProject::check(p).expect("valid")
+        };
+        let mut news = News::default();
+        news.add(&Change::between(&a, &gone), &note(1), &a, &gone);
+        let split = |news: &News| news.concerns("split", &json!({ "at": [12.0] }), &[], true).is_some();
+        let none = json!({ "clips": [] });
+        look(&mut news, "list_clips", json!({ "from": 20, "to": 30 }), &[], none.clone());
+        assert!(split(&news));
+        // (That track may be another one.)
+        look(&mut news, "list_clips", json!({ "from": 0, "to": 30, "track": "V7" }), &[], none.clone());
+        assert!(split(&news));
+        // (Nor may this be all of the stretch.)
+        let first = json!({ "clips": [], "goOnWith": { "skip": 100 } });
+        look(&mut news, "list_clips", json!({ "from": 11, "to": 13 }), &[], first);
+        look(&mut news, "list_clips", json!({ "from": 11, "to": 13, "skip": 100 }), &[], none.clone());
+        assert!(split(&news));
+        look(&mut news, "list_clips", json!({ "from": 11, "to": 13 }), &[], none);
+        assert!(!split(&news));
     }
 
     /// What there is one of in a sequence has the name of the tool for it, and a clip's markers their own.
@@ -356,6 +555,7 @@ mod tests {
         };
         let project = |width: u32, marker: &str| {
             let v = json!({ "name": "Film", "width": width, "height": 1080, "fps": 25, "clips": [clip(marker)],
+                "captionStyle": marker,
                 "media": [{ "id": "m", "name": "A", "src": "/a.mov", "type": "video", "duration": 60 }] });
             let read = splice_model::migrate::import_reference(&v, Default::default());
             read.and_then(|i| i.valid()).expect("valid")
@@ -364,6 +564,8 @@ mod tests {
         let mut news = News::default();
         news.add(&Change::between(&a, &b), &note(1), &a, &b);
         let about = |tool: &str, args: Value| news.concerns(tool, &args, &[], true).is_some();
+        let style = news.concerns("set_caption_style", &json!({ "style": "x" }), &[], true);
+        assert!(style.is_some_and(|(_, how)| how == "list_markers_and_captions"));
         assert!(about("set_sequence", json!({ "width": 1080 })) && !about("set_marks", json!({ "clear": true })));
         assert!(
             about("change_marker", json!({ "marker": "k1" })) && !about("change_marker", json!({ "marker": "k2" }))
@@ -376,19 +578,33 @@ mod tests {
     fn more_than_can_be_told_apart_is_about_everything_until_the_next_look() {
         let (a, b) = (project(&[("c1", "One")], 1.0), project(&[("c1", "Uno")], 1.0));
         let mut news = News::default();
-        (0..CHANGES + 7).for_each(|n| news.add(&Change::between(&a, &b), &note(n), &a, &b));
-        assert!(news.concerns("split", &json!({ "at": [1.0] }), &[], true).is_some());
+        let change = Change::between(&a, &b);
+        (0..THINGS + 7).for_each(|n| news.add(&change, &note(n), &a, &b));
+        assert_eq!((news.touched.len(), news.more.len()), (THINGS, 1));
+        let split = |news: &News| news.concerns("split", &json!({ "at": [1.0] }), &[], true);
+        assert!(split(&news).is_some_and(|(_, how)| how == "list_markers_and_captions"));
         assert!(news.concerns("go_to", &json!({ "at": 1.0 }), &[], false).is_none());
+        assert!(news.concerns("split", &json!({ "at": [1.0] }), &["n1".into()], true).is_none());
         let told = news.tell().expect("told");
-        assert!(told.lines().count() == TOLD + 2 && told.contains("(499 changes more)"), "{told}");
-        // A nest that is gone is told however many there were, and stops whatever is not a look.
+        assert!(told.lines().count() == TOLD + 2 && told.contains("(19999 changes more)"), "{told}");
+        // Some of it, or something else, does not do.
+        look(&mut news, "list_markers_and_captions", json!({ "to": 9 }), &[], json!({ "captions": [{ "id": "c1" }] }));
+        look(&mut news, "list_clips", json!({}), &[], json!({ "clips": [] }));
+        assert!(news.touched.is_empty() && split(&news).is_some());
+        look(&mut news, "list_markers_and_captions", json!({}), &[], json!({ "captions": [] }));
+        assert!(split(&news).is_none());
+    }
+
+    /// Who was in a nested sequence that is gone is told so, whatever they do, until they have looked.
+    #[test]
+    fn a_nest_that_is_gone_stops_whatever_is_not_a_look() {
+        let mut news = News::default();
         news.left("Inside");
-        assert!(news.concerns("go_to", &json!({ "at": 1.0 }), &[], false).is_some_and(|w| w.contains("“Inside”")));
-        news.call(Instant::now(), true);
-        news.looked();
-        std::thread::sleep(Duration::from_millis(2));
-        news.call(Instant::now(), false);
-        assert!(news.more == 0 && news.concerns("split", &json!({ "at": [1.0] }), &[], true).is_none());
-        assert!(news.concerns("go_to", &json!({}), &[], false).is_none() && news.tell().is_none());
+        let go = |news: &News| news.concerns("go_to", &json!({ "at": 1.0 }), &[], false);
+        assert!(go(&news).is_some_and(|(what, how)| what.contains("“Inside”") && how.starts_with("list_clips")));
+        look(&mut news, "wait_for_exports", json!({}), &[], json!({}));
+        assert!(go(&news).is_some());
+        look(&mut news, "list_clips", json!({ "from": 1, "to": 2 }), &[], json!({ "clips": [] }));
+        assert!(go(&news).is_none() && news.tell().is_some());
     }
 }

@@ -1356,7 +1356,7 @@ impl SpliceApp {
     /// What a call came to: said at once, or, where others work in the project too, once it is known
     /// that it stays there. (While the line is lost that is not waited for.)
     fn arrives(&mut self, entry: usize, got: Result<Seen, String>) {
-        if self.on_its_way() && self.together.at.as_ref().is_some_and(|at| !at.is_lost()) {
+        if self.waits_for_word() && self.together.at.as_ref().is_some_and(|at| !at.is_lost()) {
             return self.wait_for(Later::Shared(got));
         }
         let got = self.kept_together(got);
@@ -1434,7 +1434,7 @@ impl SpliceApp {
                 Ok(Ok(())) => Ok(then(self).map(|text| Seen { text, picture: None })),
             },
             Later::Converting(asked) => self.converted(asked).map_err(Later::Converting),
-            Later::Shared(got) if self.on_its_way() => Err(Later::Shared(got)),
+            Later::Shared(got) if self.waits_for_word() => Err(Later::Shared(got)),
             Later::Shared(got) => Ok(got),
             Later::Exporting(until) => {
                 if self.queue.unfinished() > 0 && std::time::Instant::now() < until {

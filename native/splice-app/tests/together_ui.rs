@@ -35,6 +35,7 @@ fn both(
     }
 }
 
+#[track_caller]
 fn click(h: &mut Harness<'_, SpliceApp>, label: &str) {
     h.get_by_label(label).click();
     h.step();
@@ -214,8 +215,51 @@ fn a_window_that_is_closed_asks_about_what_others_did_last() {
     h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
     h.step();
     assert!(matches!(h.state().dialog, Some(Dialog::Unsaved(Then::Quit))), "it is not gone without a question");
-    assert!(!h.state().allow_close && h.state().together.at.is_none());
+    assert!(!h.state().allow_close);
     assert_eq!(clips(h.state(), "V1").len(), 2);
+}
+
+/// Exports that are not finished are asked about last, and that question may stay open for long:
+/// what others do meanwhile is not lost with it, also when the work until then was not to be saved.
+#[test]
+fn what_others_do_while_exports_are_asked_about_is_asked_about_again() {
+    let Some((mut h, mut guest)) = shared("together-exports") else { return };
+    let dir = h.state().doc.base_dir().expect("saved").to_path_buf();
+    // (Long enough that it is not made before all is asked.)
+    let long = dir.join("long.mov");
+    let short = common::media(&dir).h264;
+    let args = ["-stream_loop", "119", "-i", short.to_str().unwrap(), "-c", "copy", long.to_str().unwrap()];
+    splice_testmedia::ffmpeg(&args);
+    let app = h.state_mut();
+    app.run(Command::Import(vec![long.clone()])).expect("import");
+    common::wait_probes(app);
+    app.run(Command::OpenSource(common::media_id(app, &long))).expect("opened");
+    app.run(Command::Place(splice_model::edit::ops::PlaceMode::Append)).expect("placed");
+    let mut settings = splice_app::export::ExportSettings::new("a", &dir);
+    settings.preset = "prores_proxy".into();
+    app.queue_export(settings).expect("queued");
+    delete_the_first(app);
+    both(&mut h, &mut guest, "the host's work", |a, g| clips(a, "V1") == clips(g, "V1"));
+    h.state_mut().request_quit();
+    h.step();
+    h.step();
+    click(&mut h, "Don't save");
+    assert!(matches!(h.state().dialog, Some(Dialog::QueueQuit)), "{:?}", h.state().queue.jobs[0].state);
+    delete_the_first(&mut guest);
+    both(&mut h, &mut guest, "the other's work", |a, g| clips(a, "V1").len() == 2 && clips(g, "V1").len() == 2);
+    let pause = |h: &mut Harness<'_, SpliceApp>| (0..9).for_each(|_| h.step());
+    pause(&mut h);
+    click(&mut h, "Quit and keep them");
+    assert!(matches!(h.state().dialog, Some(Dialog::Unsaved(Then::Quit))), "it is not gone without a question");
+    assert!(!h.state().allow_close && !h.state().discard_on_exit);
+    h.step();
+    // Now that is not to be saved either, and nobody does anything more.
+    click(&mut h, "Don't save");
+    pause(&mut h);
+    click(&mut h, "Quit and keep them");
+    assert!(h.state().allow_close, "it closes");
+    both(&mut h, &mut guest, "being told", |_, g| g.together.at.is_none());
+    assert_eq!(clips(&guest, "V1").len(), 2);
 }
 
 #[test]

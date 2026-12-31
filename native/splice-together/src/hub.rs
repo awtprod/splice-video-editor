@@ -21,6 +21,9 @@ const CLAIM_ENDS: Duration = Duration::from_secs(600);
 const COMES_BACK: Duration = Duration::from_secs(120);
 /// How many of a member's changes are remembered: more are not on their way at once.
 const REMEMBERED: usize = crate::seat::ON_THEIR_WAY;
+/// How much of what the members say waits while the host holds them up: more than all of them can
+/// have on their way.
+const HELD: usize = MEMBERS * REMEMBERED * 2;
 /// How often somebody may ask for the whole project again, and in what time.
 const AGAIN: (usize, Duration) = (8, Duration::from_secs(60));
 
@@ -64,6 +67,8 @@ pub struct Hub {
     members: Vec<Seated>,
     /// Who has lost the line and may come back.
     lost: Vec<Seated>,
+    /// What the others have said since the host holds them up ([`Ask::Hold`]).
+    held: Option<Vec<(Who, Ask)>>,
     next: Who,
     did: VecDeque<Did>,
     claims: Vec<Claim>,
@@ -83,6 +88,7 @@ impl Hub {
             tag: tag.into(),
             members: vec![Seated::new(host, now)],
             lost: Vec::new(),
+            held: None,
             next: HOST + 1,
             did: VecDeque::new(),
             claims: Vec::new(),
@@ -118,8 +124,22 @@ impl Hub {
 
     /// Lets somebody in.
     pub fn come(&mut self, name: &str, agent: bool, now: Instant) -> Result<(Who, Say), String> {
+        self.room_for(agent, MEMBERS)?;
         let member = Member { id: self.next, name: name.into(), agent, place: Place::default() };
-        self.seat(Seated::new(member, now), now)
+        Ok(self.seat(Seated::new(member, now), now))
+    }
+
+    /// Whether another one can be let in, where fewer than `most` are in already.
+    fn room_for(&self, agent: bool, most: usize) -> Result<(), String> {
+        if agent && !self.agents {
+            return Err("AI agents are not let into this project. The person who shares it can allow it in Splice: \
+                        Window, Work together."
+                .into());
+        }
+        if self.members.len() >= most {
+            return Err(format!("There are {MEMBERS} in this project already: no more can join."));
+        }
+        Ok(())
     }
 
     /// Lets back in who came as member `first` and lost the line. (That may not be known here yet;
@@ -129,10 +149,12 @@ impl Hub {
         self.forget_lost(now);
         let of = |all: &[Seated]| all.iter().position(|s| s.first == first && first != HOST);
         let (seated, lost) = (of(&self.members), of(&self.lost));
-        let from = if seated.is_some() { &mut self.members } else { &mut self.lost };
+        let from = if seated.is_some() { &self.members } else { &self.lost };
         let i = seated.or(lost).ok_or("You are not a member of this project any more: ask for an invitation.")?;
-        let s = from.remove(i);
-        self.seat(s, now)
+        // (Who is not let in just now may be in a moment. Who is known to be in has a place.)
+        self.room_for(from[i].member.agent, if seated.is_some() { usize::MAX } else { MEMBERS })?;
+        let s = if seated.is_some() { self.members.remove(i) } else { self.lost.remove(i) };
+        Ok(self.seat(s, now))
     }
 
     /// The number that who came as member `first` has now, unless it is known that their line is lost.
@@ -140,16 +162,7 @@ impl Hub {
         self.members.iter().find(|s| s.first == first).map(|s| s.member.id)
     }
 
-    fn seat(&mut self, mut s: Seated, now: Instant) -> Result<(Who, Say), String> {
-        let agent = s.member.agent;
-        if agent && !self.agents {
-            return Err("AI agents are not let into this project. The person who shares it can allow it in Splice: \
-                        Window, Work together."
-                .into());
-        }
-        if self.members.len() >= MEMBERS {
-            return Err(format!("There are {MEMBERS} in this project already: no more can join."));
-        }
+    fn seat(&mut self, mut s: Seated, now: Instant) -> (Who, Say) {
         let (was, id) = (s.member.id, self.next);
         self.next += 1;
         (s.member.id, s.member.name, s.heard) = (id, self.free_name(&s.member.name, id), now);
@@ -160,7 +173,7 @@ impl Hub {
         if self.claims.iter().any(|c| c.who == id) {
             say.push((To::Others(id), Tell::Claims(self.claims.clone())));
         }
-        Ok((id, say))
+        (id, say)
     }
 
     fn welcome(&self, who: Who) -> Box<Welcome> {
@@ -218,10 +231,25 @@ impl Hub {
         if self.claims.len() == had { Vec::new() } else { vec![(To::All, Tell::Claims(self.claims.clone()))] }
     }
 
+    /// Has somebody leave who says more than can be followed.
+    fn let_go(&mut self, who: Who) -> Say {
+        let mut say = vec![(To::Last(who), Tell::Over("The shared project cannot be followed.".into()))];
+        say.extend(self.leave(who));
+        say
+    }
+
     /// Takes what `who` says.
     pub fn take(&mut self, who: Who, ask: Ask, now: Instant) -> Say {
         let Some(seated) = self.members.iter_mut().find(|s| s.member.id == who) else { return Vec::new() };
         seated.heard = now;
+        // (Where somebody is can be told all the same.)
+        if let Some(held) = self.held.as_mut().filter(|_| who != HOST && !matches!(ask, Ask::Place(_))) {
+            if held.len() >= HELD {
+                return self.let_go(who);
+            }
+            held.push((who, ask));
+            return Say::new();
+        }
         self.forget_lost(now);
         let heard = self.members.iter().filter(|s| now.duration_since(s.heard) <= CLAIM_ENDS);
         let there: Vec<Who> = heard.chain(&self.lost).map(|s| s.member.id).collect();
@@ -243,9 +271,7 @@ impl Hub {
                 });
                 if often {
                     // (Each time is the whole project: that would be all the hub does.)
-                    let mut say = vec![(To::Last(who), Tell::Over("The shared project cannot be followed.".into()))];
-                    say.extend(self.leave(who));
-                    say
+                    self.let_go(who)
                 } else {
                     vec![(To::One(who), Tell::Welcome(self.welcome(who)))]
                 }
@@ -262,6 +288,14 @@ impl Hub {
             }
             Ask::Bye => self.leave(who),
             // What only the host says.
+            Ask::Hold(true) if who == HOST => {
+                self.held.get_or_insert_default();
+                vec![(To::One(HOST), Tell::Held)]
+            }
+            Ask::Hold(false) if who == HOST => {
+                let held = self.held.take().unwrap_or_default();
+                held.into_iter().flat_map(|(who, ask)| self.take(who, ask, now)).collect()
+            }
             Ask::Saved(how) if who == HOST => vec![(To::All, Tell::Saved(how))],
             Ask::File(file) if who == HOST => {
                 self.file.clone_from(&file);
@@ -273,7 +307,7 @@ impl Hub {
                 say.extend(self.leave(other));
                 say
             }
-            Ask::Saved(_) | Ask::File(_) | Ask::Remove(_) => Vec::new(),
+            Ask::Saved(_) | Ask::File(_) | Ask::Remove(_) | Ask::Hold(_) => Vec::new(),
         });
         say
     }

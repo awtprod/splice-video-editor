@@ -1148,8 +1148,9 @@ impl SpliceApp {
             return Err(format!("{e} {}", self.recovery_note()));
         }
         if let Some(then) = &then {
-            // (What others do while it is written would be lost with what is left.)
-            self.together_lets_go(then);
+            // (What others do while it is written would be lost with what is left. Until now it is in it.)
+            self.together_waits(then);
+            self.together_settled();
             self.doc.editor.edit_block = Some("Saving before continuing…".into());
             self.start_autosave();
             self.dialog = Some(Dialog::Saving(target.clone()));

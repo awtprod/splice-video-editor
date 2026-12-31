@@ -14,7 +14,7 @@ use splice_model::{Code, ModelError, ValidProject};
 use crate::words::{Ask, Tell, Welcome, Who};
 
 /// The most steps on their way at once. What is done beyond that goes as one with the next.
-pub(crate) const ON_THEIR_WAY: usize = 32;
+pub const ON_THEIR_WAY: usize = 32;
 
 /// A step on its way.
 struct Sent {

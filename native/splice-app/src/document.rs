@@ -445,17 +445,16 @@ impl Document {
         // the media paths that resolve from it: in every state that undo and redo bring back, and
         // in the sequences around an open nest. Not an undo step: it is part of the save.
         if let Some(name) = path.parent().and_then(|dir| self.names_from(dir)) {
-            let names = self.shared_names.take().map(std::cell::RefCell::new);
+            // (What a file is called from now on may be what another was called until now.)
+            let before = self.shared_names.take();
+            let names = std::cell::RefCell::new(before.clone().unwrap_or_default());
             self.rename_files(&|v| {
                 let new = name(v)?;
-                if let Some(names) = &names {
-                    let mut names = names.borrow_mut();
-                    let there = names.get(v).cloned().unwrap_or_else(|| v.into());
-                    names.insert(new.clone(), there);
-                }
+                let there = before.as_ref().and_then(|b| b.get(v)).map_or(v, String::as_str);
+                names.borrow_mut().insert(new.clone(), there.into());
                 Some(new)
             });
-            self.shared_names = names.map(std::cell::RefCell::into_inner);
+            self.shared_names = before.map(|_| names.into_inner());
         }
         self.autosave_key = autosave_key(Some(path));
         // The recovered work is saved: the writer removed the other run's recovery files.
