@@ -362,10 +362,18 @@ fn a_number_that_is_drawn_along_is_told_from_others() {
         assert_eq!(within(&first, &p).sets_the_same(&within(&next, &after)), same, "{what} in a nest");
         assert!(!first.sets_the_same(&within(&next, &after)) && !first.sets_the_same(&Change::default()));
     }
-    // Of a list without names a number is set again, but one thing more in it is another step.
-    for (lists, same) in
-        [([json!([1]), json!([2])], true), ([json!([{"at": 1}]), json!([{"at": 1}, {"at": 2}])], false)]
-    {
+    // Of a list without names a number is set again, also one in a keyframe, but one thing more in it is
+    // another step.
+    let lists = [
+        ([json!([1]), json!([2])], true),
+        ([json!([{"at": 1}, {"at": 2}]), json!([{"at": 1}, {"at": 3}])], true),
+        ([json!([{"at": 1}]), json!([{"at": 1}, {"at": 2}])], false),
+        ([json!([{"at": 1}]), json!([{"at": 1, "ease": "in"}])], false),
+        ([json!([{"at": 1}]), json!([{"to": 1}])], false),
+        ([json!([{"at": 1}]), json!([{"at": [1]}])], false),
+        ([json!([1]), json!(1)], false),
+    ];
+    for (lists, same) in lists {
         let mut e = session(&p, "x");
         let [first, next] = lists.map(|list| {
             step(&mut e, &|e| {

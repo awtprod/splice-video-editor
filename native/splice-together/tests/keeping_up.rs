@@ -673,6 +673,33 @@ fn different_things_in_a_row_are_not_one_step() {
     assert_eq!(r.people[1].editor.undo_depth(), 4);
 }
 
+/// A number that is set over and over is one step, also in a keyframe: what is done after it stays by itself.
+#[test]
+fn a_keyframe_set_over_and_over_is_one_step() {
+    let mut r = two();
+    for i in 0..230 {
+        r.does(1, |e| {
+            let mut next = e.project().to_project();
+            let keys = json!({"opacity": [{"time": "0", "value": 1}, {"time": "2", "value": f64::from(i) / 4.0}]});
+            next.clips.make_mut(0).keyframes = serde_json::from_value(keys).unwrap();
+            let next = ValidProject::check(next).unwrap();
+            e.apply(|_, _, _| Ok(Some(next))).unwrap()
+        });
+    }
+    r.does(1, |e| volume(e, "c2", 0.4));
+    r.does(1, |e| volume(e, "c3", 0.3));
+    assert!(volume(&mut r.people[0].editor, "c2", 0.7));
+    r.sends(0);
+    r.hub_hears(0);
+    r.cut(1, true, false);
+    r.settle();
+    r.all_alike();
+    let p = r.hub.state();
+    assert_eq!(["c2", "c3"].map(|c| p.clip(c).unwrap().volume), [Some(0.7), Some(0.3)]);
+    assert!(p.clip("c0").unwrap().keyframes.is_some());
+    assert_eq!(r.people[1].told.len(), 1, "{:?}", r.people[1].told);
+}
+
 /// What was done and taken back without the line is nothing, whatever somebody else does there.
 #[test]
 fn what_was_taken_back_is_not_told_as_lost() {

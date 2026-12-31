@@ -1125,12 +1125,19 @@ fn nested_here(n: &mut Project) {
 
 /// See [`Change::sets_the_same`].
 fn same_value(a: &Diff, b: &Diff) -> bool {
-    // (A list of things is no value: a keyframe more is something else than the one before.)
-    fn plain(v: &Value) -> bool {
-        v.as_array().map_or(!v.is_object(), |all| all.iter().all(plain))
+    // (Other numbers in the same keyframes are. One keyframe more is something else than the one before.)
+    fn alike(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| alike(a, b)),
+            (Value::Object(a), Value::Object(b)) => {
+                a.len() == b.len() && a.iter().all(|(name, a)| b.get(name).is_some_and(|b| alike(a, b)))
+            }
+            (a, b) => ![a, b].iter().any(|v| v.is_array() || v.is_object()),
+        }
     }
+    let null = &Value::Null;
     match (a, b) {
-        (Diff::Set(_, a), Diff::Set(_, b)) => [a, b].into_iter().flatten().all(plain),
+        (Diff::Set(_, a), Diff::Set(_, b)) => alike(a.as_ref().unwrap_or(null), b.as_ref().unwrap_or(null)),
         (Diff::Fields(a), Diff::Fields(b)) => same_values(a, b),
         (Diff::Items(a), Diff::Items(b)) => same_things(a, b, same_value),
         _ => false,
