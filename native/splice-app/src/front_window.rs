@@ -4,7 +4,7 @@
 
 use egui::{Context, Id, Key, LayerId, Order};
 
-use crate::app::SpliceApp;
+use crate::app::{SpliceApp, Tab};
 use crate::commands::Command;
 
 impl SpliceApp {
@@ -28,7 +28,8 @@ impl SpliceApp {
             || ctx.drag_stopped_id().is_some()
             || self.trim.is_some()
             || self.words_selected()
-            || self.effects.picking
+            // (Its tab may be behind another: nothing can be picked then.)
+            || self.effects.picking && self.visible_before.contains(&Tab::Effects)
             || self.depth_picking()
             || self.subject.in_hand().is_some()
             || self.secondary_picking().is_some()

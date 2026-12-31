@@ -138,6 +138,7 @@ corruption passes, or if any passing record received none.
 |---|---:|
 | literal rate | 1,295 |
 | rounding past the source | 142 |
+| a title's start | 49 |
 | extract past a linked clip | 30 |
 | extract without sync lock | 18 |
 | float noise | 13 |
@@ -152,7 +153,7 @@ corruption passes, or if any passing record received none.
 | nullClip | 1 |
 | sub-tick keyframe time | 1 |
 
-Every other record (27,711 of 29,237) matches exactly.
+Every other record (27,662 of 29,237) matches exactly.
 
 Environment variables:
 

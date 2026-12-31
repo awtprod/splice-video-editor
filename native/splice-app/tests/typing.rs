@@ -733,6 +733,30 @@ fn number_at(h: &mut App<'_>, i: usize) -> Pos2 {
     h.get_all_by_role(Role::SpinButton).nth(i).unwrap().rect().center()
 }
 
+/// A click in the field that is typed in, in the same redraw as a digit, begins nothing new.
+#[test]
+fn a_click_in_the_field_itself_is_no_step() {
+    let (mut h, _, _) = two_titles("typing-same-field", Tab::Inspector);
+    let at = number_at(&mut h, 0);
+    click_at(&mut h, at);
+    press(&mut h, Modifiers::COMMAND, Key::A);
+    let before = depth(&h);
+    type_text(&mut h, "1");
+    assert_eq!(depth(&h), before + 1);
+    for pressed in [true, false] {
+        let (button, modifiers) = (PointerButton::Primary, Modifiers::NONE);
+        h.input_mut().events.push(Event::PointerButton { pos: at, button, pressed, modifiers });
+    }
+    h.input_mut().events.push(Event::Text("2".into()));
+    steps(&mut h, 2);
+    let last = |h: &App<'_>| h.state().doc.project().clone();
+    let typed = last(&h);
+    assert_eq!(depth(&h), before + 1, "still the one step");
+    h.state_mut().run(Command::Action(Action::Undo)).unwrap();
+    assert_ne!(*last(&h), *typed);
+    assert_eq!(depth(&h), before);
+}
+
 /// Types into every number field there is: `12` is one step to undo, not one for the `1` as well,
 /// and typing in the same field again is another. How many of them made steps, of how many.
 fn type_in_all(h: &mut App<'_>, id: &ClipId, tab: Tab) -> (usize, usize) {
@@ -1006,9 +1030,17 @@ fn escape_closes_the_window_in_front() {
     escape(&mut h);
     assert!(!egui::Popup::is_any_open(&h.ctx) && open(&h, "Normalise volume"));
     assert!(h.state().selection.contains(&one), "still selected");
-    // So does the key's eyedropper.
+    // The key's eyedropper does not stand in the way where its tab is behind another; in hand, it is put
+    // away first.
     h.state_mut().effects.picking = true;
     steps(&mut h, 2);
+    escape(&mut h);
+    assert!(!open(&h, "Normalise volume") && h.state().selection.contains(&one));
+    let level = splice_app::sound_jobs::Do::Show(splice_app::sound_jobs::Window::Normalise);
+    h.state_mut().run(Command::Sound(level)).unwrap();
+    h.state_mut().show_tab(Tab::Effects);
+    h.state_mut().effects.picking = true;
+    steps(&mut h, 3);
     escape(&mut h);
     assert!(!h.state().effects.picking && open(&h, "Normalise volume"));
     assert!(h.state().selection.contains(&one), "still selected");

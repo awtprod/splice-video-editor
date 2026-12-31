@@ -257,6 +257,18 @@ pub fn run(app: &mut SpliceApp, tool: &Tool, args: &Value) -> Result<Did, String
     let open = app.doc.nests.len();
     let (time, selected, selection) = (app.doc.editor.time, app.doc.editor.selected.clone(), app.selection.clone());
     let status = app.status.take();
+    let (project, noted) = (app.generation, std::mem::take(&mut app.timeline.marks.noted));
+    // What was said before is said again, but for what this has put right.
+    let say_again = |app: &mut SpliceApp| {
+        if app.status.is_none() {
+            app.status = status;
+            if (project, open) == (app.generation, app.doc.nests.len()) {
+                app.timeline.marks.noted = noted;
+                app.timeline.marks.noted_in = None;
+                app.correct_notes();
+            }
+        }
+    };
     app.doc.join(true);
     // What the user did in a nest, too, is written back when it is left: a step of its own, not
     // one of what the request did around it.
@@ -277,7 +289,7 @@ pub fn run(app: &mut SpliceApp, tool: &Tool, args: &Value) -> Result<Did, String
         app.after_change();
     }
     if tool.kind != Kind::Change {
-        app.status = app.status.take().or(status);
+        say_again(app);
         return did.map(bounded);
     }
     let now = app.doc.project().clone();
@@ -290,7 +302,7 @@ pub fn run(app: &mut SpliceApp, tool: &Tool, args: &Value) -> Result<Did, String
         let note = [note, for_its_look(&before, &now)].into_iter().flatten().reduce(|a, b| format!("{a} {b}"));
         *said = outcome(&before, &now, std::mem::take(said), note);
     }
-    app.status = app.status.take().or(status);
+    say_again(app);
     did.map(bounded)
 }
 

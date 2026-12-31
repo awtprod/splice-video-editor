@@ -1572,3 +1572,35 @@ fn what_was_so_on_the_way_is_not_said_at_the_end() {
     run(&mut h, Command::Action(Action::Undo));
     assert!(!says(&h).contains("cross"), "{}", says(&h));
 }
+
+/// The same when the assistant does it: what the line said before its call is said again, but not
+/// what the call has put right.
+#[test]
+fn what_the_assistant_put_right_is_not_said_any_more() {
+    let _one = serial();
+    let Some((mut h, _dir, [_, title])) = opened("camera-assistant-rights", dark, false) else { return };
+    let tool = |h: &mut App, name: &str, args: Value| {
+        let t = named(name).unwrap();
+        let args = checked(t, &args).unwrap();
+        call(h.state_mut(), t, &args).unwrap_or_else(|e| panic!("{name}: {e}"));
+        h.step();
+    };
+    h.state_mut().status = None;
+    put_corners(&mut h, &title, CROSSED);
+    let own = says(&h);
+    assert!(own.contains("cross each other"), "{own}");
+    h.state_mut().status.as_mut().unwrap().text = format!("Something else. {own}");
+    // What changes nothing about it, and what only looks, leaves the line as it is.
+    tool(&mut h, "list_clips", json!({}));
+    tool(&mut h, "add_marker", json!({ "at": 0.2, "name": "One" }));
+    assert_eq!(says(&h), format!("Something else. {own}"));
+    // Moved, it is so at another time; without the pin it is not so at all.
+    tool(&mut h, "move_clips", json!({ "moves": [{ "clip": title.as_str(), "start": 0.24 }] }));
+    let moved = says(&h);
+    assert!(
+        moved.starts_with("Something else.") && moved.contains("cross each other") && !moved.contains(&own),
+        "{moved}"
+    );
+    tool(&mut h, "corner_pin", json!({ "clip": title.as_str(), "off": true }));
+    assert_eq!(says(&h), "Something else.");
+}

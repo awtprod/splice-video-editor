@@ -239,6 +239,12 @@ pub fn is_still(project: &Project, clip: &Clip) -> bool {
     resolve(project, clip).item.is_some_and(|i| i.still == Some(true))
 }
 
+/// Whether a clip can begin and end wherever it likes: a still, or a title, which has no source.
+/// (The reference holds a title's start to the time before it that it was cut from.)
+pub(crate) fn is_endless(project: &Project, clip: &Clip) -> bool {
+    is_still(project, clip) || clip.kind == ClipKind::Title && !ops::reference_rounding_on()
+}
+
 /// Other clips in a clip's link group (`groupMembers`).
 pub fn group_members<'a>(project: &'a Project, clip: &Clip) -> Vec<&'a Arc<Clip>> {
     match &clip.link_group {
