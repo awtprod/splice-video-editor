@@ -209,6 +209,18 @@ fn one_thing_is_told_of_once() {
     let list =
         json!({"fields": {"markers": {"items": {"added": [[null, marker("k", "x")], ["k", marker("k", "y")]]}}}});
     assert_eq!(read(list).on(&p).unwrap_err().why, Why::There);
+    // Nor one that is there already, just as it is: each time would cost as much as there is of it.
+    let mut p = p.to_project();
+    p.extra.insert("shots".into(), json!([marker("k", "x")]));
+    let p = ValidProject::check(p).unwrap();
+    let all = written(&p);
+    for (list, in_fields) in [("clips", false), ("media", false), ("shots", true)] {
+        let there = &all[list][0];
+        let items = json!({"added": [[null, there], [null, there]]});
+        let twice = if in_fields { json!({"fields": {list: {"items": items}}}) } else { json!({list: items}) };
+        let e = read(twice).on(&p).expect_err(list);
+        assert_eq!((e.why, e.at.join(" ")), (Why::There, format!("{list} {}", there["id"].as_str().unwrap())));
+    }
 }
 
 /// Something new that is there already, just as it is, is in nobody's way.
@@ -830,6 +842,49 @@ fn what_was_taken_off_and_put_on_again_is_forgotten() {
             assert!(*anna.project() == first, "{what} {joined}");
         }
     }
+}
+
+/// A step is lost while the one after it is still being added to, and others did a part of the lost one as
+/// well: nothing of it is left to undo then either, and what they take away later does not come back.
+#[test]
+fn what_others_did_a_part_of_is_forgotten_before_an_open_step_too() {
+    let p = base();
+    for how in ["an edit", "typed", "joined"] {
+        let (mut anna, mut ben) = (session(&p, "x"), session(&p, "y"));
+        let both = ["a", "b"].map(ClipId::from);
+        assert!(anna.apply(|p, ctx, ids| ops::delete_clips(p, &both, false, ctx, ids)).unwrap());
+        anna.typing((how == "typed").then(|| "volume".into()));
+        anna.join(how == "joined");
+        volume(&mut anna, "over", 0.5);
+        // Ben has deleted one of the two, and changed the other.
+        delete(&mut ben, "a");
+        volume(&mut ben, "b", 0.7);
+        let (with, mut without) = (anna.project().clone(), session(&p, "x"));
+        volume(&mut without, "over", 0.5);
+        anna.absorb(&between(&with, &between(&p, without.project()).on(ben.project()).unwrap())).unwrap();
+        anna.forget_lost(&between(&with, without.project()));
+        assert_eq!(anna.undo_depth(), 1, "{how}");
+        let was = ben.project().clone();
+        delete(&mut ben, "b");
+        anna.absorb(&between(&was, ben.project())).unwrap();
+        while anna.try_undo().unwrap() {}
+        assert!(*anna.project() == *ben.project(), "{how}");
+    }
+    // What held of an earlier step, before others changed the same, can still be undone.
+    let mut anna = session(&p, "x");
+    volume(&mut anna, "b", 0.1);
+    anna.join(true);
+    volume(&mut anna, "over", 0.5);
+    let mut ben = session(anna.project(), "y");
+    volume(&mut ben, "b", 0.7);
+    anna.absorb(&between(anna.project(), ben.project())).unwrap();
+    volume(&mut anna, "b", 0.1);
+    // (That was too late, and then Ben made it the same.)
+    anna.forget_lost(&between(anna.project(), ben.project()));
+    assert_eq!(anna.undo_depth(), 2);
+    let undone = [(); 2].map(|()| anna.try_undo().map_err(|e| e.message));
+    let volumes = ["b", "over"].map(|c| anna.project().clip(c).unwrap().volume);
+    assert_eq!((undone, volumes), ([Ok(true), Ok(true)], [None, None]));
 }
 
 /// Where a step that changed every clip was lost, the steps that went before and after are told by what

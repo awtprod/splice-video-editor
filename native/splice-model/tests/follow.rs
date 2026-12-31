@@ -11,6 +11,7 @@ use splice_model::edit::subclips::free_clip;
 use splice_model::edit::{Ids, commit};
 use splice_model::follow::{Follow, all_of, comes_back, track_of};
 use splice_model::migrate::{ImportOptions, import_reference, open_native, save_native};
+use splice_model::schema::Clip;
 use splice_model::track::{Sample, Samples, Target};
 use splice_model::{ClipId, Project, Time};
 
@@ -140,6 +141,20 @@ fn it_goes_on_with_the_piece_that_is_left_and_never_with_a_stranger() {
     away.clips.make_mut(i).start = s(20.0);
     let away = commit(&q, away, CTX).unwrap().unwrap();
     assert_eq!(found(&delete(&away, "c"), "t"), None);
+}
+
+/// Two pieces that both followed the third do not follow each other when that is gone.
+#[test]
+fn of_two_pieces_that_followed_it_only_one_follows_the_other() {
+    let mut p = tracked().to_project();
+    let film = (**p.clip("c").unwrap()).clone();
+    let on_c = p.clip("t").unwrap().follow.clone();
+    for (id, lane) in [("p", 4), ("q", 5)] {
+        let track = splice_model::schema::TrackRef::video(lane).unwrap();
+        p.clips.push(std::sync::Arc::new(Clip { id: id.into(), track, follow: on_c.clone(), ..film.clone() }));
+    }
+    let left = delete(&ValidProject::check(p).unwrap(), "c");
+    assert_eq!((found(&left, "p").as_deref(), found(&left, "q")), (Some("q"), None));
 }
 
 #[test]
