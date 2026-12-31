@@ -734,3 +734,139 @@ fn one_thing_that_is_lost_is_quickly_found() {
     let one_step = took(&|| assert!(!Change::between(&before, e.project()).is_empty()));
     assert!(lost < 8.0 * one_step, "{lost} s for {STEPS} steps, {one_step} s to tell what one did");
 }
+
+/// Something was taken off and another put there, in two steps, and neither held: then there is nothing
+/// of them to undo, and what was there stays when others go back to it. Where the first of them held and
+/// only what was done to it after that did not, the first can still be undone.
+#[test]
+fn what_was_taken_off_and_put_on_again_is_forgotten() {
+    let (p, nest) = with_a_nest();
+    type Put = Box<dyn Fn(&mut Project, Option<usize>)>;
+    let one = |p: &mut Project, id: &str, f: &dyn Fn(&mut Clip)| {
+        let i = p.clips.position(id).unwrap();
+        f(&mut p.clips.make_mut(i));
+    };
+    let colour = move |p: &mut Project, k: Option<usize>| {
+        one(p, "c", &|c: &mut Clip| {
+            c.color = k.map(|k| {
+                let lut = Some(lut(k));
+                splice_model::schema::ClipColor { lut, ..Default::default() }
+            });
+        });
+    };
+    // (Another colour with the LUT that it had before.)
+    let brighter = move |p: &mut Project, k: Option<usize>| {
+        one(p, "c", &|c: &mut Clip| {
+            c.color = k.map(|k| {
+                let (lut, brightness) = (Some(lut(9)), Some(100.0 + k as f64));
+                splice_model::schema::ClipColor { lut, brightness, ..Default::default() }
+            });
+        });
+    };
+    let marks = |p: &mut Project, k: Option<usize>| {
+        p.marks = k.map(|k| serde_json::from_value(json!({"in": k.to_string(), "out": "9"})).unwrap());
+    };
+    let own = |p: &mut Project, k: Option<usize>| {
+        let m = Arc::make_mut(&mut p.media[0]);
+        m.extra.shift_remove("zz");
+        k.map(|k| m.extra.insert("zz".into(), json!({"k": k, "of": "mine"})));
+        m.input_lut = k.map(lut);
+    };
+    let of = nest.clone();
+    let inside = move |p: &mut Project, k: Option<usize>| {
+        let i = p.media.iter().position(|m| m.id == of).unwrap();
+        marks(Arc::make_mut(&mut p.media[i]).nested_project.as_deref_mut().unwrap(), k);
+    };
+    let kinds: [(&str, Put); 5] = [
+        ("a colour", Box::new(colour)),
+        ("a brighter colour", Box::new(brighter)),
+        ("marks", Box::new(marks)),
+        ("an item's", Box::new(own)),
+        ("in a nest", Box::new(inside)),
+    ];
+    for (what, put) in &kinds {
+        let with = |p: &ValidProject, k: Option<usize>| {
+            let mut next = p.to_project();
+            put(&mut next, k);
+            ValidProject::check(next).unwrap()
+        };
+        let go = |e: &mut Editor, k: Option<usize>| {
+            let next = with(e.project(), k);
+            assert!(e.apply(|_, _, _| Ok(Some(next))).unwrap(), "{what}");
+        };
+        let lose = |e: &mut Editor, without: &ValidProject, next: &ValidProject| {
+            let was = e.project().clone();
+            e.absorb(&between(&was, next)).unwrap();
+            e.forget_lost(&between(&was, without));
+        };
+        let start = with(&p, Some(1));
+        // Taken off, and another put there. Ben had put a third there.
+        let mut anna = session(&start, "x");
+        volume(&mut anna, "over", 0.5);
+        let before = anna.project().clone();
+        go(&mut anna, None);
+        go(&mut anna, Some(2));
+        let theirs = with(&before, Some(3));
+        lose(&mut anna, &before, &theirs);
+        assert!(anna.undo_depth() == 1 && *anna.project() == theirs, "{what}: {}", anna.undo_depth());
+        anna.absorb(&between(&theirs, &before)).unwrap();
+        assert!(anna.try_undo().unwrap());
+        assert!(*anna.project() == start, "{what}");
+
+        // Put there where nothing was, which held, and then changed, which did not: in one step or two.
+        for joined in [false, true] {
+            let nothing = with(&p, None);
+            let mut anna = session(&nothing, "x");
+            volume(&mut anna, "over", 0.5);
+            let first = anna.project().clone();
+            anna.join(joined);
+            go(&mut anna, Some(1));
+            let held = anna.project().clone();
+            go(&mut anna, Some(2));
+            anna.join(false);
+            lose(&mut anna, &held, &held);
+            assert!(anna.undo_depth() == 2 && *anna.project() == held, "{what} {joined}: {}", anna.undo_depth());
+            assert!(anna.try_undo().unwrap());
+            assert!(*anna.project() == first, "{what} {joined}");
+        }
+    }
+}
+
+/// Where a step that changed every clip was lost, the steps that went before and after are told by what
+/// they did to each, and not by all that is in it.
+#[test]
+fn a_loss_in_every_clip_is_quickly_told() {
+    const STEPS: usize = 8;
+    let p = long(1_500);
+    let all = |e: &mut Editor, f: &dyn Fn(&mut Clip)| {
+        let mut next = e.project().to_project();
+        (0..next.clips.len()).for_each(|i| f(&mut next.clips.make_mut(i)));
+        let next = ValidProject::check(next).unwrap();
+        assert!(e.apply(|_, _, _| Ok(Some(next))).unwrap());
+    };
+    let moved: &dyn Fn(&mut Clip) = &|c| c.start += Time::from_secs(1);
+    let louder: &dyn Fn(&mut Clip) = &|c| c.volume = Some(c.volume.unwrap_or(1.0) / 2.0);
+    for (kept, lost) in [(moved, louder), (louder, moved)] {
+        let (mut anna, mut without) = (session(&p, "x"), session(&p, "x"));
+        for i in 0..STEPS {
+            [&mut anna, &mut without].into_iter().for_each(|e| all(e, kept));
+            if i == STEPS / 2 {
+                all(&mut anna, lost);
+            }
+        }
+        let was = anna.project().clone();
+        let back = between(&was, without.project());
+        anna.absorb(&back).unwrap();
+        let took =
+            |f: &dyn Fn()| (0..3).map(|_| (Instant::now(), f()).0.elapsed().as_secs_f64()).fold(f64::MAX, f64::min);
+        let told = took(&|| assert!(!Change::between(&was, without.project()).is_empty()));
+        let lost = took(&|| anna.clone().forget_lost(&back));
+        anna.forget_lost(&back);
+        assert_eq!(anna.undo_depth(), STEPS);
+        while anna.try_undo().unwrap() {
+            assert!(without.try_undo().unwrap());
+            assert!(Change::between(anna.project(), without.project()).is_empty());
+        }
+        assert!(lost < STEPS as f64 * told, "{lost} s for {STEPS} steps, {told} s to tell what differs");
+    }
+}

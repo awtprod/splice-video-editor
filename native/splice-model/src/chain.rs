@@ -27,6 +27,10 @@ impl<T> Chain<T> {
         self.things[*self.at.get(id)?].as_ref()
     }
 
+    pub(crate) fn get_mut(&mut self, id: &str) -> Option<&mut T> {
+        self.things[*self.at.get(id)?].as_mut()
+    }
+
     pub(crate) fn set(&mut self, id: &str, thing: T) {
         if let Some(i) = self.at.get(id) {
             self.things[*i] = Some(thing);

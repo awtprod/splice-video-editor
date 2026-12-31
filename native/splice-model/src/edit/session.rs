@@ -466,29 +466,39 @@ impl Editor {
     /// taken it out of the open one. A step of which nothing is left is none any more.
     pub fn forget_lost(&mut self, back: &Change) {
         for steps in [&mut self.history, &mut self.future] {
-            // Followed from the latest state to the one before it was done.
-            let mut rest = back.clone();
+            // Followed from the latest state to the one before it was done: one of them, and what it would
+            // have been.
+            let mut known: Option<(ValidProject, Project)> = None;
             let (mut i, mut after) = (steps.len(), self.project.clone());
-            while i > 0 && !rest.is_empty() {
+            while i > 0 && !back.is_empty() {
                 i -= 1;
                 let Step { to, from } = steps[i].clone();
                 let from = from.unwrap_or(after);
                 after = to.clone();
-                let Some(without) = rest.part_on(&from) else { continue };
+                let without = match &known {
+                    Some((p, without)) if ValidProject::ptr_eq(p, &from) => Some(without.clone()),
+                    Some((p, without)) => Change::between(p, without).part_on(&from),
+                    None => back.part_on(&from),
+                };
+                let Some(without) = without else { continue };
                 // What is alike on both sides of the step is nothing that it does. What had been done of
                 // it before the step is looked for in the ones before it.
-                let earlier = Change::between(&from, &without).over(&to);
-                rest = Change::between(&to, &earlier);
+                let before: Vec<&Project> = steps[..i].iter().rev().map(|s| &*s.to).collect();
+                let earlier = Change::also_without(&from, &without, &to, &before);
                 moved_on(&mut steps[..i], &to);
                 if Change::none_between(&without, &earlier) {
                     steps.remove(i);
                 } else {
                     // (Only what differs between the two is looked at: neither need be a project that can be.)
                     steps[i] = Step {
-                        to: ValidProject::checked_edit(earlier),
+                        to: ValidProject::checked_edit(earlier.clone()),
                         from: Some(ValidProject::checked_edit(without)),
                     };
                 }
+                if Change::none_between(&to, &earlier) {
+                    break;
+                }
+                known = Some((to, earlier));
             }
         }
         // (The next edit is a step of its own.)

@@ -269,8 +269,21 @@ pub(crate) fn settled(before: &ValidProject, mut after: Project) -> Result<Valid
         no_new_overlaps(&after, &delta)?;
     } else {
         crate::migrate::validate_native(&after)?;
+        if far_down(&after) && !far_down(before) {
+            return fail(Code::Refused, "There are too many subclips of one another.");
+        }
     }
     Ok(ValidProject::checked_edit(after))
+}
+
+/// Whether somewhere a subclip is of a subclip, and so on, more often than anybody makes them (here they
+/// are all of the file itself): for each of its clips all of them are looked for, again and again.
+fn far_down(p: &Project) -> bool {
+    const MOST: usize = 16;
+    let of = |m: &Media| m.parent_media_id.as_deref().filter(|id| !id.is_empty()).map(str::to_owned);
+    let parents: HashMap<&str, String, Fast> = p.media.iter().filter_map(|m| Some((m.id.as_str(), of(m)?))).collect();
+    let up = |id: &&str| std::iter::successors(parents.get(id), |id| parents.get(id.as_str())).nth(MOST).is_some();
+    parents.keys().any(up) || p.media.iter().filter_map(|m| m.nested_project.as_deref()).any(far_down)
 }
 
 fn locked_refusal<T>(clip: &Clip) -> Result<T> {
