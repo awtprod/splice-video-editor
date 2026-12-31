@@ -21,6 +21,20 @@ pub struct Typing {
     left: Option<Id>,
     /// The keys pressed in this frame, for the next: meanwhile they are nobody's.
     held: Vec<Event>,
+    /// The field that is typed in, and how many there have been: a field that is left and entered
+    /// again is another.
+    field: Option<Id>,
+    fields: u64,
+    /// Something was clicked in this frame, or chosen by a screen reader: what changes now need not
+    /// come from that field.
+    elsewhere: bool,
+}
+
+impl Typing {
+    /// Which visit to a field this is, while nothing but it is used.
+    pub(crate) fn visit(&self) -> Option<u64> {
+        self.field.filter(|_| !self.elsewhere).map(|_| self.fields)
+    }
 }
 
 /// Whether the project can be saved with this dialog open: it stays as it is then.
@@ -50,6 +64,10 @@ impl SpliceApp {
     /// of this frame come back in the next one.
     pub(crate) fn hold_keys(&mut self, ctx: &egui::Context) -> bool {
         let t = &mut self.typing;
+        t.elsewhere = ctx.input(|i| {
+            let other = |e: &Event| matches!(e, Event::PointerButton { .. } | Event::AccessKitActionRequest(_));
+            i.events.iter().any(other)
+        });
         let key = |e: &Event| {
             matches!(e, Event::Key { .. } | Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut | Event::Ime(_))
         };
@@ -106,6 +124,11 @@ impl SpliceApp {
         let left = self.typing.left.is_some();
         self.typing.keyboard = left || ctx.egui_wants_keyboard_input();
         self.typing.text = left || ctx.text_edit_focused();
+        let field = ctx.memory(egui::Memory::focused).filter(|_| ctx.text_edit_focused());
+        if field != self.typing.field {
+            self.typing.field = field;
+            self.typing.fields += 1;
+        }
         crate::number::note_escape(ctx);
     }
 }

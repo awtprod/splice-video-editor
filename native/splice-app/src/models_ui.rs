@@ -55,7 +55,7 @@ pub struct State {
     /// Which of [`PACKS`] are there, by their files' sizes, and how much of each is on the disk.
     there: [(bool, u64); PACKS.len()],
     fetching: Option<Fetching>,
-    open: bool,
+    pub(crate) open: bool,
     /// What is done once a pack is there.
     then: Option<(&'static str, Box<Command>)>,
     /// Where the files come from instead of their own address (tests).

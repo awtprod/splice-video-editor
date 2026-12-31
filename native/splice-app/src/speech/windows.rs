@@ -167,17 +167,8 @@ impl SpliceApp {
         if self.dialog.is_some() {
             return;
         }
-        let title = match what {
-            Window::Model => "Speech model",
-            Window::Fillers => "Remove fillers",
-            Window::Repeats => "Remove repeats",
-            Window::Pauses => "Shorten pauses",
-            Window::Captions => "Captions from speech",
-            Window::Delete => "Delete this transcript",
-            Window::DeleteAll => "Delete all transcripts",
-        };
         let mut open = true;
-        egui::Window::new(title)
+        egui::Window::new(what.title())
             .collapsible(false)
             .resizable(false)
             .pivot(egui::Align2::CENTER_CENTER)

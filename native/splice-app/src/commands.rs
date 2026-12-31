@@ -448,7 +448,10 @@ impl SpliceApp {
             // is scrubbed of the paths Splice knows when it is logged.
             let shown = splice_media::redact::redacted_debug(&format!("{c:?}"));
             let failure = failure_title(&c);
-            if let Err(e) = self.run_waiting(c) {
+            self.doc.editor.typing(self.typed_by(&c));
+            let ran = self.run_waiting(c);
+            self.doc.editor.typing(None);
+            if let Err(e) = ran {
                 log::info!("refused {shown}: {e}");
                 match failure {
                     // An operation on files failed: a dialog says why.
@@ -458,6 +461,23 @@ impl SpliceApp {
                 }
             }
         }
+    }
+
+    /// The number field a command comes from, if one is typed in: this visit to it and what it
+    /// sets. (`150` typed is an edit with each digit, seen at once, and one step to undo.)
+    fn typed_by(&self, c: &Command) -> Option<String> {
+        let what = match c {
+            Command::Key { clip, prop, edit: KeyEdit::Value(_) } => format!("{prop} {clip}"),
+            Command::SetLook(clip, _) => format!("look {clip}"),
+            Command::SetColour(clip, _) => format!("colour {clip}"),
+            Command::SetFx(clip, _) => format!("effects {clip}"),
+            Command::SetGrade(clip, _) => format!("corrections {clip}"),
+            Command::TrackGain(track, _) => format!("gain {track}"),
+            Command::TrackPan(track, _) => format!("pan {track}"),
+            Command::EditMarker(id, Some(patch)) if patch.duration.is_some() => format!("length {id}"),
+            _ => return None,
+        };
+        self.typing.visit().map(|n| format!("{n} {what}"))
     }
 
     /// A new title (`engine.js` `addTitle`), selected once made.
@@ -1347,6 +1367,7 @@ impl SpliceApp {
                 self.select(ids, SelectMode::Replace);
             }
             // (Escape puts an eyedropper away before anything else.)
+            Action::Deselect if self.effects.picking => self.effects.picking = false,
             Action::Deselect if self.depth_picking() => self.depth.picking = false,
             Action::Deselect if self.subject.in_hand().is_some() => {
                 self.run(Command::Subject(SubjectEdit::Tool(None)))?

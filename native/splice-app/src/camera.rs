@@ -134,6 +134,11 @@ impl CameraPanel {
     pub(crate) fn let_go(&mut self) -> bool {
         self.placing.take().is_some()
     }
+
+    /// Whether Escape would put something away.
+    pub(crate) fn in_hand(&self) -> bool {
+        self.placing.is_some()
+    }
 }
 
 /// What is being tracked, and what it was asked for.

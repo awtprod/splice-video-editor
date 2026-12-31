@@ -31,6 +31,9 @@ use crate::number::ByHand as _;
 use crate::probe::ProbeInfo;
 use crate::theme;
 
+/// The window's title.
+pub(crate) const TITLE: &str = "Record voice-over";
+
 /// The commands.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Do {
@@ -152,6 +155,11 @@ impl State {
         if last >= has {
             self.channels = Channels::Mono(0);
         }
+    }
+
+    /// Whether the window is open and nothing is recorded in it.
+    pub(crate) fn open(&self) -> bool {
+        self.shown && !self.recording()
     }
 
     /// Whether something is recorded, or is being put in its place.
@@ -506,7 +514,7 @@ impl SpliceApp {
             return;
         }
         let mut open = true;
-        egui::Window::new("Record voice-over")
+        egui::Window::new(TITLE)
             .collapsible(false)
             .resizable(false)
             .pivot(egui::Align2::CENTER_CENTER)

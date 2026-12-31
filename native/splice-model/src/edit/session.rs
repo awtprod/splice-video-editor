@@ -42,6 +42,10 @@ pub struct Editor {
     joining: bool,
     /// What the last joined edit left.
     joined: Option<ValidProject>,
+    /// The field that is typed in ([`Editor::typing`]).
+    typing: Option<String>,
+    /// The field last typed in, and what that left.
+    typed: Option<(String, ValidProject)>,
     /// What could be redone when that step began: it can again if the step is taken back.
     undone: Vec<ValidProject>,
     /// The oldest step, gone for that one: it is back if the step is taken back.
@@ -189,6 +193,8 @@ impl Editor {
             edit_block: None,
             joining: false,
             joined: None,
+            typing: None,
+            typed: None,
             undone: Vec::new(),
             dropped: None,
             forgotten: 0,
@@ -235,6 +241,7 @@ impl Editor {
                 self.project = next;
                 self.state = Arc::default();
                 self.joined = self.joining.then(|| self.project.clone());
+                self.typed = self.typing.clone().map(|field| (field, self.project.clone()));
                 self.clamp_time();
                 Ok(true)
             }
@@ -254,6 +261,16 @@ impl Editor {
     /// back all of them.
     pub fn at_joined(&self) -> bool {
         self.joined.as_ref().is_some_and(|p| ValidProject::ptr_eq(p, &self.project))
+    }
+    /// While `field` is set, edits come from what is typed in it, key by key: those of one field that
+    /// follow one another are one undo step. (They are not joined: that is for the edits of others.)
+    pub fn typing(&mut self, field: Option<String>) {
+        self.typing = field;
+    }
+    /// Whether the next edit goes on with what was typed last.
+    fn types_on(&self) -> bool {
+        let last = self.typed.as_ref().filter(|(field, _)| self.typing.as_ref() == Some(field));
+        last.is_some_and(|(_, left)| ValidProject::ptr_eq(left, &self.project))
     }
     /// Takes back joined edits made since the project was `before`, with no trace in the undo
     /// history (a change of several edits of which one was refused).
@@ -275,7 +292,7 @@ impl Editor {
         self.clamp_time();
     }
     fn remember(&mut self) {
-        if self.joining && self.at_joined() {
+        if self.joining && self.at_joined() || self.types_on() {
             self.future.clear();
             return;
         }
@@ -337,6 +354,7 @@ impl Editor {
     /// Changes something that is no edit in every state, undone and redone ones too.
     fn revise(&mut self, f: &mut dyn FnMut(&Project) -> Option<Project>) -> bool {
         let (joined, mut any) = (self.at_joined(), false);
+        let typed = self.typed.take().filter(|(_, left)| ValidProject::ptr_eq(left, &self.project));
         for state in std::iter::once(&mut self.project)
             .chain(&mut self.history)
             .chain(&mut self.future)
@@ -351,6 +369,7 @@ impl Editor {
         if joined {
             self.joined = Some(self.project.clone());
         }
+        self.typed = typed.map(|(field, _)| (field, self.project.clone()));
         any
     }
     fn unblocked(&self) -> Result<()> {
