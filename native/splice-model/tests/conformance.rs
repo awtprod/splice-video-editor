@@ -55,7 +55,7 @@
 //!   that does too and stays (locked, or without sync lock), the reference pulls the two apart, and
 //!   mostly ends their link; splice-model refuses (`edit.link-aligned`).
 //! - **a title's start**: the reference lets a title begin no earlier than what it was cut from;
-//!   a title has no footage, so splice-model lets it. The same trim with an hour before each title.
+//!   a title has no footage, so splice-model lets it (one that plays backwards, end later). The same trim with an hour before each title.
 //!
 //! # The self-test
 //!
@@ -1361,18 +1361,22 @@ fn trim_counterfactual(r: &Record) -> Option<(Project, Vec<(String, Time)>)> {
 }
 
 /// See "a title's start": the reference's own outcome with an hour before the start of each title
-/// that the trim would take further back than it goes, given back afterwards.
+/// that the trim would take further back than it goes, given back afterwards. (One that plays
+/// backwards begins at its end edge.)
 fn title_start(r: &Record) -> Option<Expect> {
     let (edge, at, _) = requested(r).filter(|_| r.op == "trimEdge" && !r.history())?;
     let target = r.before.clip(r.args["id"].as_str()?)?;
-    let back = target.start - r.before.frame_rate.snap(at);
+    let to = r.before.frame_rate.snap(at);
+    let back = if edge == Edge::Start { target.start - to } else { to - target.end() };
     let hour = Time::from_secs(3600);
     let mut cf = r.before.to_project();
     let mut offsets = Vec::new();
     for id in r.touched() {
         let i = cf.clips.position(&id)?;
         let c = &r.before.clips[i];
-        if c.kind == ClipKind::Title && edge == Edge::Start && splice_model::edit::scale(back, c.speed()) > c.source_in
+        if c.kind == ClipKind::Title
+            && (edge == Edge::Start) != c.is_reverse()
+            && splice_model::edit::scale(back, c.speed()) > c.source_in
         {
             cf.clips.make_mut(i).source_in += hour;
             offsets.push((id, Time::ZERO - hour));

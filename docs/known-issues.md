@@ -50,8 +50,6 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
 
 ### In 0.2.0-alpha.3 (some in older ones too)
 
-- **Two windows with the same project overwrite each other's saves**: the last one to save wins, and nothing is said.
-  Meanwhile, keep a project open in one window only.
 - **Depth drifts in long shots, and the magic mask can go over to the wrong thing** without knowing it. Meanwhile, watch the
   whole shot, and keyframe **Far** or click again where it goes wrong ([Effects](effects.md#depth-masks-native-application)).
 - **The 3D camera can take something large that moves by itself for the scene.** Meanwhile, look at the last frame, and put
@@ -62,8 +60,6 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
   magic or depth mask made there, also with `--lost-agreed`, and needs `--separated DIR` for separated sound. Where a title or
   a corner pin lost its place it only prints a notice. Meanwhile, export from the editor.
 - **Camera RAW stored on its side is shown on its side,** and so is a stream that says so only inside its picture data. Meanwhile, turn and scale the clip. (Phone films and photos stand upright.)
-- **A title's start cannot be dragged to an earlier time.** Meanwhile, move the title and drag its end.
-- **The status line can go on naming something the assistant has put right.** Meanwhile, go by the clip's own row.
 
 - **DPX pictures say their timecode and frame rate; PNG, TIFF and OpenEXR have no place for either**, so exports in those
   say none. Drop-frame timecode is written with its right numbers, but a DPX cannot say that it is drop-frame: where the other
