@@ -254,14 +254,35 @@ fn who_goes_elsewhere_from_a_nest_that_does_not_write_back_is_asked_too() {
     let mut host = common::app(&dir);
     open_what_can_get_stuck(&mut host, &dir);
     together(&mut host, Do::Share);
-    let mut guest = joined(&dir, &mut host);
-    get_stuck(&mut guest);
-    let mine = guest.doc.project().to_project();
     let other = dir.join("other.splice");
     Document::new("Other", 1920, 1080, splice_model::FrameRate::new(25, 1).unwrap()).save(Some(&other)).expect("saved");
-    guest.request_open(Some(other.clone()));
-    assert_eq!(asked_to_save(&guest), Some(Then::Open(other)));
-    assert!(guest.doc.dirty() && guest.doc.project().to_project() == mine && guest.together.at.is_none());
+    let open = ("open_project", json!({ "path": other }));
+    // (Also when they have the assistant open it.)
+    for by_the_assistant in [false, true] {
+        let mut guest = joined(&dir, &mut host);
+        get_stuck(&mut guest);
+        let mine = guest.doc.project().to_project();
+        let service = Stand::start(Form::Claude, vec![Says::Answer("", vec![open.clone()])]);
+        if by_the_assistant {
+            talk_to(&mut guest, &service, Form::Claude);
+            guest.prefs.assistant.at_once = true;
+            // (It sees that another project is open.)
+            guest.take_assistant(None, false);
+            guest.tell_assistant("Open the other one", false).expect("sent");
+            until(&mut [&mut guest], "its asking to open that file", |a| {
+                a[0].wait_assistant(Duration::from_millis(5));
+                !a[0].agent.asked().is_empty()
+            });
+            guest.answer_assistant(true, false);
+        } else {
+            guest.request_open(Some(other.clone()));
+        }
+        until(&mut [&mut guest], "the question", |a| {
+            a[0].wait_assistant(Duration::from_millis(5));
+            asked_to_save(a[0]) == Some(Then::Open(other.clone()))
+        });
+        assert!(guest.doc.dirty() && guest.doc.project().to_project() == mine && guest.together.at.is_none());
+    }
 }
 
 /// While the pointer is down, or something is recorded, nothing changes under it: also not when the
