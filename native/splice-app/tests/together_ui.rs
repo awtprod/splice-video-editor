@@ -326,7 +326,7 @@ fn a_drop_is_not_made_on_top_of_what_others_did_during_the_drag() {
     h.step();
     let there = |a: &SpliceApp| (at(a) - 20.0).abs() < 0.05;
     both(&mut h, &mut guest, "the other's work", |a, _| there(a));
-    assert!(said(h.state()).contains("Your last change was not kept"), "{}", said(h.state()));
+    assert!(said(h.state()).contains("One of your changes was not kept"), "{}", said(h.state()));
     assert!(there(&guest));
 }
 

@@ -841,7 +841,7 @@ impl SpliceApp {
         }
         if let Some(seat::Lost { why, back }) = moved.lost {
             self.doc.forget_lost(back);
-            self.notify_failure(format!("Your last change was not kept. {why}"));
+            self.notify_failure(format!("One of your changes was not kept. {why}"));
             if let Some(at) = self.together.at.as_deref_mut() {
                 at.refused = Some(why);
             }
