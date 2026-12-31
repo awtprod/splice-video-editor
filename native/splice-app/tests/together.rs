@@ -5,6 +5,7 @@ mod common;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -543,11 +544,23 @@ fn agents_and_people_work_in_one_project() {
     assert_eq!(root(&host).markers.as_ref().unwrap().len(), 1);
 
     // An agent takes back its own and nobody else's; and has the project saved.
+    // (The first save is still being written when the agent asks for one.)
+    let held = Arc::new(AtomicBool::new(true));
+    let hold = held.clone();
+    host.set_write_hook(Arc::new(move |_, _| {
+        while hold.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }));
     host.run(Command::SaveAs(dir.join("film.splice"))).expect("saved");
     let (one, two) = meanwhile(&mut [&mut host, &mut guest], move || {
         parts(two.call("undo", json!({ "what": "undo" })));
         let e = two.call("undo", json!({ "what": "undo" })).unwrap_err();
         assert!(e.to_lowercase().contains("nothing"), "{e}");
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            held.store(false, Ordering::Release);
+        });
         assert_eq!(parts(one.call("save_project", json!({}))).0, json!("Saved."));
         (one, two)
     });

@@ -73,9 +73,9 @@ pub struct Document {
     /// Recovery files of another run whose work this document recovered: deleted only once
     /// that work has been saved.
     adopted: Vec<PathBuf>,
-    /// The state of the last save asked for, until it fails: an autosave of that same state
-    /// would only duplicate it.
-    saving: Option<ValidProject>,
+    /// The state of a save under way, and its generation: an autosave of that same state would only
+    /// duplicate it.
+    saving: Option<(u64, ValidProject)>,
     /// The Premiere or Resolve project this was opened from (read only; a Premiere project can
     /// be saved back into, see [`crate::interchange`]).
     pub foreign: Option<crate::interchange::Foreign>,
@@ -361,7 +361,7 @@ impl Document {
         then: Option<crate::dialogs::Then>,
     ) -> Result<crate::writer::WriteJob, String> {
         let (generation, project) = self.snapshot()?;
-        self.saving = Some(project.clone());
+        self.saving = Some((generation, project.clone()));
         // Saving into another folder: the copy written has its relative media paths rewritten
         // to name the same files from there. The open document changes only once the write has
         // succeeded (`saved_as`).
@@ -414,6 +414,7 @@ impl Document {
             return;
         }
         self.saved_generation = generation;
+        self.saving.take_if(|s| s.0 <= generation);
         self.disk = Some(disk);
         // Now that the copy in the new folder exists, the open document takes its folder and
         // the media paths that resolve from it: in every state that undo and redo bring back, and
@@ -463,10 +464,12 @@ impl Document {
     fn needs_autosave_if(&self, look: bool) -> bool {
         match self.root_project() {
             Ok(root) => {
-                let same = |s: &Option<ValidProject>| s.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, &root));
+                let same = |s: Option<&ValidProject>| s.is_some_and(|a| ValidProject::ptr_eq(a, &root));
                 // (An autosave of this state counts only while its files are there: another
                 // program, or an older Splice, may have removed them since.)
-                self.dirty() && !same(&self.saving) && (!same(&self.autosaved) || look && self.recovery_gone())
+                self.dirty()
+                    && !same(self.saving.as_ref().map(|s| &s.1))
+                    && (!same(self.autosaved.as_ref()) || look && self.recovery_gone())
             }
             // The open nests do not write back: every level is kept, unless exactly these levels
             // are in their recovery files on disk now (whatever removed or replaced them since).
@@ -638,6 +641,11 @@ impl Document {
     /// A save failed: its state is not on disk, so autosaves of it are needed again.
     pub fn save_failed(&mut self) {
         self.saving = None;
+    }
+
+    /// Whether the project is being written to its file just now.
+    pub(crate) fn is_saving(&self) -> bool {
+        self.saving.is_some()
     }
 
     /// The recovery write for the current state when it has unsaved changes (as an autosave

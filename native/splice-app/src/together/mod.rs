@@ -142,6 +142,8 @@ struct Host {
     posted: find::Posted,
     /// The project's file, as the others were told.
     file: Option<PathBuf>,
+    /// Who wants it saved once the save under way is done.
+    save_next: Option<Who>,
 }
 
 #[derive(Default)]
@@ -314,7 +316,7 @@ impl SpliceApp {
         posted.write(&sharing.invitation().here());
         let mut at = Shared::new(way, seat);
         at.members = vec![Member { id: HOST, name: self.together_name(), agent: false, place: Place::default() }];
-        at.host = Some(Host { sharing, posted, file });
+        at.host = Some(Host { sharing, posted, file, save_next: None });
         self.together.at = Some(Box::new(at));
         self.notify("This project is shared now: others on this computer can join it.");
         Ok(())
@@ -661,6 +663,13 @@ impl SpliceApp {
 
     /// Somebody else wants the project saved, which is done here.
     fn save_for(&mut self, who: Who) {
+        // (What is being written may be from before their last change.)
+        if self.doc.is_saving()
+            && let Some(h) = self.together.at.as_mut().and_then(|at| at.host.as_mut())
+        {
+            h.save_next = Some(who);
+            return;
+        }
         let name = |at: &Shared| at.members.iter().find(|m| m.id == who).map(|m| m.name.clone()).unwrap_or_default();
         let name = self.together.at.as_deref().map(name).unwrap_or_default();
         let saved = if self.doc.path.is_none() {
@@ -675,9 +684,12 @@ impl SpliceApp {
     }
 
     /// A save of the shared project is over: everybody hears how it went.
-    pub(crate) fn together_saved(&self, how: Result<(), String>) {
-        if let Some(at) = self.together.at.as_deref().filter(|at| at.is_host()) {
-            at.way.say(Ask::Saved(how));
+    pub(crate) fn together_saved(&mut self, how: Result<(), String>) {
+        let Some(at) = self.together.at.as_deref_mut() else { return };
+        let Some(h) = &mut at.host else { return };
+        match (h.save_next.take(), &how) {
+            (Some(who), Ok(())) => self.save_for(who),
+            _ => _ = at.way.say(Ask::Saved(how)),
         }
     }
 

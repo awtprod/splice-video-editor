@@ -32,8 +32,10 @@ struct Person {
 impl Person {
     fn frame(&mut self) {
         while let Ok(Some(t)) = self.way.next() {
-            if let Tell::Over(why) = &t {
-                self.ended = Some(why.clone());
+            match &t {
+                Tell::Over(why) => self.ended = Some(why.clone()),
+                Tell::Removed => self.ended = Some("removed".into()),
+                _ => {}
             }
             let moved = self.seat.take(&t, &self.editor.project().clone()).expect("it can be followed");
             self.lost.extend(moved.lost);
@@ -165,6 +167,7 @@ fn who_is_asked_to_leave_stays_out() {
         ann.frame();
         ann.ended.is_some() && ann.way.next() == Err(Ended)
     });
+    assert_eq!(ann.ended.as_deref(), Some("removed"));
     assert!(guest(&old, "Ann", false).is_err(), "the old invitation still holds");
     volume(&mut ben.editor, "c0", 0.5);
     until("Ben works on", || {
