@@ -7,6 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
+use sha2::{Digest as _, Sha256};
+
 use crate::schema::{Clip, Extra, Lut, LutCurve, Media, Project};
 
 /// What a LUT is replaced by (`None`: it stays).
@@ -89,38 +91,45 @@ const NAME: &str = "standsFor";
 pub(crate) fn name(l: &Arc<Lut>) -> String {
     // By address, which no other LUT gets while the weak reference is held. (And a LUT that somebody
     // holds weakly is copied before it is changed.)
-    type Known = HashMap<usize, (Weak<Lut>, String)>;
+    #[derive(Default)]
+    struct Known {
+        names: HashMap<usize, (Weak<Lut>, String)>,
+        /// With so many of them it is looked which are gone.
+        full: usize,
+    }
     static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
     if let Some(name) = stands_for(l) {
         return name.to_owned();
     }
     let at = Arc::as_ptr(l) as usize;
     let known = || KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((_, name)) = known().get(&at) {
+    if let Some((_, name)) = known().names.get(&at) {
         return name.clone();
     }
     let name = content(l);
     let mut known = known();
-    if known.len() >= 64 {
-        known.retain(|_, (l, _)| l.strong_count() > 0);
+    if known.names.len() >= known.full {
+        known.names.retain(|_, (l, _)| l.strong_count() > 0);
+        known.full = (known.names.len() * 2).max(64);
     }
-    known.insert(at, (Arc::downgrade(l), name.clone()));
+    known.names.insert(at, (Arc::downgrade(l), name.clone()));
     name
 }
 
-/// A number of 128 bits for all that is in a LUT, as text. (Its samples are most of it.)
+/// The SHA-256 of all that is in a LUT, as text: nobody can make another one of the same name, which
+/// some would then have in place of it and others not.
 fn content(l: &Lut) -> String {
     let curve = l.curve.as_ref();
     let bare = curve.map(|c| LutCurve { data: Vec::new(), ..c.clone() });
     let rest = Lut { data: Vec::new(), curve: bare, extra: l.extra.clone(), ..*l };
-    let mut h = [crate::change::sum(&crate::change::json(&rest)), 0x9e37_79b9_7f4a_7c15];
-    let samples = l.data.iter().chain(curve.iter().flat_map(|c| &c.data));
-    // (Minus nought is nought. Where the curve begins follows from the size.)
-    for v in samples.map(|v| (v + 0.0).to_bits()) {
-        h[0] = (h[0] ^ v).wrapping_mul(0xd6e8_feb8_6659_fd93).rotate_left(29);
-        h[1] = (h[1] ^ v).wrapping_mul(0xc2b2_ae3d_27d4_eb4f).rotate_left(31);
+    let mut h = Sha256::new();
+    crate::change::walk(&crate::change::json(&rest), &mut |bytes| h.update(bytes));
+    for samples in [Some(&l.data), curve.map(|c| &c.data)].into_iter().flatten() {
+        h.update((samples.len() as u64).to_le_bytes());
+        // (Minus nought is nought.)
+        samples.iter().for_each(|v| h.update((v + 0.0).to_bits().to_le_bytes()));
     }
-    format!("{:016x}{:016x}", h[0], h[1] ^ (h[0] >> 32))
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A LUT without its samples, which only says which one it stands for.
@@ -202,6 +211,54 @@ fn valid(l: &Lut) -> bool {
 mod tests {
     use super::*;
     use crate::validate::features::validate_lut;
+
+    fn tiny(first: f64) -> Lut {
+        let data = std::iter::once(first).chain([0.5; 23]).collect();
+        Lut { size: 2, data, domain_min: None, domain_max: None, curve: None, extra: Default::default() }
+    }
+
+    /// The same on every computer, and another for whatever is another one.
+    #[test]
+    fn a_name_is_of_all_that_is_in_a_lut() {
+        let named = |l: Lut| name(&Arc::new(l));
+        let good = tiny(0.0);
+        assert_eq!(named(good.clone()), "ebc02c38e77d7d599c0d41c5c54f6571a86860cf1b473c956dbd22a37a5b95e7");
+        assert_eq!(named(tiny(-0.0)), named(good.clone()));
+        let curve = |data: Vec<f64>| Some(LutCurve { size: 2, data, extra: Default::default() });
+        let extra = |k: &str, v: serde_json::Value| Extra::from_iter([(k.to_owned(), v)]);
+        let others = [
+            tiny(1.0),
+            // (Two that are alike but for one number of the curve.)
+            Lut { curve: curve(vec![0.0; 6]), ..good.clone() },
+            Lut { curve: curve(vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0]), ..good.clone() },
+            Lut { data: good.data[..23].to_vec(), ..good.clone() },
+            Lut { size: 3, ..good.clone() },
+            Lut { domain_min: Some([0.0; 3]), ..good.clone() },
+            // (The same numbers, but for where one list ends and the other begins.)
+            Lut { data: good.data[..18].to_vec(), curve: curve(good.data[18..].to_vec()), ..good.clone() },
+            Lut { data: good.data[..12].to_vec(), curve: curve(good.data[12..].to_vec()), ..good.clone() },
+            // (And the same letters.)
+            Lut { extra: extra("a", "b\"c".into()), ..good.clone() },
+            Lut { extra: extra("a", serde_json::json!(["b", "c"])), ..good.clone() },
+            Lut { extra: extra("a", serde_json::json!(["b,\"c"])), ..good.clone() },
+            Lut { extra: extra("a", serde_json::json!([["b"], "c"])), ..good.clone() },
+        ];
+        let all: HashSet<String> = others.into_iter().chain([good]).map(named).collect();
+        assert_eq!(all.len(), 13);
+    }
+
+    /// Eight times as many LUTs take about eight times as long to name, though all are held.
+    #[test]
+    fn many_luts_are_named_as_quickly_as_few() {
+        let took = |n: usize| {
+            let all: Vec<_> = (0..n).map(|i| Arc::new(tiny(i as f64 / n as f64))).collect();
+            let began = std::time::Instant::now();
+            all.iter().for_each(|l| assert!(!name(l).is_empty()));
+            began.elapsed().as_secs_f64()
+        };
+        let (few, many) = (took(2_000), took(16_000));
+        assert!(many < few * 30.0, "{few:.3} s and {many:.3} s");
+    }
 
     /// The short check says what the reference's says.
     #[test]

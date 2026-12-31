@@ -461,23 +461,26 @@ impl Editor {
         self.clamp_time();
         Ok(())
     }
-    /// Forgets the steps, done or undone, of which nothing is left in the project: what they did was
-    /// put back ([`Editor::absorb`]) because it did not hold among what others did. (Steps that others
-    /// took back stay: they may yet come to stand again.)
-    pub fn forget_lost(&mut self) {
+    /// Forgets the steps, done or undone, that did not hold among what others did: something of them
+    /// stood in `was`, the project before it was taken in that they are lost ([`Editor::absorb`]), and
+    /// nothing does now. (Steps that others took back earlier stay: they may yet come to stand again.)
+    pub fn forget_lost(&mut self, was: &ValidProject) {
         for steps in [&mut self.history, &mut self.future] {
-            let (mut now, mut after) = (self.project.clone(), self.project.clone());
+            // Both states are followed back step by step: a later one lies on what an earlier one did.
+            let (mut then, mut now) = (was.to_project(), self.project.to_project());
+            let mut after = self.project.clone();
             let (mut left, mut kept) = (std::mem::take(steps), Vec::new());
             while let Some(step) = left.pop() {
-                let from = step.from.as_ref().unwrap_or(&after);
-                match Change::between(from, &step.to).on(&now) {
-                    Ok(next) if next == now => moved_on(&mut left, &step.to),
-                    laid => {
-                        now = laid.unwrap_or(now);
-                        after = step.to.clone();
-                        kept.push(step);
-                    }
+                let back = Change::between(step.from.as_ref().unwrap_or(&after), &step.to);
+                let (stood, stands) = (back.part_on(&then), back.part_on(&now));
+                if stood.is_some() && stands.is_none() {
+                    moved_on(&mut left, &step.to);
+                } else {
+                    now = stands.unwrap_or(now);
+                    after = step.to.clone();
+                    kept.push(step);
                 }
+                then = stood.unwrap_or(then);
             }
             kept.reverse();
             *steps = kept;

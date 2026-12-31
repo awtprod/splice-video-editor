@@ -566,6 +566,18 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Somebody else's ids may be made so that all would have one hash, and be looked through one by one.
+    #[test]
+    fn ids_cannot_be_made_to_have_one_hash() {
+        let quick = |id: &str| {
+            let words = id.as_bytes().chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()));
+            words.fold(0u64, |h, w| (h.rotate_left(5) ^ w).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95))
+        };
+        let (a, b) = ("tefnnl43qNNDtda1", "qj3wrt2wAfW8OuR2");
+        assert_eq!(quick(a), quick(b));
+        assert_ne!(text_hash(a), text_hash(b));
+    }
+
     fn clips(n: usize) -> Clips {
         let items: Vec<_> = (0..n)
             .map(|i| {

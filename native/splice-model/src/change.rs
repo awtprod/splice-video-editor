@@ -208,48 +208,52 @@ impl<C> Items<C> {
 /// come: a field that somebody adds may come elsewhere for somebody else.
 pub(crate) fn sum(v: &Value) -> u64 {
     // (FNV-1a: the same on every computer and in every build.)
-    fn eat(h: &mut u64, bytes: &[u8]) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    walk(v, &mut |bytes| {
         for b in bytes {
-            *h = (*h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+            h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
         }
-    }
-    fn walk(h: &mut u64, v: &Value) {
-        match v {
-            Value::Object(o) => {
-                eat(h, b"{");
-                let mut fields: Vec<_> = o.iter().filter(|(_, v)| !v.is_null()).collect();
-                fields.sort_unstable_by_key(|(k, _)| k.as_str());
-                for (k, v) in fields {
-                    eat(h, k.as_bytes());
-                    eat(h, b":\0");
-                    walk(h, v);
-                }
-                eat(h, b"}");
-            }
-            Value::Array(a) => {
-                eat(h, b"[");
-                for v in a {
-                    walk(h, v);
-                    eat(h, b",");
-                }
-                eat(h, b"]");
-            }
-            Value::String(s) => {
-                eat(h, b"\"");
-                eat(h, s.as_bytes());
-                eat(h, b"\0");
-            }
-            // (Minus nought is nought.)
-            Value::Number(n) if n.is_f64() && n.as_f64() == Some(0.0) => eat(h, b"0.0"),
-            other => eat(h, other.to_string().as_bytes()),
-        }
-    }
-    let mut h = 0xcbf2_9ce4_8422_2325;
-    walk(&mut h, v);
+    });
     // (Spread over all the bits, which the last letters alone do not do.)
     h ^= h >> 32;
     h = h.wrapping_mul(0xd6e8_feb8_6659_fd93);
     h ^ (h >> 32)
+}
+
+/// Tells `eat` all of `v`, so that no two values that differ are told alike. (How long everything is
+/// comes before it.)
+pub(crate) fn walk(v: &Value, eat: &mut dyn FnMut(&[u8])) {
+    fn text(kind: &[u8], s: &str, eat: &mut dyn FnMut(&[u8])) {
+        eat(kind);
+        eat(&(s.len() as u64).to_le_bytes());
+        eat(s.as_bytes());
+    }
+    match v {
+        Value::Object(o) => {
+            let mut fields: Vec<_> = o.iter().filter(|(_, v)| !v.is_null()).collect();
+            fields.sort_unstable_by_key(|(k, _)| k.as_str());
+            eat(b"{");
+            eat(&(fields.len() as u64).to_le_bytes());
+            for (k, v) in fields {
+                text(b":", k, eat);
+                walk(v, eat);
+            }
+        }
+        Value::Array(a) => {
+            eat(b"[");
+            eat(&(a.len() as u64).to_le_bytes());
+            a.iter().for_each(|v| walk(v, eat));
+        }
+        Value::String(s) => text(b"\"", s, eat),
+        // (Minus nought is nought.)
+        Value::Number(n) if n.is_f64() && n.as_f64() == Some(0.0) => text(b"#", "0.0", eat),
+        other => text(b"#", &other.to_string(), eat),
+    }
+}
+
+/// Whether the two are the same, but for fields that are `null` in one.
+fn same(a: &Value, b: &Value) -> bool {
+    diff(Some(a), Some(b)).is_none()
 }
 
 pub(crate) fn json(v: &impl Serialize) -> Value {
@@ -270,10 +274,21 @@ fn clip_json(c: &Arc<Clip>) -> Value {
     json(&*c)
 }
 
-/// A media item as JSON, with the names of its LUTs and its nest's for them.
+/// A media item as JSON, with the names of its LUTs and its nest's for them. How long the sequences
+/// nested in it are is not in it: that follows, and two can have it otherwise (a step that is taken back brings back the old one).
 fn media_json(m: Media) -> Value {
+    fn no_length(m: &mut Media) {
+        if let Some(n) = m.nested_project.as_deref_mut() {
+            n.duration = None;
+            let nests = n.media.iter_mut().filter(|m| m.nested_project.is_some());
+            nests.for_each(|m| no_length(Arc::make_mut(m)));
+        }
+    }
     let mut m = Arc::new(m);
     luts::in_media(&mut m, &mut |l| Some(luts::stand_in(l)));
+    if m.nested_project.is_some() {
+        no_length(Arc::make_mut(&mut m));
+    }
     json(&*m)
 }
 
@@ -427,16 +442,21 @@ impl Laying {
     }
 
     fn fields(&mut self, all: &Fields, onto: &mut Map<String, Value>) -> Result<(), Clash> {
+        let mut gone = HashSet::new();
         for (name, d) in all {
             self.inside(name, |l| {
                 let new = l.value(d, onto.get(name))?;
                 match new {
                     None => {}
                     Some(Some(v)) => drop(onto.insert(name.clone(), v)),
-                    Some(None) => drop(onto.shift_remove(name)),
+                    Some(None) => drop(gone.insert(name)),
                 }
                 Ok(())
             })?;
+        }
+        // (At once: each by itself would move all that come after it.)
+        if !gone.is_empty() {
+            onto.retain(|name, _| !gone.contains(name));
         }
         Ok(())
     }
@@ -494,7 +514,7 @@ impl Laying {
         for (after, v) in &items.added {
             let Some(id) = id_of(v) else { return Err(self.nonsense("something new has no id")) };
             match list.get(&id) {
-                Some(there) if sum(there) == sum(v) => {}
+                Some(there) if same(there, v) => {}
                 Some(_) => self.inside(&id, |l| l.clash(Why::There))?,
                 None => list.put(after.as_deref(), id, v.clone()),
             }
@@ -539,10 +559,16 @@ impl Laying {
 
     /// What items say of the nests that were changed in them, now that everything else is done.
     fn around_nests(&self, change: &Change, was: &Project, next: &mut Project) -> Result<(), Clash> {
-        for (id, d) in change.media.changed.iter().filter(|(_, d)| d.nested.is_some()) {
-            let Some(i) = next.media.iter().position(|m| m.id == *id) else { continue };
+        let mut changed = change.media.changed.iter().filter(|(_, d)| d.nested.is_some()).peekable();
+        if changed.peek().is_none() {
+            return Ok(());
+        }
+        let places: HashMap<String, usize> = next.media.iter().zip(0..).map(|(m, i)| (m.id.to_string(), i)).collect();
+        let olds: HashMap<&str, &Arc<Media>> = was.media.iter().map(|m| (m.id.as_str(), m)).collect();
+        for (id, d) in changed {
+            let Some(&i) = places.get(id) else { continue };
             let laid = next.media[i].clone();
-            let (Some(old), Some(nest)) = (was.media_by_id(id), laid.nested_project.as_deref()) else { continue };
+            let (Some(old), Some(nest)) = (olds.get(id.as_str()), laid.nested_project.as_deref()) else { continue };
             let mut item = Media { nested_project: old.nested_project.clone(), ..(*laid).clone() };
             nest::put_in(&mut item, nest, &next.clips, next.frame_rate);
             // (But for what the change says itself.)
@@ -566,25 +592,30 @@ impl Laying {
     /// A clip as it was sent, with its LUT: its own from before, or one that the change brings.
     fn clip(&self, v: Value, own: Option<&Arc<Lut>>) -> Result<Arc<Clip>, Clash> {
         let mut clip: Arc<Clip> = Arc::new(self.read(v)?);
-        self.with_luts(own.as_slice(), &mut |f| luts::in_clip(&mut clip, f))?;
+        let own = |name: &str| own.filter(|l| luts::name(l) == name);
+        self.with_luts(&own, &mut |f| luts::in_clip(&mut clip, f))?;
         Ok(clip)
     }
 
-    /// The same of a media item.
-    fn item(&self, v: Value, own: &[&Arc<Lut>]) -> Result<Arc<Media>, Clash> {
+    /// The same of a media item, `own` being those that were in it by their names.
+    fn item(&self, v: Value, own: &HashMap<String, Arc<Lut>>) -> Result<Arc<Media>, Clash> {
         let mut item: Media = self.read(v)?;
-        item.nested_project.as_deref_mut().into_iter().for_each(as_here);
+        item.nested_project.as_deref_mut().into_iter().for_each(nested_here);
         let mut item = Arc::new(item);
-        self.with_luts(own, &mut |f| luts::in_media(&mut item, f))?;
+        self.with_luts(&|name| own.get(name), &mut |f| luts::in_media(&mut item, f))?;
         Ok(item)
     }
 
     /// Has `put` put LUTs in place of the names of them.
-    fn with_luts(&self, own: &[&Arc<Lut>], put: &mut dyn FnMut(luts::Instead)) -> Result<(), Clash> {
+    fn with_luts<'a>(
+        &'a self,
+        own: &dyn Fn(&str) -> Option<&'a Arc<Lut>>,
+        put: &mut dyn FnMut(luts::Instead),
+    ) -> Result<(), Clash> {
         let mut missing = false;
         put(&mut |l| {
             let name = luts::stands_for(l)?;
-            let found = own.iter().find(|o| luts::name(o) == name).copied().or_else(|| self.luts.get(name));
+            let found = own(name).or_else(|| self.luts.get(name));
             missing |= found.is_none();
             found.cloned()
         });
@@ -619,9 +650,9 @@ impl Laying {
             })?;
         }
         for (after, v) in &items.added {
-            let new = self.item(v.clone(), &[])?;
+            let new = self.item(v.clone(), &HashMap::new())?;
             match list.get(&new.id) {
-                Some(m) if **m == *new || sum(&media_json((**m).clone())) == sum(v) => {}
+                Some(m) if **m == *new || same(&media_json((**m).clone()), &media_json((*new).clone())) => {}
                 Some(_) => self.inside(&new.id, |l| l.clash(Why::There))?,
                 None => list.put(after.as_deref(), new.id.to_string(), new),
             }
@@ -641,12 +672,10 @@ impl Laying {
         } else {
             let mut o = object(media_json(if whole { (**item).clone() } else { bare(item) }));
             self.fields(&d.fields, &mut o)?;
-            let mut own = Vec::new();
-            item.input_lut.iter().for_each(|l| own.push(l));
+            let mut own = HashMap::new();
+            item.input_lut.iter().for_each(|l| drop(own.insert(luts::name(l), l.clone())));
             let nest = item.nested_project.as_deref().filter(|_| whole);
-            let mut inside = Vec::new();
-            nest.into_iter().for_each(|n| luts::each(n, &mut |l| inside.push(l.clone())));
-            own.extend(&inside);
+            nest.into_iter().for_each(|n| luts::each(n, &mut |l| drop(own.insert(luts::name(l), l.clone()))));
             Arc::unwrap_or_clone(self.item(o.into(), &own)?)
         };
         if !whole {
@@ -702,7 +731,7 @@ impl Laying {
                 None => all.find(&new.id),
             };
             if let Some(c) = there {
-                if **c != *new && sum(&clip_json(c)) != sum(v) {
+                if **c != *new && !same(&clip_json(c), v) {
                     self.inside(&new.id, |l| l.clash(Why::There))?;
                 }
                 continue;
@@ -829,6 +858,13 @@ impl Change {
         }
     }
 
+    /// `p` with as much of this done to it as nothing is in the way of (which need not be a project
+    /// that can be), if that is anything.
+    pub(crate) fn part_on(&self, p: &Project) -> Option<Project> {
+        let next = Laying::lay(true, self, p).0.ok()?;
+        (!Change::between(p, &next).is_empty()).then_some(next)
+    }
+
     /// Takes out what this does inside the sequence nested in item `media`, with what is written
     /// into the item for it: the rest is about everything around that nest. (For a nest that is
     /// open: it is written back when it is left.)
@@ -911,18 +947,23 @@ impl Whole {
             return crate::error::fail(Code::Unreadable, "What was sent of the project is not whole.");
         }
         as_here(&mut project);
+        project.duration = project.duration.and(Some(project.timeline_end()));
         ValidProject::check(project)
     }
 }
 
-/// Whatever version of the format somebody else says a sequence is, it is of this Splice's here.
+/// Whatever version of the format somebody else says a sequence is, it is of this Splice's here. And
+/// the sequences nested in it are as long as they are.
 fn as_here(p: &mut Project) {
     p.schema_version = SCHEMA_VERSION;
-    for m in &mut p.media {
-        if m.nested_project.is_some() {
-            Arc::make_mut(m).nested_project.as_deref_mut().into_iter().for_each(as_here);
-        }
+    for m in p.media.iter_mut().filter(|m| m.nested_project.is_some()) {
+        Arc::make_mut(m).nested_project.as_deref_mut().into_iter().for_each(nested_here);
     }
+}
+
+fn nested_here(n: &mut Project) {
+    as_here(n);
+    n.duration = Some(n.timeline_end().max(n.frame_rate.frames(1)));
 }
 
 fn bring(luts: &mut Luts, l: &Arc<Lut>) {

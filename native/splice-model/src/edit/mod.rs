@@ -71,10 +71,16 @@ impl Ids {
     }
 
     fn reserve(&mut self, id: &str) {
+        // (Hyphens come one by one, each after more ids than anybody makes: a great many are somebody's
+        // who would have every id to come be that long.)
+        const HYPHENS: usize = 64;
         if let Some(tail) = id.strip_prefix(&self.prefix) {
             let digits = tail.trim_start_matches('-');
-            if let Ok(number) = digits.parse::<u64>() {
-                self.high_water = self.high_water.max((tail.len() - digits.len(), number));
+            let hyphens = tail.len() - digits.len();
+            if let Ok(number) = digits.parse::<u64>()
+                && hyphens <= HYPHENS
+            {
+                self.high_water = self.high_water.max((hyphens, number));
             }
         }
     }
