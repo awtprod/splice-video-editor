@@ -4,10 +4,11 @@ mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use common::pipe::Client;
 use common::room::{
-    Wire, agent, joined, meanwhile, parts, root, said, same, sharing, split, start, together, unheard, until,
+    SOON, Wire, agent, joined, meanwhile, parts, root, said, same, sharing, split, start, together, unheard, until,
 };
 use common::stand::{clips, with_clips};
 use serde_json::json;
@@ -488,7 +489,7 @@ fn agents_and_people_work_in_one_project() {
     until(&mut [&mut host, &mut guest], "their leaving", |a| a[0].together.at.as_ref().unwrap().members.len() == 2);
     let (one, two) = meanwhile(&mut [&mut host, &mut guest], move || {
         let (mut one, two) = (one, two);
-        let e = one.call("list_clips", json!({})).unwrap_err();
+        let e = sent_away(&mut one);
         assert!(e.contains("does not let AI agents"), "{e}");
         let e = one.call("list_clips", json!({})).expect_err("kept out");
         assert!(e.contains("not let in"), "{e}");
@@ -509,10 +510,9 @@ fn agents_and_people_work_in_one_project() {
     until(&mut [&mut host, &mut guest], "its leaving", |a| a[0].together.at.as_ref().unwrap().members.len() == 2);
     let one = meanwhile(&mut [&mut host, &mut guest], move || {
         let mut one = one;
-        for _ in 0..2 {
-            let e = one.call("list_clips", json!({})).expect_err("sent away");
-            assert!(e.contains("has sent you away"), "{e}");
-        }
+        let first = sent_away(&mut one);
+        let then = one.call("list_clips", json!({})).expect_err("sent away");
+        assert!([&first, &then].iter().all(|e| e.contains("has sent you away")), "{first} {then}");
         one
     });
     assert_eq!(host.together.at.as_ref().unwrap().members.len(), 2);
@@ -521,6 +521,18 @@ fn agents_and_people_work_in_one_project() {
     assert_eq!(ended, (Ok(()), Ok(())));
     let kept = splice_app::document::find_recoveries(&config.join("autosave"));
     assert!(kept.is_empty(), "an agent's copy is nobody's work: {kept:?}");
+}
+
+/// What an agent is told once it has heard that it was sent away. (What it asks just before that is still
+/// answered: it is on its way to it.)
+fn sent_away(c: &mut Client) -> String {
+    let late = Instant::now() + SOON;
+    loop {
+        match c.call("list_clips", json!({})) {
+            Err(e) => return e,
+            Ok(_) => assert!(Instant::now() < late, "it was never told"),
+        }
+    }
 }
 
 #[test]

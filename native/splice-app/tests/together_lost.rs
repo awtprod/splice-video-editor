@@ -818,7 +818,7 @@ fn an_agent_does_not_hit_what_it_has_not_read_either() {
 fn what_an_agent_finds_after_listening_goes_with_what_others_did_meanwhile() {
     let dir = common::scratch("together-listens");
     let long = dir.join("long.wav");
-    let sound = ["-f", "lavfi", "-i", "sine=frequency=300:duration=90", "-ar", "48000", long.to_str().unwrap()];
+    let sound = ["-f", "lavfi", "-i", "sine=frequency=300:duration=30", "-ar", "48000", long.to_str().unwrap()];
     splice_testmedia::ffmpeg(&sound);
     let mut host = with_clips(&dir);
     host.run(Command::Import(vec![long.clone()])).expect("import");

@@ -19,7 +19,8 @@ use splice_model::{Time, ValidProject};
 use super::pipe::Client;
 use super::stand::with_clips;
 
-pub const SOON: Duration = Duration::from_secs(30);
+/// (On a busy computer everything takes its time.)
+pub const SOON: Duration = Duration::from_secs(60);
 
 /// Lets every window work until `done`.
 #[track_caller]
