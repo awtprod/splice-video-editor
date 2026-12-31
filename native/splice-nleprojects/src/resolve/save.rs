@@ -203,6 +203,15 @@ pub fn unchanged_rows(before: &Fingerprint, after: &Fingerprint, plan: &Plan) ->
     for t in mediapool::MEDIA_TABLES {
         allowed.entry(t).or_default().extend(media_ids.iter().cloned());
     }
+    // The copies of a grade or a composition that new items have: rows of their own, whole.
+    let mut joins: HashSet<(&str, &str, &str)> = HashSet::new();
+    for (table, row) in plan.inserts.iter().filter(|(t, _)| t != "Sm2TiItem") {
+        if let Some(id) = rows::filled(row, &format!("{table}_id")) {
+            allowed.entry(table).or_default().insert(id.to_string());
+        } else if let (Some(owner), Some(child)) = (rows::filled(row, "DbOwner"), rows::filled(row, "DbAssociate")) {
+            joins.insert((table, owner, child));
+        }
+    }
     let empty = HashMap::new();
     let none = HashSet::new();
     let tables: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
@@ -219,6 +228,9 @@ pub fn unchanged_rows(before: &Fingerprint, after: &Fingerprint, plan: &Plan) ->
             match key {
                 Key::Id(id) if free.contains(id) => continue,
                 Key::Join(owner, child, _prop) => {
+                    if !old.contains_key(key) && joins.contains(&(table.as_str(), owner.as_str(), child.as_str())) {
+                        continue;
+                    }
                     if table == "Sm2TiItem_Sm2TiTrack" && (tracks.contains(owner) || items_changed.contains(child)) {
                         continue;
                     }
@@ -357,6 +369,30 @@ pub fn read_back(path: &Path, plan: &Plan, scratch: Option<&Path>) -> SResult<Ve
     let mut model = importer::read(&src)?;
     let seed = Seed::open(path)?;
     let mut differences = Vec::new();
+    for (table, row) in &plan.inserts {
+        if table == "Sm2TiItem" {
+            let written = seed.row(table, &rows::pystr(rows::get(row, "Sm2TiItem_id")))?;
+            for column in ["pLmVerTable", "CompositionTable"] {
+                if written.as_ref().map(|w| rows::filled(w, column)) != Some(rows::filled(row, column)) {
+                    differences.push(format!("a new clip’s grade or Fusion composition ({column}) is not its own"));
+                }
+            }
+            continue;
+        }
+        let written = match rows::filled(row, &format!("{table}_id")) {
+            Some(id) => seed.row(table, id)?.as_ref() == Some(row),
+            None => seed
+                .rows(
+                    table,
+                    "DbOwner = ? AND DbAssociate = ?",
+                    &[rows::get(row, "DbOwner"), rows::get(row, "DbAssociate")],
+                )?
+                .contains(row),
+        };
+        if !written {
+            differences.push(format!("the copy of a clip's grade or Fusion composition ({table}) is not as it was"));
+        }
+    }
     for exp in &plan.expected {
         let name = &exp.name;
         let Some(index) = model.timelines.iter().position(|t| t.id == exp.timeline.id) else {

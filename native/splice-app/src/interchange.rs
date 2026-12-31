@@ -419,14 +419,76 @@ pub fn open(path: &Path, index: i64, keep: Option<&Path>) -> Result<Opened, Stri
     if kind == Kind::Premiere {
         notes.extend(splice_nleprojects::premiere::unseen_transitions(&value));
     }
-    let imported = splice_model::migrate::import_reference(&value, splice_model::migrate::ImportOptions::default())
+    let mut imported = splice_model::migrate::import_reference(&value, splice_model::migrate::ImportOptions::default())
         .map_err(|e| format!("{}: {}", path.display(), e.message))?;
+    if kind == Kind::Resolve {
+        notes.extend(resolve_luts(&mut imported.project, &resolve_lut_folders()));
+    }
     if !imported.report.off_grid.is_empty() {
         notes.push(format!("{} values were off the frame grid and were snapped.", imported.report.off_grid.len()));
     }
     notes.extend(imported.report.notes.iter().cloned());
     let project = imported.valid().map_err(|e| format!("{}: {}", path.display(), e.message))?;
     Ok(Opened { foreign: Foreign { kind, path: path.to_path_buf(), index, disk }, project, notes })
+}
+
+/// Where Resolve keeps its LUTs on this computer.
+fn resolve_lut_folders() -> Vec<PathBuf> {
+    let folders: &[&str] = if cfg!(windows) {
+        &[r"C:\ProgramData\Blackmagic Design\DaVinci Resolve\Support\LUT"]
+    } else if cfg!(target_os = "macos") {
+        &["/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT"]
+    } else {
+        &["/opt/resolve/LUT", "/home/resolve/LUT"]
+    };
+    folders.iter().map(PathBuf::from).collect()
+}
+
+/// The LUTs that grades from Resolve end in (`resolveLut`, a file below its LUT folder), each read
+/// once for all its clips. Returns what to say of those that are not here.
+fn resolve_luts(project: &mut splice_model::schema::Project, folders: &[PathBuf]) -> Vec<String> {
+    let mut wanted: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+    for (i, c) in project.clips.iter().enumerate() {
+        if let Some(name) = c.extra.get("resolveLut").and_then(Json::as_str) {
+            wanted.entry(name.to_string()).or_default().push(i);
+        }
+    }
+    let mut notes = Vec::new();
+    // (Two names may be one file.)
+    let mut read: std::collections::HashMap<PathBuf, Option<_>> = Default::default();
+    for (name, clips) in wanted {
+        let below = PathBuf::from(name.replace('\\', "/"));
+        let inside = below.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+            && below.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube"));
+        let file = folders.iter().filter(|_| inside).map(|f| f.join(&below)).find(|f| f.is_file());
+        let lut = file.map(|f| {
+            let load = |f: &Path| crate::grade::read_cube(f).ok().map(crate::grade::shared);
+            read.entry(f.canonicalize().unwrap_or(f)).or_insert_with_key(|f| load(f)).clone()
+        });
+        let lut = match lut {
+            Some(Some(lut)) => lut,
+            other => {
+                let title = splice_nleprojects::resolve::grade::lut_name(&name);
+                let title: String = title.chars().filter(|c| !c.is_control()).take(120).collect();
+                let why = match other {
+                    Some(_) => "could not be read",
+                    _ => "is not in Resolve’s LUT folder on this computer",
+                };
+                notes.push(format!(
+                    "{} clip(s) have the LUT “{title}” in their Color page grade. It {why}, so they open without it; load the .cube file on them to see it.",
+                    clips.len()
+                ));
+                continue;
+            }
+        };
+        for i in clips {
+            let mut clip = project.clips.make_mut(i);
+            clip.color.get_or_insert_default().lut = Some(lut.clone());
+            // (So that a save back knows it from one that never opened, once it is taken off.)
+            clip.extra.insert("resolveLutLoaded".into(), Json::Bool(true));
+        }
+    }
+    notes
 }
 
 /// The reference-shaped project the interchange crates read, with every media item's file
@@ -807,6 +869,60 @@ pub(crate) fn in_our_words(report: String) -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// Clips whose grades end in the same LUT of Resolve have one copy of it; a LUT that is not
+    /// below its folder, or is none, is named.
+    #[test]
+    fn a_grades_lut_is_read_once_from_resolves_folder() {
+        let dir = std::env::temp_dir().join(format!("splice-resolve-luts-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("LUT/Film Looks")).unwrap();
+        let cube = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        std::fs::write(dir.join("LUT/Film Looks/Warm.cube"), cube).unwrap();
+        std::fs::write(dir.join("LUT/Bad.cube"), "no table").unwrap();
+        std::fs::write(dir.join("Outside.cube"), cube).unwrap();
+        let outside = dir.join("Outside.cube").to_string_lossy().into_owned();
+        let luts = [
+            r"Film Looks\Warm.cube",
+            "Film Looks/Warm.cube",
+            r"..\Outside.cube",
+            &outside,
+            "Bad.cube",
+            "Gone.cube",
+            "Bad.dat",
+        ];
+        let clips: Vec<Json> = (0..9)
+            .map(|i| {
+                let mut c = serde_json::json!({"id": format!("c{i}"), "type": "title", "mediaId": null, "title": "a", "track": 1,
+                    "start": i, "duration": 1, "in": 0, "color": {"saturation": 80}});
+                if i > 0 {
+                    c["resolveLut"] = luts[if i < 3 { 0 } else { i - 2 }].into();
+                }
+                c
+            })
+            .collect();
+        let project =
+            serde_json::json!({"name": "a", "width": 1920, "height": 1080, "fps": 24, "media": [], "clips": clips});
+        let mut p = splice_model::migrate::import_reference(&project, Default::default()).unwrap().project;
+        let notes = resolve_luts(&mut p, &[dir.join("nowhere"), dir.join("LUT")]);
+        let of = |i: usize| p.clips[i].color.as_ref().and_then(|c| c.lut.clone());
+        assert!(of(0).is_none());
+        let first = of(1).expect("read");
+        assert!(std::sync::Arc::ptr_eq(&first, &of(2).unwrap()));
+        assert_eq!(crate::grade::lut_title(&first), "Warm");
+        assert_eq!(p.clips[1].color.as_ref().unwrap().saturation, Some(80.0));
+        // Written with the other slash it is the same file.
+        assert!(std::sync::Arc::ptr_eq(&first, &of(3).unwrap()));
+        assert_eq!(
+            (p.clips[1].extra.get("resolveLutLoaded"), p.clips[4].extra.get("resolveLutLoaded")),
+            (Some(&Json::Bool(true)), None)
+        );
+        assert!((4..9).all(|i| of(i).is_none()));
+        assert_eq!(notes.len(), 5, "{notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with("1 clip(s) have the LUT “Bad”") && n.contains("could not be read")));
+        assert!(notes.iter().any(|n| n.contains("“Gone”") && n.contains("is not in Resolve’s LUT folder")));
+        ValidProject::check(p).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Stopped before it writes, a job writes nothing; one that writes is not stopped, and what
     /// came of it is there.

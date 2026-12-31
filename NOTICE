@@ -16,6 +16,14 @@ Third-party components keep their own licences, not the Apache License:
   (vendor/py-premiere-LICENSE).
 - The AAF object model tables derived from pyaaf2 1.7.1: MIT License (the
   notice at the top of interchange/aaf/baseline.py).
+- How DaVinci Resolve stores its Color page grades and Fairlight mixer
+  (numbers, units, scales and the wheels' formula, in
+  native/splice-nleprojects/src/resolve/grade.rs and fairlight.rs) was worked
+  out by three projects under the MIT License: davinci-resolve-mcp, (c)
+  2025-2026 DaVinci Resolve MCP Contributors and Bradford Operations LLC
+  (https://github.com/samuelgursky/davinci-resolve-mcp); drpkit, (c) 2026
+  Kiyonori Higuchi (https://github.com/higuchiki/drpkit); and dctlbank, (c)
+  2025 Martin Laurier (https://github.com/AVProductions/dctlbank).
 - DM Sans and IBM Plex Mono: SIL Open Font License 1.1 (assets/fonts).
 - The sample footage's four landscape photographs, from Unsplash, under the
   Unsplash License (https://unsplash.com/license: free to copy, modify and

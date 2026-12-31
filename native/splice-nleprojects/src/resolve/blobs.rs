@@ -492,6 +492,16 @@ pub fn pb_double(v: Option<&Pb>) -> Option<f64> {
     }
 }
 
+/// A 32-bit float field.
+pub fn pb_float(v: Option<&Pb>) -> Option<f64> {
+    match v {
+        Some(Pb::Bytes(b)) if b.len() == 4 => {
+            Some(f64::from(f32::from_le_bytes(b[..].try_into().expect("4")))).filter(|v| v.is_finite())
+        }
+        _ => None,
+    }
+}
+
 /// `pb_text`: printable UTF-8 or `None`.
 pub fn pb_text(v: Option<&Pb>) -> Option<String> {
     let Some(Pb::Bytes(b)) = v else { return None };
@@ -550,6 +560,23 @@ pub fn unwrap(data: &[u8], budget: &mut Budget, max_output: usize) -> BResult<Ve
             }
             bad(e.0)
         }
+    }
+}
+
+/// Qt's `qCompress`: the size as a big-endian u32, then a zlib stream; within the budget.
+pub fn qcompressed(data: &[u8], budget: &mut Budget, max_output: usize) -> BResult<Vec<u8>> {
+    use std::io::Read;
+    let Some(stream) = data.get(4..) else { return bad("compressed data is truncated") };
+    let limit = max_output.min(budget.limit.saturating_sub(budget.used));
+    let mut out = Vec::new();
+    let read = flate2::read::ZlibDecoder::new(stream).take(limit as u64 + 1).read_to_end(&mut out);
+    if out.len() > limit {
+        return bad("compressed data holds more than Splice reads");
+    }
+    budget.charge(out.len())?;
+    match read {
+        Ok(_) => Ok(out),
+        Err(_) => bad("compressed data is damaged"),
     }
 }
 
