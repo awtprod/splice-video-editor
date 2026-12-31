@@ -212,6 +212,27 @@ fn a_step_that_others_have_overtaken_is_given_up() {
     assert!(!anna.try_undo().unwrap());
 }
 
+/// (Where work is shared it may turn out that a step did not hold: it is as if it had been taken back.)
+#[test]
+fn a_step_that_others_took_back_is_none_to_undo() {
+    let p = base();
+    let mut ann = session(&p, "a");
+    opacity(&mut ann, "b", 50.0);
+    let kept = ann.project().clone();
+    delete(&mut ann, "c", false);
+    let back = Change::between(ann.project(), &kept);
+    ann.absorb(&back).unwrap();
+    assert!(ann.undo());
+    let opacity = |e: &Editor| e.project().clip("b").unwrap().opacity;
+    assert_eq!(opacity(&ann), p.clip("b").unwrap().opacity, "the step before it was taken back");
+    assert_eq!(names(ann.project()), names(&p));
+    assert!(!ann.undo());
+    assert!(ann.redo());
+    assert_eq!(opacity(&ann), Some(50.0));
+    assert!(!ann.redo(), "nor does it come back");
+    assert_eq!(names(ann.project()), names(&p));
+}
+
 /// What is joined, or typed letter by letter, is one step also when theirs comes in between.
 #[test]
 fn a_step_goes_on_while_others_work() {
@@ -293,7 +314,7 @@ fn work_in_a_nested_sequence_goes_together_with_work_around_it() {
     assert_eq!(theirs.clip(&first).unwrap().opacity, Some(50.0));
     let around = change.on(&p).unwrap();
     assert_eq!((around.clip("c").unwrap().volume, inside(&around)), (Some(0.25), inside(&p)));
-    assert!(!change.removes_media(&media));
+    assert!(!change.ends_nest(&media));
 }
 
 /// New clips and new orders come out as they were made.

@@ -144,16 +144,16 @@ impl Seat {
         };
         let refused = match tell {
             Tell::Changed { change, .. } => {
-                self.settled = change.on(&self.settled).map_err(|c| self.lose(&c))?;
+                self.settled = change.on(&self.settled).map_err(|c| self.astray(&c))?;
                 None
             }
             Tell::Taken { n, .. } => {
-                let Some(s) = first(n) else { return Err(self.lose(&"its number")) };
-                self.settled = s.change.on(&self.settled).map_err(|c| self.lose(&c))?;
+                let Some(s) = first(n) else { return Err(self.astray(&"its number")) };
+                self.settled = s.change.on(&self.settled).map_err(|c| self.astray(&c))?;
                 None
             }
             Tell::Refused { n, why } => {
-                let Some(s) = first(n) else { return Err(self.lose(&"its number")) };
+                let Some(s) = first(n) else { return Err(self.astray(&"its number")) };
                 (!s.out).then(|| why.clone())
             }
             _ => return Ok(Moved::default()),
@@ -170,10 +170,15 @@ impl Seat {
         Ok(Moved { change: Change::between(root, &next), lost: lost.or(why) })
     }
 
-    fn lose(&mut self, why: &dyn std::fmt::Display) -> Astray {
+    fn astray(&mut self, why: &dyn std::fmt::Display) -> Astray {
         log::warn!("the shared project cannot be followed ({why}): it is asked for again");
         self.astray = true;
         Astray
+    }
+
+    /// The open project did not take in what it was told to: [`Ask::Again`] is to be sent.
+    pub fn lose(&mut self) {
+        self.astray(&"the open project is another one");
     }
 
     /// The whole project as the hub has it now ([`Tell::Welcome`]), also after the line was lost.

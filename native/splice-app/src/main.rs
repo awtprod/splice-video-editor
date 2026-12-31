@@ -55,6 +55,10 @@ struct Args {
     mcp: bool,
     mcp_window: bool,
     mcp_pictures: bool,
+    /// As an AI agent in a project that somebody shares: in which.
+    mcp_join: Option<splice_app::together::tools::Want>,
+    /// What the others call it.
+    called: Option<String>,
 }
 
 /// `--resize-stress N`: plays the program monitor (restarting at the end) and resizes the window
@@ -131,11 +135,21 @@ fn parse() -> Result<Args, String> {
         mcp: false,
         mcp_window: false,
         mcp_pictures: false,
+        mcp_join: None,
+        called: None,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = std::env::args().skip(1).peekable();
     while let Some(arg) = it.next() {
+        if arg == "--mcp-join" {
+            // (Which project is said only where there are several. An invitation lets whoever has it in, and
+            // command lines can be seen by others: it may also be given in the environment.)
+            let which = it.next_if(|v| !v.starts_with('-')).or_else(|| std::env::var("SPLICE_INVITATION").ok());
+            (a.mcp, a.mcp_join) = (true, Some(which.unwrap_or_default().parse()?));
+            continue;
+        }
         let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
         match arg.as_str() {
+            "--as" => a.called = Some(value("--as")?),
             "--size" => {
                 let v = value("--size")?;
                 let (w, h) = v.split_once('x').ok_or("--size is WxH")?;
@@ -165,7 +179,7 @@ fn parse() -> Result<Args, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "splice-app [project] [--version] [--resize-stress N] [--size WxH] [--config DIR] [--no-recovery] [--bench-timeline N --bench-out FILE] [--screenshot FILE [--screenshot-after N]] [--crash-test]\nsplice-app --mcp [project] [--mcp-pictures] [--config DIR]\nsplice-app --mcp-window [--config DIR]"
+                    "splice-app [project] [--version] [--resize-stress N] [--size WxH] [--config DIR] [--no-recovery] [--bench-timeline N --bench-out FILE] [--screenshot FILE [--screenshot-after N]] [--crash-test]\nsplice-app --mcp [project] [--mcp-pictures] [--config DIR]\nsplice-app --mcp-window [--config DIR]\nsplice-app --mcp-join [INVITATION or name of a shared project] [--as NAME] [--mcp-pictures] [--config DIR]"
                 );
                 std::process::exit(0);
             }
@@ -322,7 +336,15 @@ fn alone(args: Args, log_dir: PathBuf) {
         alone: None,
     };
     let input = std::io::BufReader::new(std::io::stdin());
-    if let Err(e) = splice_app::mcp::alone::run(startup, gpu, args.mcp_pictures, input, std::io::stdout()) {
+    let (pictures, output) = (args.mcp_pictures, std::io::stdout());
+    let done = match args.mcp_join {
+        Some(want) => {
+            let who = splice_app::together::tools::AsAgent::new(want, args.called);
+            splice_app::mcp::alone::join(startup, gpu, pictures, who, input, output)
+        }
+        None => splice_app::mcp::alone::run(startup, gpu, pictures, input, output),
+    };
+    if let Err(e) = done {
         say!("{e}");
         splice_app::speech::end(1);
     }

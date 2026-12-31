@@ -383,6 +383,8 @@ pub struct SpliceApp {
     pub sound_jobs: crate::sound_jobs::State,
     pub speech: Box<crate::speech::State>,
     pub models: crate::models_ui::State,
+    /// Others who work in the same project.
+    pub together: Box<crate::together::State>,
     pub separate: Box<crate::separate::State>,
     /// A multicam sound sync being listened to.
     pub multicam_listening: Option<crate::multicam::Listening>,
@@ -634,6 +636,7 @@ impl SpliceApp {
             sound_jobs: Default::default(),
             speech: Box::new(speech),
             models,
+            together: Default::default(),
             separate: Box::new(separate),
             multicam_listening: None,
             voice: Default::default(),
@@ -897,6 +900,7 @@ impl SpliceApp {
     /// Makes `d` the open document (the caller has dealt with unsaved changes).
     pub fn replace_document(&mut self, d: Document) {
         remember_document_paths(&d);
+        self.together_ends();
         self.upright_anew();
         self.stop_program();
         // Only this run's own autosaves of the old document go (another run's recovered file
@@ -1229,6 +1233,7 @@ impl SpliceApp {
                         self.prefs.add_recent(&path);
                         self.save_prefs();
                         self.notify(format!("Saved {}", path.display()));
+                        self.together_saved(Ok(()));
                         if let Some(then) = then {
                             self.end_blocking_save();
                             self.continue_with(then);
@@ -1236,6 +1241,7 @@ impl SpliceApp {
                     }
                     Err(e) => {
                         self.show_error("Could not save the project", e.clone());
+                        self.together_saved(Err(e.clone()));
                         self.doc.save_failed();
                         if let Some(then) = then {
                             self.save_kept_it(&then, &e);
@@ -1268,6 +1274,7 @@ impl SpliceApp {
                     self.doc.save_failed();
                     let why = changed.why();
                     self.notify_failure(format!("Could not save the project: {why}"));
+                    self.together_saved(Err(why.clone()));
                     if let Some(then) = &changed.then {
                         self.save_kept_it(then, &why);
                         self.end_blocking_save();
@@ -1664,6 +1671,7 @@ impl SpliceApp {
         self.take_export();
         self.take_interchange();
         let hands_off = ctx.input(|i| i.pointer.any_down());
+        self.together_frame(Some(&ctx), hands_off || ctx.input(|i| i.pointer.any_released()));
         self.take_assistant(Some(&ctx), hands_off);
         self.take_outside(hands_off);
         phases.mark("background results");
@@ -1712,6 +1720,7 @@ impl SpliceApp {
         self.sound_jobs_frame(&ctx);
         self.speech_frame(&ctx);
         self.models_frame(&ctx);
+        self.together_window(&ctx);
         self.separate_frame(&ctx);
         self.multicam_frame(&ctx);
         self.voice_frame(&ctx);
@@ -1858,6 +1867,7 @@ impl SpliceApp {
         if let Some(s) = self.system.take() {
             s.close();
         }
+        self.together_exit();
         self.shut_outside();
         self.end_speech();
         // An export still running is stopped: its temporary file is removed and the destination
@@ -2169,6 +2179,10 @@ impl SpliceApp {
                     self.pending.push(Command::Models(crate::models_ui::Do::Show));
                     ui.close();
                 }
+                if ui.button("Work together…").clicked() {
+                    self.pending.push(Command::Together(crate::together::Do::Show));
+                    ui.close();
+                }
                 self.menu_item(ui, "Zoom in", Action::ZoomIn);
                 self.menu_item(ui, "Zoom out", Action::ZoomOut);
                 self.menu_item(ui, "Zoom to fit", Action::ZoomFit);
@@ -2195,6 +2209,7 @@ impl SpliceApp {
                     ui.close();
                 }
             });
+            self.together_chips(ui);
         });
     }
 

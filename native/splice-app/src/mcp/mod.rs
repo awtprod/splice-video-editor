@@ -215,7 +215,12 @@ impl Outside {
             let _ = ask.send(job);
             wake();
         };
-        Server { send: Box::new(send), alone: self.alone.is_some(), shut: Arc::default() }
+        Server { send: Box::new(send), alone: self.alone.is_some(), joined: None, shut: Arc::default() }
+    }
+
+    /// The next call that somebody wants done.
+    pub(crate) fn next(&self) -> Option<Job> {
+        self.asked.try_recv().ok()
     }
 
     /// Something is under way: what the interface does by itself goes on for it.
@@ -356,7 +361,11 @@ impl SpliceApp {
                 if job.gone.load(Ordering::Acquire) {
                     match later {
                         Later::Measuring(what) => self.stop_measuring(what),
-                        Later::Seen(_) | Later::Exporting(_) | Later::Once(..) | Later::Converting(_) => {
+                        Later::Seen(_)
+                        | Later::Exporting(_)
+                        | Later::Once(..)
+                        | Later::Converting(_)
+                        | Later::Shared(_) => {
                             if let Later::Converting(asked) = &later
                                 && self.stop_converting(asked)
                             {
@@ -373,7 +382,7 @@ impl SpliceApp {
                     return;
                 }
                 match self.come(later) {
-                    Ok(got) => self.outside_did(&job, got),
+                    Ok(got) => self.outside_did(job, got),
                     Err(later) => {
                         self.agent.outside.now = Some((job, later));
                         return;
@@ -381,7 +390,7 @@ impl SpliceApp {
                 }
                 continue;
             }
-            let Ok(job) = self.agent.outside.asked.try_recv() else { return };
+            let Some(job) = self.next_job() else { return };
             if !job.gone.load(Ordering::Acquire) {
                 self.do_outside(job);
             }
@@ -395,6 +404,9 @@ impl SpliceApp {
             return Some("The user no longer lets other programs in, or made a new token.".into());
         }
         let kind = job.tool.kind;
+        if let Some(e) = self.not_now_together(job) {
+            return Some(e);
+        }
         let here = (self.generation, self.open_sequence());
         if matches!(kind, Kind::Look | Kind::Picture) || self.agent.outside.alone.is_some() {
             self.agent.outside.open = Some(here);
@@ -432,8 +444,10 @@ impl SpliceApp {
         let kind = job.tool.kind;
         // (A click of the user's that waits to become an edit is a step of theirs.)
         self.raw_settle();
+        // (Of the project as it still is: what a call deletes has no name afterwards.)
+        job.says = tools::one_line(&(job.tool.says)(self.doc.project(), &job.args)).chars().take(SAYS).collect();
         if let Some(e) = self.not_now(&job) {
-            return self.outside_did(&job, Err(e));
+            return self.outside_did(job, Err(e));
         }
         let may_see = self.agent.outside.alone.unwrap_or(self.prefs.assistant.outside_pictures);
         if kind == Kind::Picture && !may_see {
@@ -443,15 +457,15 @@ impl SpliceApp {
                 "They can allow it in Splice: Assistant, the model's name, Other programs."
             };
             let e = format!("The user has not allowed pictures to be shown. {how} Work with measure_picture.");
-            return self.outside_did(&job, Err(e));
+            return self.outside_did(job, Err(e));
         }
         if tools::users_own(self, job.tool, &job.args) {
             let e = "Nothing was done: only the user changes the shortcuts, the default transition, ripple mode, snapping, linked selection, the razor and how the panels are laid out, and has work kept less often. They do that in Splice: the timeline's buttons, the transitions' window, Preferences, the Window menu.";
-            return self.outside_did(&job, Err(e.into()));
+            return self.outside_did(job, Err(e.into()));
         }
         if job.tool.name == "render_queue" && deliver::about_kept(self, &job.args) {
             let e = "Nothing was done: only the user starts or takes off an export that was left from last time. They do that in Splice, in the Render queue panel. An export of yours can be named by its number.";
-            return self.outside_did(&job, Err(e.into()));
+            return self.outside_did(job, Err(e.into()));
         }
         let changes = matches!(kind, Kind::Change | Kind::Files);
         // (To step out of a nest writes it back, which is an edit of the sequence around it.)
@@ -460,8 +474,6 @@ impl SpliceApp {
             // (Each call is a step of its own.)
             self.doc.end_joined();
         }
-        // (Of the project as it still is: what a call deletes has no name afterwards.)
-        job.says = tools::one_line(&(job.tool.says)(self.doc.project(), &job.args)).chars().take(SAYS).collect();
         self.agent.outside.own.acting = edits;
         let before = self.doc.editor.state().clone();
         let had = (self.prefs.clone(), self.keymap_text.clone());
@@ -486,14 +498,14 @@ impl SpliceApp {
             self.agent.theirs = true;
         }
         match did {
-            Ok(Did::Said(text)) => self.outside_did(&job, Ok(crate::agent::eyes::Seen { text, picture: None })),
+            Ok(Did::Said(text)) => self.outside_did(job, Ok(crate::agent::eyes::Seen { text, picture: None })),
             Ok(Did::Soon(rx)) => self.agent.outside.now = Some((job, Later::Seen(rx))),
             Ok(Did::Importing) => self.agent.outside.now = Some((job, Later::Importing)),
             Ok(Did::Measuring(what)) => self.agent.outside.now = Some((job, Later::Measuring(what))),
             Ok(Did::Exporting(until)) => self.agent.outside.now = Some((job, Later::Exporting(until))),
             Ok(Did::Once(rx, then)) => self.agent.outside.now = Some((job, Later::Once(rx, then))),
             Ok(Did::Converting(asked)) => self.agent.outside.now = Some((job, Later::Converting(asked))),
-            Err(e) => self.outside_did(&job, Err(e)),
+            Err(e) => self.outside_did(job, Err(e)),
         }
     }
 
@@ -502,7 +514,14 @@ impl SpliceApp {
         self.agent.outside.calls
     }
 
-    fn outside_did(&mut self, job: &Job, got: Result<crate::agent::eyes::Seen, String>) {
+    fn outside_did(&mut self, job: Job, got: Result<crate::agent::eyes::Seen, String>) {
+        // (Where others work too, a change counts once it is in the project that all have.)
+        self.together_send(&job.says);
+        if self.on_its_way() {
+            self.agent.outside.now = Some((job, Later::Shared(got)));
+            return;
+        }
+        let got = self.told_together(got);
         if got.is_ok() && ["open_project", "open_sequence"].contains(&job.tool.name) {
             // (Its own doing: no news to it.)
             self.agent.outside.open = Some((self.generation, self.open_sequence()));
@@ -527,7 +546,9 @@ impl SpliceApp {
         if on {
             ctx.request_repaint_after(AGAIN);
         }
-        if on || self.agent.outside.listening.is_some() || self.queue.unfinished() > 0 {
+        let shared = self.together.busy();
+        if on || shared || self.agent.outside.listening.is_some() || self.queue.unfinished() > 0 {
+            self.together_frame(Some(ctx), hands_off);
             self.take_probes(None);
             self.take_background();
             self.take_writes();

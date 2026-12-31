@@ -474,16 +474,16 @@ impl Editor {
     fn go(&mut self, forward: bool) -> Result<bool> {
         let (ahead, back) =
             if forward { (&mut self.future, &mut self.history) } else { (&mut self.history, &mut self.future) };
-        let Some(step) = ahead.pop() else { return Ok(false) };
-        let next = match &step.from {
-            None => step.to,
-            Some(from) => {
-                // (The step after this one leads from where this one would have come to alone.)
-                moved_on(ahead, &step.to);
-                match Change::between(from, &step.to).on(&self.project) {
-                    Ok(next) => next,
-                    Err(e) => return fail(Code::Overtaken, overtaken(&self.project, &e, forward)),
-                }
+        let next = loop {
+            let Some(step) = ahead.pop() else { return Ok(false) };
+            let Some(from) = &step.from else { break step.to };
+            // (The step after this one leads from where this one would have come to alone.)
+            moved_on(ahead, &step.to);
+            match Change::between(from, &step.to).on(&self.project) {
+                // (What it did has gone already: a step that did not hold among others. The next one, then.)
+                Ok(next) if next == self.project => {}
+                Ok(next) => break next,
+                Err(e) => return fail(Code::Overtaken, overtaken(&self.project, &e, forward)),
             }
         };
         back.push(Step::to(std::mem::replace(&mut self.project, next)));

@@ -38,6 +38,8 @@ pub enum Then {
     OpenForeign(PathBuf, i64),
     /// Import a timeline file as a new project.
     ImportTimeline(PathBuf),
+    /// Join a project that somebody else shares.
+    Join(Box<splice_together::line::Invitation>),
 }
 
 impl Then {
@@ -49,7 +51,7 @@ impl Then {
             Then::OpenForeign(p, i) => Command::OpenForeign(p, i),
             Then::ImportTimeline(p) => Command::ImportTimeline(p),
             Then::New { name, width, height, rate } => Command::NewProject { name, width, height, rate },
-            Then::Quit | Then::OpenDialog | Then::NewProject => return None,
+            Then::Quit | Then::OpenDialog | Then::NewProject | Then::Join(_) => return None,
         })
     }
 
@@ -1012,6 +1014,7 @@ impl SpliceApp {
                 }
             }
             Then::OpenDialog => self.open_file_dialog(Purpose::Open),
+            Then::Join(to) => self.start_joining(*to),
             Then::NewProject => {
                 let p = self.doc.project();
                 let rate = RATES.iter().position(|(_, n, d)| FrameRate::new(*n, *d) == Some(p.frame_rate)).unwrap_or(0);

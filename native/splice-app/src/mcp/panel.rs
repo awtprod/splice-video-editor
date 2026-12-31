@@ -44,17 +44,11 @@ impl SpliceApp {
             ui.add(Label::new("Each change is a step for Undo. Splice does not ask before them: the other program does, unless you told it not to.").wrap());
             ui.add_space(6.0);
 
-            // (The other program does not have this one's environment.)
-            let other = self.config_dir != crate::prefs::config_dir() || std::env::var_os("SPLICE_CONFIG_DIR").is_some();
-            let own = other.then_some(self.config_dir.as_path());
-            let (exe, args) = command(own);
-            let words: Vec<String> =
-                std::iter::once(exe.display().to_string()).chain(args.iter().cloned()).map(|w| quoted(&w)).collect();
-            let line = words.join(" ");
+            let (line, settings) = self.set_up("--mcp-window");
             ui.label("To set it up:");
             let claude = format!("claude mcp add splice -- {line}");
             self.copies(ui, "Copy the command for Claude Code", "To run once in a terminal", claude);
-            let settings = serde_json::to_string_pretty(&as_settings(&exe, &args)).unwrap_or_default();
+            let settings = serde_json::to_string_pretty(&settings).unwrap_or_default();
             let where_to = "For its list of MCP servers. In Claude Desktop: Settings, Developer, Edit Config.";
             self.copies(ui, "Copy the settings for another program", where_to, settings);
             ui.add_space(4.0);
@@ -75,7 +69,18 @@ impl SpliceApp {
         });
     }
 
-    fn copies(&mut self, ui: &mut Ui, name: &str, about: &str, text: String) {
+    /// How another program starts Splice with `mode`: as a command line, and as settings.
+    pub(crate) fn set_up(&self, mode: &str) -> (String, serde_json::Value) {
+        // (The other program does not have this one's environment.)
+        let other = self.config_dir != crate::prefs::config_dir() || std::env::var_os("SPLICE_CONFIG_DIR").is_some();
+        let own = other.then_some(self.config_dir.as_path());
+        let (exe, args) = command(mode, own);
+        let words: Vec<String> =
+            std::iter::once(exe.display().to_string()).chain(args.iter().cloned()).map(|w| quoted(&w)).collect();
+        (words.join(" "), as_settings(&exe, &args))
+    }
+
+    pub(crate) fn copies(&mut self, ui: &mut Ui, name: &str, about: &str, text: String) {
         let mut b = ui.button(name);
         if !about.is_empty() {
             b = b.on_hover_text(about);

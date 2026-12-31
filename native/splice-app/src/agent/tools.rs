@@ -731,6 +731,7 @@ pub fn offered(c: &Command) -> Offer {
         }
         Command::Speech(what) => super::speech::offered(what),
         Command::Models(what) => super::models::offered(what),
+        Command::Together(_) => No("who else may work in the project, and which one the user joins, is theirs to say"),
         Command::Separate(what) => super::separate::offered(what),
         Command::Voice(_) => Tool("voice_over"),
         Command::TrimMode(_) | Command::TrimCycle | Command::TrimBy(_) | Command::TrimNext(_) => HAND,

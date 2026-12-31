@@ -679,9 +679,11 @@ impl Change {
         }
     }
 
-    /// Whether this takes media item `id` away.
-    pub fn removes_media(&self, id: &str) -> bool {
-        self.media.gone.iter().any(|(m, _)| m == id)
+    /// Whether the sequence nested in media item `id` is not there any more, or another one, once this
+    /// is done.
+    pub fn ends_nest(&self, id: &str) -> bool {
+        let gone = self.media.gone.iter().any(|(m, _)| m == id);
+        gone || self.media.changed.iter().any(|(m, d)| m == id && d.fields.contains_key("nestedProject"))
     }
 }
 

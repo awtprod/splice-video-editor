@@ -82,6 +82,9 @@ pub struct Document {
     /// The nested sequences stepped into, outermost first: the editor holds the innermost one's
     /// sequence, and each frame the sequence around it (`nested.js`'s stack).
     pub nests: Vec<NestFrame>,
+    /// It is somebody else's, who shares it ([`crate::together`]) and keeps it: nothing in it is
+    /// unsaved here.
+    shared: bool,
     /// The whole project with every open nest written back, for the levels it was made from.
     root_cache: std::cell::RefCell<Option<RootCache>>,
 }
@@ -164,6 +167,7 @@ impl Document {
             saving: None,
             foreign: None,
             nests: Vec::new(),
+            shared: false,
             root_cache: Default::default(),
         }
     }
@@ -203,8 +207,29 @@ impl Document {
         d.colour_pending = pending;
         d.source_path = Some(path.to_path_buf());
         // It has no native file yet: it counts as changed.
-        d.saved = ValidProject::check(Project::new("", 16, 16, FrameRate::whole(25).expect("25"))).expect("valid");
+        d.saved = blank();
         d
+    }
+
+    /// A project that somebody else shares. `file`: its file, if that is on this computer: media is
+    /// named from there, and a copy never goes over it.
+    pub(crate) fn joined(project: ValidProject, file: Option<PathBuf>) -> Document {
+        let mut d = Document::from_project(project, None, Origin::New, Vec::new());
+        (d.source_path, d.shared) = (file, true);
+        d
+    }
+
+    /// Whether somebody else shares it.
+    pub fn is_shared(&self) -> bool {
+        self.shared
+    }
+
+    /// It is shared (again), or a copy of the user's own from now on, which is saved nowhere.
+    pub(crate) fn set_shared(&mut self, on: bool) {
+        self.shared = on;
+        if !on {
+            self.saved = blank();
+        }
     }
 
     /// The current project.
@@ -242,6 +267,9 @@ impl Document {
 
     /// Unsaved changes (in any open nest too). Work that cannot be written back is unsaved.
     pub fn dirty(&self) -> bool {
+        if self.shared {
+            return false;
+        }
         match self.root_project() {
             Ok(root) => !ValidProject::ptr_eq(&root, &self.saved) && root != self.saved,
             Err(_) => true,
@@ -251,6 +279,7 @@ impl Document {
     /// The window title's name.
     pub fn title(&self) -> String {
         let name = match &self.path {
+            None if self.shared => format!("{} (shared)", self.suggested_name().trim_end_matches(&format!(".{EXTENSION}"))),
             Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             None if !self.project().name.is_empty() => self.project().name.clone(),
             None => "Untitled".into(),
@@ -278,8 +307,9 @@ impl Document {
         if let Some(source) = &self.source_path
             && same_file(source, &path)
         {
+            let what = if self.origin == Origin::New { "project this is a copy of" } else { "reference project this was opened from" };
             return Err(format!(
-                "{} is the reference project this was opened from; Splice does not write over it. Choose another name.",
+                "{} is the {what}; Splice does not write over it. Choose another name.",
                 path.display()
             ));
         }
@@ -676,7 +706,7 @@ impl Document {
         }
         d.source_path = entry.info.protected_original.clone();
         d.disk = entry.info.base.clone();
-        d.saved = ValidProject::check(Project::new("", 16, 16, FrameRate::whole(25).expect("25"))).expect("valid");
+        d.saved = blank();
         // Autosaves go to a file of this run's own; the recovered file is kept as it is until
         // the recovered work has been saved.
         if !is_own(&entry.file) {
@@ -750,6 +780,11 @@ impl Document {
             }
         }
     }
+}
+
+/// What nobody's work is equal to: a project of which nothing is saved.
+fn blank() -> ValidProject {
+    ValidProject::check(Project::new("", 16, 16, FrameRate::whole(25).expect("25"))).expect("valid")
 }
 
 /// Serialises and writes a project to `path` through its own temporary file (tools and tests;

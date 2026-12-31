@@ -91,7 +91,7 @@ pub fn talk(server: &Server, mut input: impl BufRead, output: impl Write + Send 
 
 /// A server whose calls are done by the window that is open, found by its settings folder.
 pub fn window(folder: PathBuf) -> Server {
-    Server { send: Box::new(move |job| hand_on(job, folder.clone())), alone: false, shut: Arc::default() }
+    Server { send: Box::new(move |job| hand_on(job, folder.clone())), alone: false, joined: None, shut: Arc::default() }
 }
 
 fn hand_on(job: Job, folder: PathBuf) {

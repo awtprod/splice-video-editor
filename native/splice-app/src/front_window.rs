@@ -40,6 +40,7 @@ impl SpliceApp {
         }
         let open = [
             self.models.open.then(|| ("Models", Some(Command::Models(crate::models_ui::Do::Close)))),
+            self.together.open.then(|| ("Work together", Some(Command::Together(crate::together::Do::Close)))),
             self.proxies.open.then_some(("Proxies", None)),
             self.sound_jobs.title().map(|t| (t, Some(Command::Sound(crate::sound_jobs::Do::Close)))),
             self.speech.title().map(|t| (t, Some(Command::Speech(crate::speech::Do::Close)))),

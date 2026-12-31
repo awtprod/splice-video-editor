@@ -361,6 +361,8 @@ pub enum Command {
     Speech(crate::speech::Do),
     /// The models that nets are in.
     Models(crate::models_ui::Do),
+    /// Working in one project with others.
+    Together(crate::together::Do),
     /// Taking clips' sound apart, and the levels of its parts.
     Separate(crate::separate::Do),
     /// Recording a voice-over.
@@ -450,6 +452,7 @@ impl SpliceApp {
             let failure = failure_title(&c);
             self.doc.editor.typing(self.typed_by(&c));
             let ran = self.run_waiting(c);
+            self.together_send("");
             self.doc.editor.typing(None);
             if let Err(e) = ran {
                 log::info!("refused {shown}: {e}");
@@ -699,6 +702,10 @@ impl SpliceApp {
                 self.save_prefs();
             }
             Command::FullScreenOn(n) => self.full_screen_on(n),
+            Command::Save if self.doc.is_shared() => self.ask_to_save(),
+            Command::SaveAs(_) if self.doc.is_shared() => {
+                return Err("This project belongs to who shares it: Save has it saved there. For a copy of your own, leave it first (Window, Work together).".into());
+            }
             Command::Save => {
                 // A new or migrated project has no native file yet: ask where (never the
                 // reference project it came from).
@@ -1058,6 +1065,7 @@ impl SpliceApp {
             Command::Sound(what) => self.sound_job(what)?,
             Command::Speech(what) => self.speech_do(what)?,
             Command::Models(what) => self.models_do(what)?,
+            Command::Together(what) => self.together_do(what)?,
             Command::Separate(what) => self.separate_do(what)?,
             Command::Voice(what) => self.voice(what)?,
             Command::TrimMode(on) => {

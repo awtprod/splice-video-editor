@@ -180,6 +180,8 @@ pub(crate) enum Later {
     Once(Receiver<Result<(), String>>, tools::Then),
     /// A project being opened, or handed over to another program.
     Converting(Box<projects::Asked>),
+    /// What was done, on its way into the project that others work in too ([`crate::together`]).
+    Shared(Result<Seen, String>),
 }
 
 /// The calls of one answer, run in their order.
@@ -333,6 +335,12 @@ impl Agent {
     pub(crate) fn steps_here(&self) -> (usize, bool) {
         let (here, around) = self.parts.split_last().unwrap_or((&0, &[]));
         (*here, around.iter().any(|n| *n > 0))
+    }
+
+    /// Others have changed the shared project, which has `nests` open now: no doing of its own.
+    pub(crate) fn others_did(&mut self, nests: usize) {
+        self.theirs = true;
+        self.parts.truncate(nests + 1);
     }
 
     /// Whether this is being measured for it: what is found is its to put in.
@@ -1287,6 +1295,7 @@ impl SpliceApp {
                 self.doc.end_joined();
             }
             let did = self.as_assistant(|app| tools::run(app, tool, &args));
+            self.together_send("");
             self.own_exports(&queue);
             if tool.name == "undo" {
                 let (e, before) = (&self.doc.editor, self.agent.undid.take().filter(|u| Arc::ptr_eq(&u.0, &state)));
@@ -1411,6 +1420,8 @@ impl SpliceApp {
                 Ok(Ok(())) => Ok(then(self).map(|text| Seen { text, picture: None })),
             },
             Later::Converting(asked) => self.converted(asked).map_err(Later::Converting),
+            Later::Shared(got) if self.on_its_way() => Err(Later::Shared(got)),
+            Later::Shared(got) => Ok(got),
             Later::Exporting(until) => {
                 if self.queue.unfinished() > 0 && std::time::Instant::now() < until {
                     return Err(Later::Exporting(until));

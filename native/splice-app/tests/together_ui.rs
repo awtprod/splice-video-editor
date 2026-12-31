@@ -1,0 +1,147 @@
+//! Working together as it is seen and clicked: the window, the members, and the others' marks on
+//! the timeline.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::gui::{gpu_app, harness, screens, shoot, step_until};
+use common::pipe::Client;
+use common::stand::{clips, with_clips};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
+use serde_json::json;
+use splice_app::app::{SpliceApp, Startup};
+use splice_app::commands::Command;
+use splice_app::mcp::alone;
+use splice_app::together::tools::{AsAgent, Want};
+use splice_app::together::{Do, find};
+use splice_model::Time;
+
+fn both(h: &mut Harness<'_, SpliceApp>, guest: &mut SpliceApp, what: &str, done: impl Fn(&SpliceApp, &SpliceApp) -> bool) {
+    let late = Instant::now() + Duration::from_secs(60);
+    while !done(h.state(), guest) {
+        assert!(Instant::now() < late, "{what} did not happen");
+        h.step();
+        guest.unseen_frame(&egui::Context::default(), false);
+        guest.run_pending();
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+fn click(h: &mut Harness<'_, SpliceApp>, label: &str) {
+    h.get_by_label(label).click();
+    h.step();
+    h.step();
+}
+
+fn members(a: &SpliceApp) -> usize {
+    a.together.at.as_ref().map_or(0, |at| at.members.len())
+}
+
+#[test]
+fn a_project_is_shared_with_a_click_and_everybody_is_seen() {
+    let dir = common::scratch("together-ui");
+    let mut maker = with_clips(&dir);
+    let film = dir.join("Harbour film.splice");
+    maker.doc.save(Some(&film)).expect("saved");
+    drop(maker);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    app.prefs.together.name = "Anna".into();
+    app.run(Command::Open(film)).expect("opened");
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    step_until(&mut h, "its media", |a| a.prober.pending() == 0);
+    click(&mut h, "Window");
+    click(&mut h, "Work together…");
+    assert!(h.state().together.open);
+    h.step();
+    shoot(&mut h, "together-1-before");
+    click(&mut h, "Share this project");
+    step_until(&mut h, "being shared", |a| a.together.at.is_some());
+    h.step();
+    shoot(&mut h, "together-2-shared");
+
+    // Somebody else joins from another window, and an AI agent.
+    let config = h.state().config_dir.clone();
+    let mut guest = common::app(&dir);
+    guest.prefs.together.name = "Ben".into();
+    let to = find::here(&config)[0].invitation.clone();
+    guest.run(Command::Together(Do::Join(Box::new(to)))).expect("asked");
+    both(&mut h, &mut guest, "joining", |a, _| members(a) == 2);
+    let v1 = clips(&guest, "V1");
+    let (mut agent, input, output) = Client::new();
+    let ids = v1.clone();
+    let work = std::thread::spawn(move || {
+        let startup = Startup { config_dir: Some(config), ..Startup::default() };
+        let who = AsAgent::new(Want::Here, Some("Claude Code".into()));
+        alone::join(startup, None, false, who, input, output)
+    });
+    let calls = std::thread::spawn(move || {
+        let clip = ids[2].clone();
+        agent.call("claim_work", json!({ "what": "tighten the last scene", "clips": [clip], "from": 4.0, "to": 6.0 })).expect("taken on");
+        agent.call("split", json!({ "at": [5.0], "clips": [clip] })).expect("cut");
+        agent
+    });
+    both(&mut h, &mut guest, "the agent's work", |_, _| calls.is_finished());
+    let agent = calls.join().unwrap();
+    guest.selection = [v1[0].as_str().into()].into();
+    guest.doc.editor.selected = Some(v1[0].as_str().into());
+    guest.run(Command::Seek(Time::from_secs_f64(1.0).unwrap())).expect("elsewhere");
+    let there = guest.doc.editor.time;
+    // (An agent has no playhead: it is where it changed something last.)
+    let last = guest.doc.project().clip(&v1[2]).unwrap().start;
+    let sees = move |a: &SpliceApp| {
+        let at = |t: Time| a.together.at.as_ref().unwrap().members.iter().any(|m| m.place.time == t);
+        at(there) && at(last)
+    };
+    both(&mut h, &mut guest, "their being seen", |a, g| sees(a) && a.doc.project().clips.len() == g.doc.project().clips.len());
+    h.step();
+    shoot(&mut h, "together-3-others");
+    h.get_by_label("Copy the command for Claude Code");
+    h.get_by_label("Remove Ben");
+
+    // To where somebody is; and without somebody.
+    click(&mut h, "Go to Ben");
+    assert_eq!(h.state().doc.editor.time, there);
+    click(&mut h, "Close");
+    assert!(!h.state().together.open);
+    h.step();
+    shoot(&mut h, "together-4-timeline");
+    // (Every member is a button at the end of the menu bar.)
+    click(&mut h, "Claude Code, AI agent");
+    assert!(h.state().together.open);
+    h.step();
+    click(&mut h, "Remove Ben");
+    both(&mut h, &mut guest, "being gone", |a, g| members(a) == 2 && g.together.at.is_none());
+
+    click(&mut h, "Stop sharing");
+    assert!(h.state().together.at.is_none());
+    drop(agent);
+    work.join().unwrap().expect("a clean end");
+    eprintln!("pictures in {}", screens().display());
+}
+
+#[test]
+fn a_shared_project_is_joined_from_the_list() {
+    let dir = common::scratch("together-list");
+    let mut host = with_clips(&dir);
+    host.prefs.together.name = "Anna".into();
+    host.run(Command::SaveAs(dir.join("Harbour film.splice"))).expect("saved");
+    common::settle(&mut host);
+    host.run(Command::Together(Do::Share)).expect("shared");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    app.prefs.together.name = "Ben".into();
+    app.run(Command::Together(Do::Show)).expect("shown");
+    let mut h = harness(app, Some(rs), [1280.0, 800.0]);
+    h.step();
+    shoot(&mut h, "together-5-list");
+    click(&mut h, "Join Harbour film");
+    both(&mut h, &mut host, "joining", |a, _| a.together.at.is_some());
+    h.step();
+    shoot(&mut h, "together-6-guest");
+    assert_eq!(h.state().doc.project().clips.len(), host.doc.project().clips.len());
+    // Nothing is asked when it is left, and the copy is the user's own.
+    click(&mut h, "Leave the project");
+    assert!(h.state().together.at.is_none() && h.state().doc.dirty());
+    both(&mut h, &mut host, "being gone", |_, host| members(host) == 1);
+}
