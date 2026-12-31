@@ -109,7 +109,13 @@ impl Work {
             let now = Instant::now();
             let say = match e {
                 Event::Come(greeting, hello, entry) => self.come(*greeting, &hello, entry, now),
-                Event::Said(who, ask) => self.hub.take(who, *ask, now),
+                Event::Said(who, ask) => {
+                    if matches!(*ask, Ask::Bye) {
+                        // (They hear nothing more either.)
+                        self.outs.remove(&who);
+                    }
+                    self.hub.take(who, *ask, now)
+                }
                 Event::Gone(who) => {
                     self.outs.remove(&who);
                     self.hub.lose(who, now)

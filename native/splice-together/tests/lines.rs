@@ -243,6 +243,14 @@ fn what_is_said_last_is_heard_however_much_goes_on() {
 }
 
 #[test]
+fn who_has_said_goodbye_hears_nothing_more() {
+    let (sharing, _a) = host(&film(2));
+    let ann = guest(&sharing.invitation(), "Ann", false).expect("in");
+    ann.way.say(Ask::Bye);
+    until("the end of the line", || ann.way.next() == Err(Ended));
+}
+
+#[test]
 fn agents_leave_when_they_are_no_longer_let_in() {
     let (sharing, _a) = host(&film(2));
     sharing.agents(true);

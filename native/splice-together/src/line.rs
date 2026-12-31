@@ -9,7 +9,7 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs as _, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use ring::hmac;
@@ -36,7 +36,7 @@ pub const FROM_HUB: usize = 512 << 20;
 
 /// How long the other side may take over greeting, and over taking what is sent.
 const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
-const SENDS: Duration = Duration::from_secs(30);
+const SENDS: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 /// Something is said at least this often, and a line is dead when nothing came for so long.
 const SIGN: Duration = Duration::from_secs(10);
 const DEAD: Duration = Duration::from_secs(45);
@@ -432,8 +432,13 @@ impl Greeting {
         let (tls, writes) = (Arc::new(Mutex::new(tls)), socket.try_clone()?);
         let (own, waiting, over) = (tls.clone(), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
         let (left, ended) = (waiting.clone(), over.clone());
+        // When a line is given up on which nothing can be said any more.
+        let given_up = Arc::new(OnceLock::new());
+        let gives_up = given_up.clone();
         std::thread::Builder::new().name("splice-together-out".into()).spawn(move || {
-            let _ = send_on(&own, &writes, &rx, &left);
+            if send_on(&own, &writes, &rx, &left).is_err() {
+                let _ = gives_up.set(Instant::now() + PATIENCE);
+            }
             // (Which ends the other thread as well, once it has read what is still coming.)
             let _ = writes.shutdown(Shutdown::Write);
             let _ = writes.set_read_timeout(Some(PATIENCE));
@@ -442,6 +447,9 @@ impl Greeting {
             // (While somebody hears it, who may leave before the other end of the line is let go of.)
             let (mut buffer, mut goes_on) = (vec![0u8; 64 << 10], true);
             loop {
+                if given_up.get().is_some_and(|at| Instant::now() > *at) {
+                    break;
+                }
                 if !goes_on || ended.load(Ordering::Acquire) {
                     // (Nobody hears it. Read it is all the same for a moment: what was said last
                     // would be lost with it.)
@@ -716,6 +724,22 @@ mod tests {
         let much: Arc<[u8]> = vec![0; 64 << 20].into();
         let sent = (0..WAITING).take_while(|_| line.send(much.clone())).count();
         assert!((3..=6).contains(&sent), "{sent} were taken");
+    }
+
+    /// Nor does it help them to go on talking.
+    #[test]
+    fn who_takes_in_nothing_and_goes_on_talking_is_given_up_too() {
+        let (host, mut guest) = two(&Key::new().expect("a key"));
+        let (tx, hears) = std::sync::mpsc::channel();
+        let line = host.talk::<String>(FROM_MEMBER, move |m| tx.send(m).is_ok()).expect("a line");
+        // (More than the system keeps for who does not read.)
+        assert!(line.send(vec![0; 32 << 20].into()));
+        let began = Instant::now();
+        while hears.try_iter().all(|m| m.is_some()) {
+            assert!(began.elapsed() < (SENDS + PATIENCE) * 10, "the line is still there");
+            let _ = guest.say(&"And another thing.");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
