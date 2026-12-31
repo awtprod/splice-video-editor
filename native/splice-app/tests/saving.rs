@@ -513,6 +513,10 @@ fn two_documents_saving_one_file_publish_in_order() {
     gate.release();
     common::settle(&mut first);
     common::settle(&mut second);
+    assert_eq!(video_tracks(&reopen(&path)), 5, "the first document's: the second had not seen it");
+    let asked = second.changed_file.take().expect("the second is told");
+    second.replace_changed(asked).unwrap();
+    common::settle(&mut second);
     assert_eq!(video_tracks(&reopen(&path)), 7, "the later save, from the other document, is what is on disk");
 }
 
@@ -522,7 +526,13 @@ fn job(path: &Path, generation: u64, extra_tracks: u32) -> splice_app::writer::W
     let project = splice_model::ValidProject::check(p).unwrap();
     let record = path.with_extension("saved.json");
     splice_app::writer::WriteJob {
-        kind: splice_app::writer::JobKind::Save { then: None, recovery: Vec::new(), adopted: Vec::new(), record },
+        kind: splice_app::writer::JobKind::Save {
+            then: None,
+            recovery: Vec::new(),
+            adopted: Vec::new(),
+            record,
+            over: None,
+        },
         path: path.to_path_buf(),
         generation,
         project,
@@ -556,4 +566,212 @@ fn the_writer_publishes_in_order_and_never_older_over_newer() {
     w.send(job(&path, 4, 4));
     wait_all(&mut w);
     assert_eq!(video_tracks(&reopen(&path)), 9, "generation 5 stays; generation 4 is older");
+}
+
+/// Two windows with one project open: `first` has saved a fifth picture track since the `second`
+/// opened it, and the second has two more of its own.
+fn two_windows(dir: &Path) -> (splice_app::app::SpliceApp, splice_app::app::SpliceApp, std::path::PathBuf) {
+    let path = dir.join("p.splice");
+    let mut first = common::app(dir);
+    first.doc.save(Some(&path)).unwrap();
+    let mut second = common::app(dir);
+    second.run(Command::Open(path.clone())).unwrap();
+    first.run(Command::AddTrack(TrackKind::Video)).unwrap();
+    first.run(Command::Save).unwrap();
+    common::settle(&mut first);
+    assert!(first.changed_file.is_none() && !first.doc.dirty());
+    for _ in 0..2 {
+        second.run(Command::AddTrack(TrackKind::Video)).unwrap();
+    }
+    (first, second, path)
+}
+
+fn save(app: &mut splice_app::app::SpliceApp) {
+    app.run(Command::Save).unwrap();
+    common::settle(app);
+}
+
+/// What another window saved is not written over unasked; once the user agrees it is, and only
+/// what they were asked about.
+#[test]
+fn a_save_does_not_replace_what_another_window_saved() {
+    let dir = common::scratch("sv-two-windows");
+    let (mut first, mut second, path) = two_windows(&dir);
+    save(&mut second);
+    assert_eq!(video_tracks(&reopen(&path)), 5, "the first window's work is still there");
+    assert!(second.doc.dirty() && second.errors.is_empty());
+    let told = second.status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+    assert!(told.contains("changed by another window"), "{told}");
+    let asked = second.changed_file.take().expect("it asks");
+    assert!(!second.doc.recovery_holds_current(), "its work is not taken for saved");
+    assert!(second.doc.autosave_now().is_some());
+
+    // The first saves once more while the question is open: that is another version again.
+    for _ in 0..3 {
+        first.run(Command::AddTrack(TrackKind::Video)).unwrap();
+    }
+    save(&mut first);
+    second.replace_changed(asked).unwrap();
+    common::settle(&mut second);
+    assert_eq!(video_tracks(&reopen(&path)), 8, "the first window's, still");
+    let asked = second.changed_file.take().expect("it asks again");
+    second.replace_changed(asked).unwrap();
+    common::settle(&mut second);
+    assert_eq!(video_tracks(&reopen(&path)), 6, "two of its own on four");
+    assert!(second.changed_file.is_none() && !second.doc.dirty());
+    second.run(Command::AddTrack(TrackKind::Video)).unwrap();
+    save(&mut second);
+    assert_eq!(video_tracks(&reopen(&path)), 7, "its own file again: nothing is asked");
+    // And now the first is the one that is behind.
+    first.run(Command::AddTrack(TrackKind::Audio)).unwrap();
+    save(&mut first);
+    assert!(first.changed_file.is_some());
+    assert_eq!(video_tracks(&reopen(&path)), 7);
+}
+
+/// The version that another window saves while this one's save is being written counts too.
+#[test]
+fn a_file_changed_while_it_is_being_saved_is_not_replaced() {
+    let dir = common::scratch("sv-changed-meanwhile");
+    let path = dir.join("p.splice");
+    let mut app = common::app(&dir);
+    app.doc.save(Some(&path)).unwrap();
+    let target = path.clone();
+    let (gate, hook) = common::Gate::new(WriteStage::Rename, move |p| p == target);
+    app.set_write_hook(hook);
+    app.run(Command::AddTrack(TrackKind::Video)).unwrap();
+    app.run(Command::Save).unwrap();
+    gate.wait_held();
+    std::fs::write(&path, "another program's").unwrap();
+    gate.release();
+    common::settle(&mut app);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "another program's");
+    assert!(app.changed_file.is_some() && app.doc.dirty());
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// No question where nothing would be lost: the file is gone, or holds this very version.
+#[test]
+fn a_file_that_is_gone_or_the_same_is_saved_without_a_question() {
+    let dir = common::scratch("sv-gone-or-same");
+    let (_first, mut second, path) = two_windows(&dir);
+    std::fs::remove_file(&path).unwrap();
+    save(&mut second);
+    assert_eq!(video_tracks(&reopen(&path)), 6);
+    second.run(Command::AddTrack(TrackKind::Video)).unwrap();
+    splice_app::document::write_project(&path, second.doc.project()).unwrap();
+    save(&mut second);
+    assert!(second.changed_file.is_none() && !second.doc.dirty());
+    assert_eq!(video_tracks(&reopen(&path)), 7);
+}
+
+/// Under another name both versions are kept, and the new file is the document's own from then on.
+#[test]
+fn save_as_keeps_both_versions() {
+    let dir = common::scratch("sv-both");
+    let (_first, mut second, path) = two_windows(&dir);
+    save(&mut second);
+    second.changed_file = None;
+    let copy = dir.join("p copy.splice");
+    second.run(Command::SaveAs(copy.clone())).unwrap();
+    common::settle(&mut second);
+    second.run(Command::AddTrack(TrackKind::Video)).unwrap();
+    save(&mut second);
+    assert!(second.changed_file.is_none());
+    assert_eq!((video_tracks(&reopen(&path)), video_tracks(&reopen(&copy))), (5, 7));
+}
+
+/// Recovered work was done on what the file held then: saved since by another window, it is not
+/// replaced unasked.
+#[test]
+fn recovered_work_does_not_replace_a_newer_save() {
+    let dir = common::scratch("sv-recovered-behind");
+    let (_first, mut second, path) = two_windows(&dir);
+    let file = second.doc.autosave_now().expect("kept");
+    let marker = std::fs::read_to_string(file.with_extension("json")).unwrap();
+    let entry = splice_app::document::RecoveryEntry {
+        file,
+        info: serde_json::from_str(&marker).unwrap(),
+        older_than_saved: false,
+    };
+    let mut recovered = splice_app::document::Document::recover(&entry).unwrap();
+    let refused = recovered.save(None).unwrap_err();
+    assert!(refused.contains("changed by another window"), "{refused}");
+    assert_eq!(video_tracks(&reopen(&path)), 5);
+    // A marker of an older Splice does not say what it was: saved as before.
+    let mut old = entry.clone();
+    old.info.base = None;
+    splice_app::document::Document::recover(&old).unwrap().save(None).unwrap();
+    assert_eq!(video_tracks(&reopen(&path)), 6);
+}
+
+/// Opening what another window has open says so; opened again in the same window, or once the
+/// other is closed, it does not.
+#[test]
+fn a_project_open_in_another_window_is_named_when_it_opens() {
+    let dir = common::scratch("sv-open-twice");
+    let path = dir.join("p.splice");
+    let mut first = common::app(&dir);
+    let open = |app: &mut splice_app::app::SpliceApp| {
+        app.run(Command::Open(path.clone())).unwrap();
+        app.status.as_ref().is_some_and(|s| s.text.contains("open in another window"))
+    };
+    first.doc.save(Some(&path)).unwrap();
+    assert!(!open(&mut first) && !open(&mut first), "only here");
+    let mut second = common::app(&dir);
+    assert!(open(&mut second));
+    first
+        .run(Command::NewProject {
+            name: "N".into(),
+            width: 640,
+            height: 360,
+            rate: splice_model::FrameRate::whole(25).unwrap(),
+        })
+        .unwrap();
+    assert!(!open(&mut second), "the first has gone on to another");
+    assert!(open(&mut first));
+}
+
+/// Leaving with a save that finds another version there: the project stays, the question is asked,
+/// and what was to follow does once the user has answered.
+#[test]
+fn leaving_waits_for_the_answer_about_the_other_version() {
+    use egui_kittest::kittest::Queryable;
+    use splice_app::dialogs::{Dialog, Then};
+    let dir = common::scratch("sv-leave");
+    let (_first, second, path) = two_windows(&dir);
+    let mut h = common::gui::harness(second, None, [1280.0, 800.0]);
+    h.state_mut().start_save(None, Some(Then::Quit)).unwrap();
+    // (Drawn, too: a window is measured in its first frame.)
+    let asked = |h: &mut egui_kittest::Harness<'_, splice_app::app::SpliceApp>| {
+        common::gui::step_until(h, "the question", |a| matches!(a.dialog, Some(Dialog::Changed(_))));
+        h.run_steps(3);
+    };
+    asked(&mut h);
+    common::gui::shoot(&mut h, "changed-file");
+    assert!(!h.state().allow_close && h.state().doc.editor.edit_block.is_none());
+    h.get_by_label("Cancel").click();
+    h.step();
+    h.step();
+    assert!(h.state().dialog.is_none() && !h.state().allow_close && h.state().doc.dirty());
+    assert_eq!(video_tracks(&reopen(&path)), 5);
+
+    h.state_mut().start_save(None, Some(Then::Quit)).unwrap();
+    asked(&mut h);
+    h.get_by_label("Save under another name…").click();
+    h.step();
+    let Some(Dialog::File(b)) = &h.state().dialog else { panic!("a name is asked for") };
+    assert_eq!((b.name.as_str(), &b.then), ("p copy.splice", &Some(Then::Quit)));
+    h.state_mut().dialog = None;
+
+    h.state_mut().start_save(None, Some(Then::Quit)).unwrap();
+    asked(&mut h);
+    h.get_by_label("Replace it").click();
+    common::gui::step_until(&mut h, "the save and the quit", |a| a.close_now || a.allow_close);
+    assert_eq!(video_tracks(&reopen(&path)), 6);
 }

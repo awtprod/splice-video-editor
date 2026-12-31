@@ -17,6 +17,9 @@
 //!   recovery file of another run is never deleted otherwise. Because the
 //!   same thread writes autosaves, an autosave queued before a save has been published (and is
 //!   then removed) by the time the save completes; one queued after it is newer and is kept.
+//! * A save replaces only what its document last read from the file or wrote to it: when another
+//!   window or program has saved something else there since, nothing is written and the document
+//!   is told ([`WriteDone::Changed`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use splice_model::ValidProject;
 use splice_model::migrate::save_native;
+use splice_nleprojects::cli::sha256_hex;
 
 use crate::dialogs::Then;
 use crate::document::Recovery;
@@ -45,6 +49,10 @@ pub enum JobKind {
         adopted: Vec<PathBuf>,
         /// Where to record the saved generation (read at startup to ignore stale recoveries).
         record: PathBuf,
+        /// What the file must hold to be replaced, by the SHA-256 of its bytes: what the document
+        /// last read from it or wrote to it. (`None`: whatever is there. The user chose the file
+        /// and agreed to replace it.)
+        over: Option<String>,
     },
     /// The recovery file, with its marker. `obsolete` are this run's recovery files that the
     /// project written here replaces: deleted once it is on disk, never before.
@@ -65,9 +73,12 @@ pub enum WriteDone {
         path: PathBuf,
         generation: u64,
         project: ValidProject,
-        result: Result<(), String>,
+        /// What the file holds now (the SHA-256 of its bytes), or why it was not written.
+        result: Result<String, String>,
         then: Option<Then>,
     },
+    /// The file held something else than the document last saw there: nothing was written.
+    Changed(ChangedFile),
     Autosaved {
         generation: u64,
         result: Result<(), String>,
@@ -76,6 +87,27 @@ pub enum WriteDone {
     Superseded {
         generation: u64,
     },
+}
+
+/// A project file that somebody else saved since the document last read or wrote it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangedFile {
+    pub path: PathBuf,
+    /// What it holds (the SHA-256 of its bytes).
+    pub found: String,
+    /// What was to follow the save.
+    pub then: Option<Then>,
+}
+
+impl ChangedFile {
+    /// Why it was not written.
+    pub fn why(&self) -> String {
+        format!(
+            "{} was changed by another window or program since it was opened here. It was left as it is, and \
+             this version is not saved.",
+            self.path.display()
+        )
+    }
 }
 
 /// A document's connection to the process-wide writer: its jobs go into the one queue, and its
@@ -168,6 +200,9 @@ impl Writer {
 fn run(jobs: Receiver<Envelope>) {
     // The newest generation published to each destination, by any document.
     let mut last: HashMap<PathBuf, u64> = HashMap::new();
+    // What each document's last save left in the file: its next one may be on its way before it
+    // has heard of that.
+    let mut left: HashMap<(PathBuf, u64), String> = HashMap::new();
     while let Ok(first) = jobs.recv() {
         // Take everything queued now. Within one document, keep only its newest job per
         // destination (carrying a superseded save's continuation forward); jobs of different
@@ -205,10 +240,27 @@ fn run(jobs: Receiver<Envelope>) {
                 continue;
             }
             let bytes = save_native(&job.project);
-            let result = write_file(&job.path, bytes.as_bytes(), job.generation, hook.as_ref());
+            let digest = sha256_hex(bytes.as_bytes());
+            let known = |found: &str| match &job.kind {
+                JobKind::Save { over: Some(seen), .. } => {
+                    found == seen || found == digest || left.get(&key).is_some_and(|l| l == found)
+                }
+                _ => true,
+            };
+            let result = write_over(&job.path, bytes.as_bytes(), job.generation, hook.as_ref(), &known);
             match job.kind {
-                JobKind::Save { then, recovery, adopted, record } => {
-                    if result.is_ok() {
+                JobKind::Save { then, recovery, adopted, record, over: _ } => {
+                    let then = then.or_else(|| carried.remove(&key));
+                    let result = match result {
+                        Err(Unwritten::Changed(found)) => {
+                            let _ = reply.send(WriteDone::Changed(ChangedFile { path: job.path, found, then }));
+                            continue;
+                        }
+                        Err(Unwritten::Failed(e)) => Err(e),
+                        Ok(()) => Ok(digest),
+                    };
+                    if let Ok(digest) = &result {
+                        left.insert(key, digest.clone());
                         last.insert(job.path.clone(), job.generation);
                         // The record first, then the clean-up: a crash between them leaves
                         // recovery files that startup can label as older than the save.
@@ -232,7 +284,6 @@ fn run(jobs: Receiver<Envelope>) {
                             let _ = std::fs::remove_file(file.with_extension("json"));
                         }
                     }
-                    let then = then.or_else(|| carried.remove(&key));
                     let result = result.map_err(|e| format!("Could not save {}: {e}", job.path.display()));
                     let _ = reply.send(WriteDone::Saved {
                         path: job.path,
@@ -242,8 +293,11 @@ fn run(jobs: Receiver<Envelope>) {
                         then,
                     });
                 }
-                JobKind::Autosave { marker, obsolete } => {
-                    let result = result.and_then(|()| {
+                JobKind::Autosave { mut marker, obsolete } => {
+                    // (Work done on top of a save that was still being written.)
+                    let own = marker.project.as_ref().and_then(|p| left.get(&(p.clone(), writer)));
+                    marker.base = marker.base.take().map(|b| own.cloned().unwrap_or(b));
+                    let result = result.map_err(String::from).and_then(|()| {
                         let marker_path = job.path.with_extension("json");
                         write_file(
                             &marker_path,
@@ -299,8 +353,36 @@ fn remove_recovery_if_not_newer(file: &Path, saved: u64) {
 /// into place (and the folder synced on Unix). A file already there keeps its permissions
 /// ([`splice_media::place`]).
 pub fn write_file(path: &Path, bytes: &[u8], generation: u64, hook: Option<&WriteHook>) -> Result<(), String> {
+    write_over(path, bytes, generation, hook, &|_| true).map_err(String::from)
+}
+
+/// Why a file was not written.
+enum Unwritten {
+    Failed(String),
+    /// It holds something the caller does not know (the SHA-256 of its bytes).
+    Changed(String),
+}
+
+impl From<Unwritten> for String {
+    fn from(why: Unwritten) -> String {
+        match why {
+            Unwritten::Failed(e) => e,
+            Unwritten::Changed(_) => "another program changed the file".into(),
+        }
+    }
+}
+
+/// [`write_file`], unless the file there holds something that is not `known` (by the SHA-256 of its
+/// bytes): looked at last, when the new one only has to take its place.
+fn write_over(
+    path: &Path,
+    bytes: &[u8],
+    generation: u64,
+    hook: Option<&WriteHook>,
+    known: &dyn Fn(&str) -> bool,
+) -> Result<(), Unwritten> {
     use std::io::Write;
-    let err = |e: std::io::Error| e.to_string();
+    let err = |e: std::io::Error| Unwritten::Failed(e.to_string());
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -321,6 +403,11 @@ pub fn write_file(path: &Path, bytes: &[u8], generation: u64, hook: Option<&Writ
         drop(f);
         if let Some(h) = hook {
             h(WriteStage::Rename, path);
+        }
+        match std::fs::read(path).map(|b| sha256_hex(&b)) {
+            Ok(found) if !known(&found) => return Err(Unwritten::Changed(found)),
+            // (What cannot be read here is for the system to refuse.)
+            _ => {}
         }
         splice_media::place::replace(&tmp, path).map_err(err)?;
         #[cfg(unix)]
