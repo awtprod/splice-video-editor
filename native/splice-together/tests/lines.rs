@@ -40,7 +40,7 @@ impl Person {
                 _ => {}
             }
             let moved = self.seat.take(&t, &self.editor.project().clone()).expect("it can be followed");
-            self.lost.extend(moved.lost);
+            self.lost.extend(moved.lost.map(|l| l.why));
             self.editor.absorb(&moved.change).expect("it fits");
         }
         if let Some(ask) = self.seat.send(&self.editor.project().clone(), "") {

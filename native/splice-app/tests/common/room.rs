@@ -197,3 +197,10 @@ pub fn lost(app: &SpliceApp) -> bool {
 pub fn count(app: &SpliceApp) -> usize {
     app.together.at.as_ref().map_or(0, |at| at.did.len())
 }
+
+/// Somebody does something that counts, and knows it, before the others have taken it in.
+pub fn unheard(guest: &mut SpliceApp, work: impl FnOnce(&mut SpliceApp)) {
+    let before = count(guest);
+    work(guest);
+    until(&mut [guest], "the word that it counts", |a| count(a[0]) > before);
+}

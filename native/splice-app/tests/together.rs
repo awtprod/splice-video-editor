@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use common::room::{Wire, agent, joined, meanwhile, parts, root, said, same, sharing, split, start, together, until};
+use common::room::{
+    Wire, agent, joined, meanwhile, parts, root, said, same, sharing, split, start, together, unheard, until,
+};
 use common::stand::{clips, with_clips};
 use serde_json::json;
 use splice_app::app::SpliceApp;
@@ -196,6 +198,38 @@ fn others_work_in_and_around_a_nest_that_is_open() {
     host.run(Command::Action(Action::Undo)).expect("undo");
     same(&mut [&mut host, &mut guest]);
     assert_eq!(guest.doc.project().clip(&around).unwrap().opacity, was);
+
+    // The same with a clip in the nest, which the guest leaves and enters again meanwhile: of the two
+    // things done there, the other one stays, and can be undone from around it.
+    let inside = |a: &SpliceApp| -> Vec<splice_model::schema::Clip> {
+        let p = root(a);
+        let nest = p.media_by_id(&nest).unwrap().nested_project.as_deref().unwrap();
+        nest.clips.iter().filter(|c| c.track.signed() > 0).take(2).map(|c| (**c).clone()).collect()
+    };
+    let look = |i: usize, v: f64| {
+        let look = ClipLook { opacity: Some(v), ..Default::default() };
+        Command::SetLook(inside(&host)[i].id.clone(), look)
+    };
+    let (was, theirs, first, second) = (inside(&host), look(0, 50.0), look(1, 30.0), look(0, 20.0));
+    let before = guest.doc.editor.undo_depth();
+    host.enter_nest(&nest).expect("into it");
+    guest.enter_nest(&nest).expect("into it");
+    unheard(&mut guest, |g| g.run(first).expect("the guest's"));
+    unheard(&mut host, |h| h.run(theirs).expect("the host's"));
+    guest.run(second).expect("the guest's");
+    guest.exit_nest().expect("out of it");
+    guest.enter_nest(&nest).expect("into it");
+    assert_eq!(guest.doc.nests[0].parent.undo_depth(), before + 1);
+    same(&mut [&mut host, &mut guest]);
+    let now = |a: &SpliceApp| inside(a).iter().map(|c| c.opacity).collect::<Vec<_>>();
+    assert_eq!((now(&host), said(&guest).contains("was not kept")), (vec![Some(50.0), Some(30.0)], true));
+    guest.exit_nest().expect("out of it");
+    assert_eq!(guest.doc.editor.undo_depth(), before + 1);
+    guest.run(Command::Action(Action::Undo)).expect("undo");
+    same(&mut [&mut host, &mut guest]);
+    assert_eq!(now(&host), [Some(50.0), was[1].opacity]);
+    host.exit_nest().expect("out of it");
+    same(&mut [&mut host, &mut guest]);
 
     // It is deleted while the guest is in it, with something done there a moment ago.
     guest.enter_nest(&nest).expect("into it");

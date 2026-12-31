@@ -42,8 +42,16 @@ pub struct Seat {
 #[derive(Debug, Default, PartialEq)]
 pub struct Moved {
     pub change: Change,
-    /// Why one's own latest work could not stay, if so.
-    pub lost: Option<String>,
+    /// What of one's own latest work could not stay, if so.
+    pub lost: Option<Lost>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Lost {
+    pub why: String,
+    /// Leads from the project that was open to what it would have been without that work: undo and
+    /// redo are to know nothing of it ([`splice_model::edit::session::Editor::forget_lost`]).
+    pub back: Change,
 }
 
 /// It cannot be followed any more: [`Ask::Again`] is to be sent.
@@ -142,6 +150,7 @@ impl Seat {
             Some(s) if s.n == *n => self.sent.pop_front(),
             _ => None,
         };
+        let was = self.settled.clone();
         let refused = match tell {
             Tell::Changed { change, .. } => {
                 self.settled = change.on(&self.settled).map_err(|c| self.astray(&c))?;
@@ -159,6 +168,7 @@ impl Seat {
             _ => return Ok(Moved::default()),
         };
         let before = self.seen.clone();
+        let out: Vec<bool> = self.sent.iter().map(|s| s.out).collect();
         let lost = refused.or(self.see());
         // What was done since it was last sent, if anything, goes on top. (Not a part of it: half a
         // gesture is nobody's.)
@@ -167,7 +177,16 @@ impl Seat {
             Ok(next) => (next, None),
             Err(clash) => (self.seen.clone(), Some(in_the_way(&clash, &self.seen))),
         };
-        Ok(Moved { change: Change::between(root, &next), lost: lost.or(why) })
+        let since = Some(&since).filter(|_| why.is_none());
+        let lost = lost.or(why).map(|why| {
+            // What the hub had, with what was open here and stays. (With something that was taken
+            // nothing is lost: it goes on what it went on before.)
+            let still = self.sent.iter().zip(out).filter(|(s, out)| !out && !s.out).map(|(s, _)| s);
+            let kept = still.map(|s| &*s.change).chain(since);
+            let without = kept.fold(was, |p, c| c.as_far_as_free(&p).0);
+            Lost { why, back: Change::between(root, &without) }
+        });
+        Ok(Moved { change: Change::between(root, &next), lost })
     }
 
     fn astray(&mut self, why: &dyn std::fmt::Display) -> Astray {
@@ -191,11 +210,12 @@ impl Seat {
         let had = had.fold(self.settled.clone(), |p, s| s.change.as_far_as_free(&p).0);
         let mine = Change::between(&had, root);
         let (next, clashes) = mine.as_far_as_free(&now);
-        *self = Seat { n: self.n, ..Seat::new(w.you, now) };
         let lost = clashes.first().map(|c| {
             let more = if clashes.len() > 1 { format!(" ({} more like it)", clashes.len() - 1) } else { String::new() };
-            format!("{}{more}", in_the_way(c, &next))
+            let (without, _) = Change::between(&now, &next).as_far_as_free(&had);
+            Lost { why: format!("{}{more}", in_the_way(c, &next)), back: Change::between(root, &without) }
         });
+        *self = Seat { n: self.n, ..Seat::new(w.you, now) };
         let change = Change::between(root, &next);
         // (Or the open project could not take it in.)
         change.on(root).map_err(|c| ModelError::new(Code::Refused, c.to_string()))?;

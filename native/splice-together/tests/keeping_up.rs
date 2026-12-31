@@ -89,12 +89,11 @@ impl Room {
                 }
             },
         };
-        let was = p.editor.project().clone();
         p.editor.absorb(&moved.change).expect("what is told fits the project that is open");
-        if moved.lost.is_some() {
-            p.editor.forget_lost(&was);
+        if let Some(lost) = moved.lost {
+            p.editor.forget_lost(&lost.back);
+            p.told.push(lost.why);
         }
-        p.told.extend(moved.lost);
         true
     }
 
@@ -301,6 +300,61 @@ fn a_step_that_is_in_the_way_takes_no_other_with_it() {
     assert_eq!((c.volume, c.opacity), (Some(0.25), Some(30.0)));
     assert!(p.clips.len() == 7 && p.clip("c2").and_then(|c| c.opacity) == Some(40.0));
     assert_eq!(r.people[1].told.len(), 1, "told once: {:?}", r.people[1].told);
+    // The three that are there are what they can undo.
+    let e = &mut r.people[1].editor;
+    assert!(e.undo() && e.undo() && e.undo() && !e.undo());
+    r.settle();
+    r.all_alike();
+    let mut only_mine = editor(&film(6), "x");
+    volume(&mut only_mine, "c1", 0.25);
+    assert!(alike(r.hub.state(), only_mine.project()));
+}
+
+/// Two edits that are one step, of which only one stays: that one is undone, and nothing comes back
+/// that the other has removed since. Whichever is first, and however far they have come by then.
+#[test]
+fn what_stays_of_a_step_is_what_is_undone() {
+    let flags = |n: u32| (n & 1 > 0, n & 2 > 0, n & 4 > 0, n & 8 > 0, n & 16 > 0);
+    for (n, (lost_first, one_sent, two_sent, heard, cut)) in (0..32).map(|n| (n, flags(n))) {
+        let mut r = two();
+        r.settle();
+        let quieter = |e: &mut Editor| assert!(volume(e, "c1", 0.5));
+        let gone = |e: &mut Editor| assert!(delete(e, "c3", false));
+        let (one, two): (&dyn Fn(&mut Editor), &dyn Fn(&mut Editor)) =
+            if lost_first { (&gone, &quieter) } else { (&quieter, &gone) };
+        r.people[1].editor.join(true);
+        for (edit, sent) in [(one, one_sent), (two, two_sent)] {
+            edit(&mut r.people[1].editor);
+            if sent {
+                r.sends(1);
+            }
+        }
+        r.people[1].editor.join(false);
+        volume(&mut r.people[0].editor, "c3", 0.9);
+        r.sends(0);
+        r.hub_hears(0);
+        if heard {
+            while r.hears(1) {}
+        }
+        if cut {
+            r.cut(1, true, false);
+        }
+        r.settle();
+        r.all_alike();
+        // (Told of as one, they go or stay as one; but not after the line was lost.)
+        let stays = one_sent || cut && !heard;
+        let (told, depth) = (&r.people[1].told, r.people[1].editor.undo_depth());
+        assert_eq!((told.len(), depth), (1, usize::from(stays)), "{n}: {told:?}");
+        assert_eq!(r.hub.state().clip("c1").and_then(|c| c.volume), stays.then_some(0.5), "{n}");
+        assert!(delete(&mut r.people[0].editor, "c3", false));
+        r.settle();
+        assert_eq!(r.people[1].editor.undo(), stays, "{n}");
+        r.settle();
+        r.all_alike();
+        let p = r.hub.state();
+        assert!(p.clip("c3").is_none() && p.clip("c1").is_some_and(|c| c.volume.is_none()), "{n}");
+        assert!(!r.people[1].editor.undo());
+    }
 }
 
 #[test]

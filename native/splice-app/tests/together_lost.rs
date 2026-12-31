@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use common::pipe::Client;
 use common::room::{
     agent, agent_by_wire, count, joined, joined_by_wire, lost, meanwhile, parts, root, said, same, sharing, split,
-    together, until,
+    together, unheard, until,
 };
 use common::stand::{Form, Says, Stand, call, clips, talk_to, told, with_clips};
 use serde_json::{Value, json};
@@ -22,13 +22,6 @@ use splice_app::keymap::Action;
 use splice_app::together::{Do, find};
 use splice_model::{ClipId, ValidProject};
 use splice_together::words::HOST;
-
-/// Somebody does something that counts, and knows it, before `host` has taken it in.
-fn unheard(guest: &mut SpliceApp, work: impl FnOnce(&mut SpliceApp)) {
-    let before = count(guest);
-    work(guest);
-    until(&mut [guest], "the word that it counts", |a| count(a[0]) > before);
-}
 
 fn clips_on_v1(p: &ValidProject) -> usize {
     p.clips.iter().filter(|c| c.track.to_string() == "V1").count()
@@ -353,7 +346,7 @@ fn files_of_one_name_are_not_mixed_up_by_two_copies() {
     wire.cut();
     until(&mut [&mut host, &mut guest], "being noticed", |a| lost(a[1]));
     split(&mut guest, 0.5);
-    for card in &cards {
+    for card in cards.iter().rev() {
         guest.run(Command::SaveAs(card.join("copy.splice"))).expect("a copy");
         common::settle(&mut guest);
         assert!(names(guest.doc.project()).contains(&"C0001.mov".to_string()));

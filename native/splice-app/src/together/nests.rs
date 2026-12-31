@@ -53,6 +53,17 @@ impl Document {
         Ok(left)
     }
 
+    /// Nothing is left to undo or redo, in any of the sequences that are open, of what is lost. `back`
+    /// leads from the whole project to what it would have been without that.
+    pub(crate) fn forget_lost(&mut self, mut back: Change) {
+        for f in &mut self.nests {
+            // (Also of what was done in the nest when it was open before.)
+            f.parent.forget_lost(&back);
+            back = back.take_nested(&f.media);
+        }
+        self.editor.forget_lost(&back);
+    }
+
     /// How many of the open nests can stay open with `change`.
     fn stay(&self, change: &Change) -> usize {
         let mut rest = change.clone();

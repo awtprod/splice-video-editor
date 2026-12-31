@@ -24,7 +24,7 @@ use splice_model::ValidProject;
 use splice_model::change::{Change, Clash};
 use splice_model::edit::Ids;
 use splice_together::line::Invitation;
-use splice_together::seat::{Astray, Moved, Seat};
+use splice_together::seat::{self, Astray, Moved, Seat};
 use splice_together::session::{Ended, Sharing, Way, join, share};
 use splice_together::words::{Ask, Claim, Did, HOST, Member, Place, Tell, Welcome, Who};
 
@@ -755,7 +755,6 @@ impl SpliceApp {
 
     /// Lays into the open sequences what the others did.
     fn take_in(&mut self, moved: Moved) {
-        let was = self.doc.levels();
         self.as_host().filter(|_| !moved.change.is_empty()).into_iter().for_each(|h| h.came += 1);
         if !moved.change.is_empty()
             && let Err(clash) = self.absorb(&moved.change)
@@ -767,8 +766,8 @@ impl SpliceApp {
                 at.way.say(Ask::Again);
             }
         }
-        if let Some(why) = moved.lost {
-            self.doc.editors().zip(&was).for_each(|(e, was)| e.forget_lost(was));
+        if let Some(seat::Lost { why, back }) = moved.lost {
+            self.doc.forget_lost(back);
             self.notify_failure(format!("Your last change was not kept. {why}"));
             if let Some(at) = self.together.at.as_deref_mut() {
                 at.refused = Some(why);
