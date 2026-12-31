@@ -19,7 +19,9 @@ The others then join:
 
 Who is there shows at the right end of the menu bar: a round mark is a person, a square one an AI agent. In the timeline each of them has a colour, for the playhead with their name, for the clips they have selected and for what they have taken on. **Go to** in the window takes you to where somebody is working, also in a nested sequence.
 
-You can work on alone after **Stop sharing**; the others keep a copy of the project as it was then. Closing that window, or opening another project in it, ends the sharing too. **Remove** sends one member away. An invitation holds until you stop sharing or remove somebody; then copy a new one for whoever is still to come.
+You can work on alone after **Stop sharing**; the others keep a copy of the project as it was then. Closing that window, or opening another project in it, ends the sharing too. What the others have done until that moment is still taken in, and Splice asks whether to save it as it does with your own changes. (A voice-over has to be stopped first.)
+
+**Remove** sends one member away for good: neither the connection they had nor the invitation they came with lets them in again. Everybody else stays. An invitation holds until you stop sharing or remove somebody; then copy a new one for whoever is still to come.
 
 ## When two do things at once
 
@@ -32,7 +34,7 @@ You can work on alone after **Stop sharing**; the others keep a copy of the proj
 
 The project is saved where it is shared: in the window that shared it, in its file. **Save** in another window has it saved there. For a copy of your own, leave the project first: what is open stays open, and you can save it. The window that shares it also keeps it for recovery, as always.
 
-If the connection is lost, Splice tries for a minute to get back in, and you can go on working: what you did meanwhile is sent then. After that, or if the project is not shared any more, what you have open is a copy of your own.
+If the connection is lost, Splice tries for a minute to get back in, and you can go on working: what you did meanwhile is sent then. If you save while it is lost, that makes a copy in a file of its own, which stays as it was when you are back in. After that minute, or if the project is not shared any more, what you have open is a copy of your own.
 
 ## AI agents
 
@@ -42,8 +44,8 @@ Set it up once: **Copy the command for Claude Code** and run it in a terminal, o
 
 What keeps several of them, and you, out of each other's way:
 
-- **They say what they take on.** An agent can claim clips or a stretch of the timeline, with a word on what it will do there. You see it on the timeline and in the window. Another agent's change there is refused. **You can change everything, always.** A claim ends when the agent releases it or leaves, or when nothing has been heard of it for ten minutes.
-- **They hear what others did.** Each answer an agent gets ends with what has changed since the last one. If it is about to change something that somebody else changed since it last looked, it is stopped once and told to look again.
+- **They say what they take on.** An agent can claim clips or a stretch of the timeline, with a word on what it will do there. You see it on the timeline and in the window. Another agent's change to these clips, or to what lies in that stretch, is refused, and so is removing the nested sequence they are in. A claim is about clips: captions, markers, the tracks' switches and faders and the sequence's settings stay open to all. **You can change everything, always.** A claim ends when the agent releases it or leaves, when nothing has been heard of it for ten minutes, or when it has lost the connection and is not back within two.
+- **They hear what others did.** Each answer an agent gets ends with what has changed since the last one. If it is about to change something that somebody else has changed, it is stopped until it has looked again.
 - **You can end it.** **Remove** sends an agent away, and it does not come back by itself. Untick **AI agents may join** to have none.
 
 One session is one member. Subagents that share a session's connection count as one too, and share its undo; for members of their own, start several sessions, or add the server several times with names of their own (`--as Colour`, `--as Sound`).
@@ -60,10 +62,11 @@ What an agent is told of a project (names, captions, what was said in it) may ha
 
 ## On other computers
 
-- **They need the media.** Only the project goes over the line, not the footage. A file has to be at the same path there, such as on a shared drive with the same letter; otherwise the clip shows as offline. Do not relink it there: that changes it for everybody.
+- **They need the media.** Only the project goes over the line, not the footage. A file has to be at the same path there, such as on a shared drive with the same letter (or, where the project names its files from its own folder, that folder at the same path); otherwise the clip shows as offline. Do not relink it there: that changes it for everybody.
 - **They need the same version of Splice.**
 - **They have to reach your computer.** On one network that works once your firewall lets Splice in. Over the internet both need the same private network (a VPN such as Tailscale or WireGuard); Splice has no server of its own that would connect you.
 - An invitation is a key: **whoever has it can change the project**, and learns the names and places of its files. Send it as you would a password. The line is encrypted, and the invitation makes sure that it leads to your Splice.
+- **Everybody's Splice opens the files that the project names**, wherever they are, as it does with a project you are sent. On Windows a name can also lead to another computer (`\\server\folder`), which then learns that yours has asked. Work only with people you would open a project from.
 
 Unless you tick the box, Splice can be reached only from your own computer.
 

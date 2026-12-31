@@ -1212,7 +1212,10 @@ impl SpliceApp {
                 let came = self.come(later);
                 self.own_exports(&queue);
                 match came {
-                    Ok(seen) => self.done(entry, seen),
+                    Ok(seen) => {
+                        self.together_send("");
+                        self.arrives(entry, seen);
+                    }
                     Err(later) => {
                         if let Phase::Round(r) = &mut self.agent.phase {
                             r.later = Some(later);
@@ -1294,6 +1297,7 @@ impl SpliceApp {
                 // (Until then the last request's changes can still be undone from the chat.)
                 self.doc.end_joined();
             }
+            self.begins_together();
             let did = self.as_assistant(|app| tools::run(app, tool, &args));
             self.together_send("");
             self.own_exports(&queue);
@@ -1303,7 +1307,7 @@ impl SpliceApp {
                 self.agent.undid = Some((e.state().clone(), steps.saturating_sub(undone)));
             }
             match did {
-                Ok(Did::Said(text)) => self.done(entry, Ok(Seen { text, picture: None })),
+                Ok(Did::Said(text)) => self.arrives(entry, Ok(Seen { text, picture: None })),
                 Ok(Did::Soon(rx)) => self.wait_for(Later::Seen(rx)),
                 Ok(Did::Importing) => self.wait_for(Later::Importing),
                 Ok(Did::Measuring(what)) => self.wait_for(Later::Measuring(what)),
@@ -1347,6 +1351,16 @@ impl SpliceApp {
         for p in r.calls.iter_mut().skip(r.answers.len()) {
             p.call = Err(why.into());
         }
+    }
+
+    /// What a call came to: said at once, or, where others work in the project too, once it is known
+    /// that it stays there. (While the line is lost that is not waited for.)
+    fn arrives(&mut self, entry: usize, got: Result<Seen, String>) {
+        if self.on_its_way() && self.together.at.as_ref().is_some_and(|at| !at.is_lost()) {
+            return self.wait_for(Later::Shared(got));
+        }
+        let got = self.kept_together(got);
+        self.done(entry, got);
     }
 
     fn wait_for(&mut self, later: Later) {

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use splice_model::ValidProject;
 
 use crate::hub::{Hub, Say, To};
-use crate::line::{self, FIRST, FROM_HUB, FROM_MEMBER, Greeting, Invitation, Key, Line, framed};
+use crate::line::{self, Entry, FROM_HUB, FROM_MEMBER, Greeting, Invitation, Key, Line, framed};
 use crate::seat::Seat;
 use crate::words::{Ask, FORM, HOST, Hello, Tell, Welcome, Who};
 
@@ -29,8 +29,8 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// What reaches the hub's thread.
 enum Event {
-    /// Somebody who has the secret.
-    Come(Box<Greeting>, Hello),
+    /// Somebody who has the secret, or a pass.
+    Come(Box<Greeting>, Hello, Entry),
     Said(Who, Box<Ask>),
     Gone(Who),
     Agents(bool),
@@ -97,6 +97,7 @@ enum Out {
 
 struct Work {
     hub: Hub,
+    key: Arc<Key>,
     outs: BTreeMap<Who, Out>,
     /// To this very thread.
     tx: Sender<Event>,
@@ -107,11 +108,11 @@ impl Work {
         for e in rx {
             let now = Instant::now();
             let say = match e {
-                Event::Come(greeting, hello) => self.come(*greeting, &hello, now),
+                Event::Come(greeting, hello, entry) => self.come(*greeting, &hello, entry, now),
                 Event::Said(who, ask) => self.hub.take(who, *ask, now),
                 Event::Gone(who) => {
                     self.outs.remove(&who);
-                    self.hub.leave(who)
+                    self.hub.lose(who, now)
                 }
                 Event::Agents(on) => {
                     self.hub.agents = on;
@@ -125,18 +126,29 @@ impl Work {
                 }
                 Event::Stop(why) => {
                     self.outs.remove(&HOST);
-                    self.deliver(vec![(To::All, Tell::Over(why))]);
+                    self.deliver(vec![(To::All, Tell::Over(why))], now);
                     // (The lines end once that is sent.)
                     return;
                 }
             };
-            self.deliver(say);
+            self.deliver(say, now);
         }
     }
 
-    fn come(&mut self, greeting: Greeting, hello: &Hello, now: Instant) -> Say {
-        let here = greeting.is_here();
-        let come = self.hub.come(&hello.name, hello.agent, here, now);
+    fn come(&mut self, greeting: Greeting, hello: &Hello, entry: Entry, now: Instant) -> Say {
+        let mut come = match entry {
+            Entry::New => self.hub.come(&hello.name, hello.agent, now),
+            Entry::Back(was) => {
+                let come = self.hub.come_back(was, now);
+                // (The line they have lost, if it is not known here yet.)
+                come.inspect(|_| drop(self.outs.remove(&was)))
+            }
+        };
+        if let Ok((who, say)) = &mut come
+            && let Some((_, Tell::Welcome(w))) = say.first_mut()
+        {
+            w.pass = self.key.pass(*who);
+        }
         let who = come.as_ref().map_or(Who::MAX, |(who, _)| *who);
         let tx = self.tx.clone();
         let hears = move |ask: Option<Ask>| match ask {
@@ -155,12 +167,12 @@ impl Work {
                 line.say(&Tell::Over(why));
                 Say::new()
             }
-            (Err(_), Ok((who, _))) => self.hub.leave(who),
+            (Err(_), Ok((who, _))) => self.hub.lose(who, now),
             (Err(_), Err(_)) => Say::new(),
         }
     }
 
-    fn deliver(&mut self, say: Say) {
+    fn deliver(&mut self, say: Say, now: Instant) {
         let mut all = std::collections::VecDeque::from(say);
         while let Some((to, tell)) = all.pop_front() {
             let bytes = OnceLock::new();
@@ -190,7 +202,7 @@ impl Work {
             for who in dead {
                 // (The line ends when nobody speaks into it any more.)
                 self.outs.remove(&who);
-                all.extend(self.hub.leave(who));
+                all.extend(self.hub.lose(who, now));
             }
         }
     }
@@ -238,8 +250,8 @@ impl Door {
                 }
                 let (key, tx, count) = (key.clone(), tx.clone(), greeted.clone());
                 let work = move || {
-                    if let Some((greeting, hello)) = greet(s, &key) {
-                        let _ = tx.send(Event::Come(Box::new(greeting), hello));
+                    if let Some((greeting, hello, entry)) = greet(s, &key) {
+                        let _ = tx.send(Event::Come(Box::new(greeting), hello, entry));
                     }
                     count.fetch_sub(1, Ordering::AcqRel);
                 };
@@ -253,16 +265,16 @@ impl Door {
 }
 
 /// Hears who wants to come in, and whether they may.
-fn greet(s: TcpStream, key: &Key) -> Option<(Greeting, Hello)> {
+fn greet(s: TcpStream, key: &Key) -> Option<(Greeting, Hello, Entry)> {
     let mut greeting = Greeting::answer(s, key).ok()?;
-    let why = match greeting.hear::<Hello>(FIRST) {
-        Ok(h) if !key.lets_in(&h.secret) => "This invitation does not hold any more: ask for a new one.".to_string(),
-        Ok(h) if h.form != FORM || h.version != VERSION => format!(
+    let hello = greeting.hear_first::<Hello>().ok()?;
+    let why = match key.lets_in(&hello.secret) {
+        None => "This invitation does not hold any more: ask for a new one.".to_string(),
+        Some(_) if hello.form != FORM || hello.version != VERSION => format!(
             "Both have to use the same version of Splice: this project is shared from {VERSION}, and you have {}.",
-            crate::words::name(&h.version)
+            crate::words::name(&hello.version)
         ),
-        Ok(h) => return Some((greeting, h)),
-        Err(_) => return None,
+        Some(entry) => return Some((greeting, hello, entry)),
     };
     let _ = greeting.say(&Tell::Over(why));
     greeting.end();
@@ -298,7 +310,7 @@ pub fn share(
     let hub = Hub::new(project.clone(), name, &tag, file, Instant::now());
     let key = Arc::new(Key::new()?);
     let outs = BTreeMap::from([(HOST, Out::Here(tell, wake))]);
-    let work = Work { hub, outs, tx: tx.clone() };
+    let work = Work { hub, key: key.clone(), outs, tx: tx.clone() };
     let hub = std::thread::Builder::new().name("splice-together-hub".into()).spawn(move || work.run(rx));
     hub.map_err(|e| format!("The project cannot be shared: {e}."))?;
     let mut sharing = Sharing { tx: tx.clone(), key, door: None, others: false };
@@ -333,7 +345,8 @@ impl Sharing {
         let _ = self.tx.send(Event::Agents(on));
     }
 
-    /// Has somebody leave. The invitation is another one from now on: they have the old one.
+    /// Has somebody leave. The invitation is another one from now on: they have the old one. (Who
+    /// stays comes back with a pass of their own when the line is lost.)
     pub fn remove(&self, who: Who) -> Result<(), String> {
         self.key.renew()?;
         let _ = self.tx.send(Event::Said(HOST, Box::new(Ask::Remove(who))));
@@ -349,10 +362,18 @@ impl Sharing {
     }
 }
 
-/// Joins a shared project as `name`. (It takes as long as reaching the other computer does.)
-pub fn join(to: &Invitation, name: &str, agent: bool, wake: Wake) -> Result<(Way, Box<Welcome>), String> {
+/// Joins a shared project as `name`, or comes back to it with the `pass` of the last [`Welcome`].
+/// (It takes as long as reaching the other computer does.)
+pub fn join(
+    to: &Invitation,
+    pass: Option<&str>,
+    name: &str,
+    agent: bool,
+    wake: Wake,
+) -> Result<(Way, Box<Welcome>), String> {
     let mut greeting = Greeting::reach(to)?;
-    let hello = Hello { form: FORM, version: VERSION.into(), secret: to.secret(), name: name.into(), agent };
+    let secret = pass.map_or_else(|| to.secret(), str::to_string);
+    let hello = Hello { form: FORM, version: VERSION.into(), secret, name: name.into(), agent };
     greeting.say(&hello)?;
     let welcome = match greeting.hear::<Tell>(FROM_HUB)? {
         Tell::Welcome(w) => w,

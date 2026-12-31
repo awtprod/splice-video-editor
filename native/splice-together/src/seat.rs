@@ -7,14 +7,14 @@
 
 use std::collections::VecDeque;
 
-use splice_model::change::{Change, Clash, Whole, Why};
+use splice_model::change::{Change, Clash, Why};
 use splice_model::schema::Project;
 use splice_model::{Code, ModelError, ValidProject};
 
-use crate::words::{Ask, Tell, Who};
+use crate::words::{Ask, Tell, Welcome, Who};
 
 /// The most steps on their way at once. What is done beyond that goes as one with the next.
-const ON_THEIR_WAY: usize = 32;
+pub(crate) const ON_THEIR_WAY: usize = 32;
 
 /// A step on its way.
 struct Sent {
@@ -183,11 +183,15 @@ impl Seat {
 
     /// The whole project as the hub has it now ([`Tell::Welcome`]), also after the line was lost.
     /// Of one's own work that it did not get, what goes on it stays.
-    pub fn again(&mut self, me: Who, project: Whole, root: &ValidProject) -> Result<Moved, ModelError> {
-        let now = project.open()?;
-        let mine = Change::between(&self.settled, root);
+    pub fn again(&mut self, w: &Welcome, root: &ValidProject) -> Result<Moved, ModelError> {
+        let now = w.project.clone().open()?;
+        // (What it did get, though the word of it has not come here, is in it as far as nobody has
+        // changed or removed it since.)
+        let had = self.sent.iter().filter(|s| w.taken.contains(&s.n));
+        let had = had.fold(self.settled.clone(), |p, s| s.change.as_far_as_free(&p).0);
+        let mine = Change::between(&had, root);
         let (next, clashes) = mine.as_far_as_free(&now);
-        *self = Seat { n: self.n, ..Seat::new(me, now) };
+        *self = Seat { n: self.n, ..Seat::new(w.you, now) };
         let lost = clashes.first().map(|c| {
             let more = if clashes.len() > 1 { format!(" ({} more like it)", clashes.len() - 1) } else { String::new() };
             format!("{}{more}", in_the_way(c, &next))

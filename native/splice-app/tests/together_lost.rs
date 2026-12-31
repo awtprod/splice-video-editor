@@ -1,0 +1,499 @@
+//! A shared project when it ends, or the line to it does: nobody's work is lost by it, nothing
+//! comes back that was taken away, and nobody acts on what is not so any more.
+
+mod common;
+
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use common::pipe::Client;
+use common::room::{
+    agent, agent_by_wire, count, joined, joined_by_wire, lost, meanwhile, parts, root, said, same, sharing, split,
+    together, until,
+};
+use common::stand::{Form, Says, Stand, call, clips, talk_to, told, with_clips};
+use serde_json::{Value, json};
+use splice_app::app::SpliceApp;
+use splice_app::commands::Command;
+use splice_app::dialogs::{Dialog, Then};
+use splice_app::document::{Document, find_recoveries, relative_to};
+use splice_app::keymap::Action;
+use splice_app::together::{Do, find};
+use splice_model::{ClipId, ValidProject};
+
+/// Somebody does something that counts, and knows it, before `host` has taken it in.
+fn unheard(guest: &mut SpliceApp, work: impl FnOnce(&mut SpliceApp)) {
+    let before = count(guest);
+    work(guest);
+    until(&mut [guest], "the word that it counts", |a| count(a[0]) > before);
+}
+
+fn asked_to_save(app: &SpliceApp) -> Option<Then> {
+    match &app.dialog {
+        Some(Dialog::Unsaved(then)) => Some(then.clone()),
+        _ => None,
+    }
+}
+
+#[test]
+fn what_others_did_last_is_kept_however_the_sharing_ends() {
+    let dir = common::scratch("together-last");
+    let (film, other) = (dir.join("film.splice"), dir.join("other.splice"));
+    Document::new("Other", 1920, 1080, splice_model::FrameRate::new(25, 1).unwrap()).save(Some(&other)).expect("saved");
+    let mut host = with_clips(&dir);
+    let cuts = |a: &SpliceApp| clips(a, "V1").len();
+    let first = cuts(&host);
+    host.run(Command::SaveAs(film.clone())).expect("saved");
+    common::settle(&mut host);
+
+    // It is shared no more.
+    together(&mut host, Do::Share);
+    let mut guest = joined(&dir, &mut host);
+    unheard(&mut guest, |g| split(g, 0.5));
+    assert_eq!((cuts(&host), cuts(&guest)), (first, first + 1), "the host has not looked yet");
+    together(&mut host, Do::Leave);
+    assert_eq!(cuts(&host), first + 1);
+    assert!(host.doc.dirty() && host.together.at.is_none());
+    until(&mut [&mut host, &mut guest], "being told", |a| a[1].together.at.is_none());
+    host.run(Command::Save).expect("saved");
+    common::settle(&mut host);
+
+    // Splice is closed, with everything saved until then: it asks about what has come in.
+    together(&mut host, Do::Share);
+    let mut guest = joined(&dir, &mut host);
+    unheard(&mut guest, |g| split(g, 1.0));
+    assert!(!host.doc.dirty());
+    host.request_quit();
+    assert_eq!(asked_to_save(&host), Some(Then::Quit));
+    assert_eq!(cuts(&host), first + 2);
+
+    // Saved, and another project opened: what came in until then is in the file, and nothing
+    // comes any more while it is written.
+    host.dialog = None;
+    together(&mut host, Do::Share);
+    until(&mut [&mut host, &mut guest], "being told", |a| a[1].together.at.is_none());
+    let mut guest = joined(&dir, &mut host);
+    unheard(&mut guest, |g| split(g, 1.5));
+    host.leave_for(Then::Open(other.clone()));
+    assert_eq!(asked_to_save(&host), Some(Then::Open(other.clone())));
+    host.dialog = None;
+    unheard(&mut guest, |g| split(g, 0.25));
+    host.start_save(None, Some(Then::Open(other.clone()))).expect("being saved");
+    assert!(host.together.at.is_none());
+    common::settle(&mut host);
+    until(&mut [&mut host, &mut guest], "the other project", |a| a[0].doc.path.as_ref() == Some(&other));
+    let on_disk = Document::open(&film).expect("it opens");
+    assert_eq!(on_disk.project().to_project(), root(&guest).to_project());
+    assert_eq!(cuts(&guest), first + 4);
+
+    // Closed by something that asks nothing: it is offered at the next start.
+    host.run(Command::Open(film.clone())).expect("opened");
+    together(&mut host, Do::Share);
+    let mut guest = joined(&dir, &mut host);
+    unheard(&mut guest, |g| split(g, 0.75));
+    assert!(!host.doc.dirty());
+    host.on_exit();
+    let kept = find_recoveries(&dir.join("config/autosave"));
+    let kept = if kept.is_empty() { find_recoveries(&host.config_dir.join("autosave")) } else { kept };
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(Document::recover(&kept[0]).expect("it opens").project().to_project(), root(&guest).to_project());
+}
+
+#[test]
+fn who_stays_comes_back_after_somebody_else_was_sent_away() {
+    let dir = common::scratch("together-removed");
+    let mut host = sharing(&dir);
+    let v1 = clips(&host, "V1").len();
+    let (mut guest, wire) = joined_by_wire(&dir, &mut host);
+    let mut other = joined(&dir, &mut host);
+    let who = other.together.at.as_ref().unwrap().me();
+    together(&mut host, Do::Remove(who));
+    until(&mut [&mut host, &mut guest, &mut other], "being gone", |a| a[2].together.at.is_none());
+    for n in 1..3 {
+        wire.cut();
+        until(&mut [&mut host, &mut guest], "being noticed", |a| lost(a[1]));
+        split(&mut guest, 0.5 * f64::from(n));
+        until(&mut [&mut host, &mut guest], "being back", |a| !lost(a[1]));
+        same(&mut [&mut host, &mut guest]);
+        assert_eq!(clips(&host, "V1").len(), v1 + n as usize);
+    }
+    let names: Vec<_> = host.together.at.as_ref().unwrap().members.iter().map(|m| m.name.clone()).collect();
+    assert_eq!(names, ["Host", "Guest"], "nobody twice");
+}
+
+#[test]
+fn what_was_removed_meanwhile_does_not_come_back_with_the_line() {
+    let dir = common::scratch("together-again");
+    let mut host = sharing(&dir);
+    let v1 = clips(&host, "V1");
+    let (mut guest, wire) = joined_by_wire(&dir, &mut host);
+    // A cut of the guest's arrives, and no word of it comes back.
+    wire.deaf.store(true, Ordering::Release);
+    split(&mut guest, 0.5);
+    until(&mut [&mut host, &mut guest], "the cut", |a| count(a[0]) == 1);
+    let new: Vec<ClipId> = clips(&host, "V1").iter().filter(|c| !v1.contains(c)).map(|c| c.as_str().into()).collect();
+    host.run(Command::Delete { ids: new, ripple: false }).expect("deleted");
+    until(&mut [&mut host], "its being gone", |a| count(a[0]) == 2);
+    let as_it_is = root(&host);
+    wire.cut();
+    wire.deaf.store(false, Ordering::Release);
+    until(&mut [&mut host, &mut guest], "being noticed", |a| lost(a[1]));
+    until(&mut [&mut host, &mut guest], "being back", |a| !lost(a[1]));
+    same(&mut [&mut host, &mut guest]);
+    assert_eq!(root(&host).to_project(), as_it_is.to_project());
+}
+
+/// The files a project names from its own folder.
+fn names(p: &ValidProject) -> Vec<String> {
+    p.media.iter().map(|m| m.src.clone()).collect()
+}
+
+#[test]
+fn a_copy_saved_while_the_line_is_lost_leaves_the_names_of_files_alone() {
+    let dir = common::scratch("together-copy");
+    let mut maker = with_clips(&dir);
+    maker.doc.save(Some(&dir.join("made.splice"))).expect("saved");
+    let mut text = std::fs::read_to_string(dir.join("made.splice")).expect("read");
+    for m in &maker.doc.project().media {
+        let short = relative_to(&dir, m.src.as_ref()).expect("beside it").to_string_lossy().replace('\\', "/");
+        let quoted = |s: &str| serde_json::to_string(s).unwrap();
+        // (Written as somebody by hand might.)
+        text = text.replace(&quoted(&m.src), &quoted(&format!("./{short}")));
+    }
+    let film = dir.join("film.splice");
+    std::fs::write(&film, text).expect("written");
+    let mut host = common::app(&dir);
+    host.run(Command::Open(film.clone())).expect("opened");
+    let before = names(host.doc.project());
+    assert!(before.iter().all(|n| n.starts_with("./")), "{before:?}");
+    together(&mut host, Do::Share);
+    let (mut guest, wire) = joined_by_wire(&dir, &mut host);
+    common::wait_probes(&mut guest);
+    assert_eq!(guest.probed.len(), before.len(), "its media is found from where the project is");
+
+    wire.deaf.store(true, Ordering::Release);
+    wire.cut();
+    until(&mut [&mut host, &mut guest], "being noticed", |a| lost(a[1]));
+    split(&mut guest, 0.5);
+    let copy = dir.join("elsewhere/copy.splice");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    guest.run(Command::SaveAs(copy.clone())).expect("a copy");
+    common::settle(&mut guest);
+    assert_ne!(names(guest.doc.project()), before, "the copy names them from its own folder");
+    split(&mut guest, 1.0);
+    wire.deaf.store(false, Ordering::Release);
+    until(&mut [&mut host, &mut guest], "being back", |a| !lost(a[1]));
+    same(&mut [&mut host, &mut guest]);
+    for a in [&host, &guest] {
+        assert_eq!(names(a.doc.project()), before);
+    }
+    assert_eq!((guest.doc.path.clone(), guest.doc.source_path.clone()), (None, Some(film)));
+    assert_eq!(guest.doc.title(), "film (shared)");
+    // Also where undo leads; and the copy is a project of its own.
+    guest.run(Command::Action(Action::Undo)).expect("undo");
+    guest.run(Command::Action(Action::Undo)).expect("undo");
+    same(&mut [&mut host, &mut guest]);
+    assert_eq!(names(host.doc.project()), before);
+    // Once more; but this copy is still being written when the line is back, and by then the project
+    // is in another file.
+    wire.deaf.store(true, Ordering::Release);
+    wire.cut();
+    until(&mut [&mut host, &mut guest], "being noticed", |a| lost(a[1]));
+    let moved = dir.join("moved.splice");
+    host.run(Command::SaveAs(moved.clone())).expect("moved");
+    common::settle(&mut host);
+    until(&mut [&mut host, &mut guest], "their being gone", |a| a[0].together.at.as_ref().unwrap().members.len() == 1);
+    wire.deaf.store(false, Ordering::Release);
+    until(&mut [&mut host], "their being let in", |a| a[0].together.at.as_ref().unwrap().members.len() == 2);
+    std::thread::sleep(Duration::from_millis(300));
+    guest.run(Command::SaveAs(copy.with_file_name("late.splice"))).expect("another copy");
+    until(&mut [&mut host, &mut guest], "being back", |a| !lost(a[1]));
+    common::settle(&mut guest);
+    same(&mut [&mut host, &mut guest]);
+    assert_eq!(names(guest.doc.project()), before);
+    assert_eq!((guest.doc.path.clone(), guest.doc.source_path.clone()), (None, Some(moved)));
+
+    let copy = Document::open(&copy).expect("it opens");
+    assert!(copy.project().media.iter().all(|m| splice_app::document::resolve_media(m, copy.base_dir()).is_some()));
+}
+
+/// Waits until an agent has heard of the first `n` things done.
+fn knows(c: &mut Client, n: usize) {
+    let late = Instant::now() + Duration::from_secs(30);
+    while parts(c.call("work_together", json!({}))).0["doneLast"].as_array().map_or(0, Vec::len) < n {
+        assert!(Instant::now() < late, "it does not hear of it");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn an_agent_whose_line_was_lost_goes_on_with_what_it_has_taken_on() {
+    let dir = common::scratch("together-claims");
+    let mut host = sharing(&dir);
+    let v1 = clips(&host, "V1");
+    let claims = |a: &SpliceApp| a.together.at.as_ref().unwrap().claims.len();
+    let (mut one, ta, wire) = agent_by_wire(&host, "Cutter");
+    let (mut two, tb) = agent(&host.config_dir, "Titler");
+    let ids = v1.clone();
+    let line = wire.clone();
+    let mut one = meanwhile(&mut [&mut host], move || {
+        parts(one.call("claim_work", json!({ "what": "the first", "clips": [ids[0]] })));
+        // The line goes before the word on the next one comes: it is said, and it can go on.
+        line.deaf.store(true, Ordering::Release);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            line.cut();
+            line.deaf.store(false, Ordering::Release);
+        });
+        let e = one.call("claim_work", json!({ "what": "the second", "clips": [ids[1]] })).unwrap_err();
+        assert!(e.contains("lost before there was an answer"), "{e}");
+        one
+    });
+    until(&mut [&mut host], "what it does not know it has being free", |a| claims(a[0]) == 1);
+    let ids = v1.clone();
+    let (one, mut two) = meanwhile(&mut [&mut host], move || {
+        // What it was told it has, it has.
+        let e = two.call("delete_clips", json!({ "clips": [ids[0]], "ripple": false })).unwrap_err();
+        assert!(e.contains("Cutter") && e.contains("the first"), "{e}");
+        parts(two.call("claim_work", json!({ "what": "the second", "clips": [ids[1]] })));
+        parts(two.call("release_work", json!({})));
+        // A call that is given up takes no other's answer, and nothing stays behind for it.
+        let ask = |id: u64, clip: &str| {
+            let args = json!({ "what": clip, "clips": [clip] });
+            json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "claim_work", "arguments": args } })
+        };
+        one.say(&ask(1000, &ids[1]));
+        one.say(&json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 1000 } }));
+        let (v, _) = parts(one.call("claim_work", json!({ "what": "the third", "clips": [ids[2]] })));
+        let all = parts(one.call("work_together", json!({}))).0["takenOn"].clone();
+        let mine = all.as_array().unwrap().iter().find(|c| c["claim"] == v["claim"]).cloned();
+        assert_eq!(mine.expect("it is listed")["what"], "the third", "{all}");
+        (one, two)
+    });
+    until(&mut [&mut host], "what was given up being free", |a| claims(a[0]) == 2);
+    let said = |a: &SpliceApp| {
+        a.together.at.as_ref().unwrap().claims.iter().map(|c| c.what.clone()).collect::<Vec<_>>().join(", ")
+    };
+    assert_eq!(said(&host), "the first, the third");
+    drop(one);
+    meanwhile(&mut [&mut host], move || ta.join().unwrap()).expect("a clean end");
+    until(&mut [&mut host], "all being free", |a| claims(a[0]) == 0);
+    let id = v1[0].clone();
+    let two = meanwhile(&mut [&mut host], move || {
+        parts(two.call("claim_work", json!({ "what": "the first", "clips": [id] })));
+        two
+    });
+    drop(two);
+    meanwhile(&mut [&mut host], move || tb.join().unwrap()).expect("a clean end");
+}
+
+#[test]
+fn an_agent_looks_again_before_it_changes_what_others_have_changed() {
+    let dir = common::scratch("together-news");
+    let mut host = sharing(&dir);
+    call(
+        &mut host,
+        "add_captions",
+        json!({ "captions": [
+        { "text": "First", "start": 0.0, "end": 1.0 }, { "text": "Second", "start": 2.0, "end": 3.0 }] }),
+    );
+    call(&mut host, "add_marker", json!({ "at": 1.0, "name": "Here" }));
+    let v1 = clips(&host, "V1");
+    let p = root(&host);
+    let caption = |i: usize| p.captions.as_ref().unwrap()[i].id.clone().unwrap();
+    let marker = p.markers.as_ref().unwrap()[0].id.as_ref().unwrap().to_string();
+    let (first, second) = (caption(0), caption(1));
+    let (mut c, t, wire) = agent_by_wire(&host, "Claude");
+    until(&mut [&mut host], "its joining", |a| a[0].together.at.as_ref().unwrap().members.len() == 2);
+    let stopped = |r: &Result<Value, String>| r.as_ref().is_err_and(|e| e.contains("Nothing was done"));
+    let look = |c: &mut Client| drop(parts(c.call("list_clips", json!({}))));
+    let mut done = count(&host);
+    let mut also = |host: &mut SpliceApp, name: &str, args: Value| {
+        call(host, name, args);
+        done += 1;
+        until(&mut [host], "the host's work", |a| count(a[0]) == done);
+        done
+    };
+
+    // Two calls thought of at once: the word that the first gets is not known to the second.
+    let mut c = meanwhile(&mut [&mut host], move || (look(&mut c), c).1);
+    let n = also(&mut host, "delete_clips", json!({ "clips": [v1[2]], "ripple": false }));
+    let mut c = meanwhile(&mut [&mut host], move || {
+        knows(&mut c, n);
+        let cut = |a: f64| ("remove_ranges", json!({ "ranges": [{ "from": a, "to": a + 0.2 }], "ripple": true }));
+        for _ in 0..2 {
+            assert!(c.call_all(&[cut(4.5), cut(5.0)]).iter().all(stopped));
+        }
+        // What is about something else goes on, and is told of it once.
+        assert!(c.call("add_marker", json!({ "at": 0.2, "name": "A" })).is_ok());
+        look(&mut c);
+        c.call("remove_ranges", cut(0.5).1).expect("done, now that it has looked");
+        c
+    });
+    done = count(&host);
+
+    // Words, markers and tracks are as much somebody's work as clips are.
+    let mut also = |host: &mut SpliceApp, name: &str, args: Value| {
+        call(host, name, args);
+        done += 1;
+        until(&mut [host], "the host's work", |a| count(a[0]) == done);
+        done
+    };
+    also(&mut host, "change_caption", json!({ "caption": first, "text": "First, corrected" }));
+    also(&mut host, "change_marker", json!({ "marker": marker, "name": "There" }));
+    let n = also(&mut host, "set_track", json!({ "track": "A1", "gain": 50 }));
+    let (one, two, mark) = (first.clone(), second.clone(), marker.clone());
+    let mut c = meanwhile(&mut [&mut host], move || {
+        knows(&mut c, n);
+        let caption = |id: &str| json!({ "caption": id, "text": "Old words" });
+        assert!(stopped(&c.call("change_caption", caption(&one))));
+        assert!(stopped(&c.call("change_marker", json!({ "marker": mark, "remove": true }))));
+        assert!(stopped(&c.call("set_track", json!({ "track": "A1", "gain": 20 }))));
+        assert!(c.call("change_caption", caption(&two)).is_ok(), "nobody touched that one");
+        assert!(c.call("set_track", json!({ "track": "A2", "gain": 20 })).is_ok());
+        parts(c.call("list_markers_and_captions", json!({})));
+        assert!(c.call("change_marker", json!({ "marker": mark, "remove": true })).is_ok());
+        c
+    });
+    let p = root(&host);
+    let words: Vec<_> = p.captions.as_ref().unwrap().iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(words, ["First, corrected", "Old words"]);
+
+    // What was done while the line was lost is news too.
+    wire.deaf.store(true, Ordering::Release);
+    wire.cut();
+    let was = count(&host);
+    call(&mut host, "delete_clips", json!({ "clips": [v1[1]], "ripple": false }));
+    until(&mut [&mut host], "the host's work", |a| count(a[0]) == was + 1);
+    wire.deaf.store(false, Ordering::Release);
+    let c = meanwhile(&mut [&mut host], move || {
+        let args = json!({ "ranges": [{ "from": 3.0, "to": 3.2 }], "ripple": true });
+        let late = Instant::now() + Duration::from_secs(30);
+        loop {
+            let e = c.call("remove_ranges", args.clone()).unwrap_err();
+            if !e.contains("is lost just now") {
+                assert!(e.contains("Nothing was done") && e.contains("While the connection was lost"), "{e}");
+                return c;
+            }
+            assert!(Instant::now() < late, "{e}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    drop(c);
+    meanwhile(&mut [&mut host], move || t.join().unwrap()).expect("a clean end");
+}
+
+#[test]
+fn an_agent_is_told_when_the_nest_it_works_in_is_gone() {
+    let dir = common::scratch("together-nest-gone");
+    let mut host = with_clips(&dir);
+    host.selection = clips(&host, "V1")[1..].iter().map(|c| c.as_str().into()).collect();
+    host.nest_selection("Inside").expect("a nest");
+    let nest = host.doc.project().media.iter().find(|m| m.nested_project.is_some()).unwrap().id.clone();
+    host.prefs.together.name = "Host".into();
+    together(&mut host, Do::Share);
+    let (mut c, t) = agent(&host.config_dir, "Claude");
+    let id = nest.to_string();
+    let mut c = meanwhile(&mut [&mut host], move || {
+        parts(c.call("open_sequence", json!({ "nested": id })));
+        parts(c.call("list_clips", json!({})));
+        c
+    });
+    let around: Vec<ClipId> = {
+        let p = host.doc.project();
+        p.clips.iter().filter(|c| c.media_id.as_ref() == Some(&nest)).map(|c| c.id.clone()).collect()
+    };
+    host.run(Command::Delete { ids: around, ripple: false }).expect("deleted");
+    host.run(Command::RemoveMedia(vec![nest])).expect("its item too");
+    until(&mut [&mut host], "the host's work", |a| count(a[0]) == 1);
+    let c = meanwhile(&mut [&mut host], move || {
+        knows(&mut c, 1);
+        let title = json!({ "text": "Inside only", "at": 0.5, "length": 2.0 });
+        for (name, args) in [
+            ("add_title", title.clone()),
+            ("claim_work", json!({ "what": "the inside", "from": 0.0, "to": 2.0 })),
+            ("add_title", title.clone()),
+        ] {
+            let e = c.call(name, args).unwrap_err();
+            assert!(e.contains("“Inside” that you had open is gone"), "{name}: {e}");
+        }
+        parts(c.call("list_clips", json!({})));
+        parts(c.call("add_title", title));
+        c
+    });
+    drop(c);
+    meanwhile(&mut [&mut host], move || t.join().unwrap()).expect("a clean end");
+}
+
+#[test]
+fn the_assistant_is_told_when_what_it_did_was_not_kept() {
+    let dir = common::scratch("together-chat");
+    let mut host = sharing(&dir);
+    let v1 = clips(&host, "V1");
+    let set = |i: usize, on: bool| ("set_enabled", json!({ "clips": [v1[i]], "on": on }));
+    let script = vec![
+        Says::Answer("That one.", vec![set(0, false)]),
+        Says::Answer("Done.", vec![]),
+        Says::Answer("Both.", vec![set(1, false), set(0, true)]),
+        Says::Answer("So it is.", vec![]),
+    ];
+    let service = Stand::start(Form::Claude, script);
+    talk_to(&mut host, &service, Form::Claude);
+    host.prefs.assistant.at_once = true;
+    let mut guest = joined(&dir, &mut host);
+    let delete = |g: &mut SpliceApp, id: &ClipId| {
+        g.run(Command::Delete { ids: vec![id.clone()], ripple: false }).expect("deleted");
+    };
+
+    // The user's own change is refused, which is not about what the assistant does next.
+    let other: ClipId = v1[2].as_str().into();
+    unheard(&mut guest, |g| delete(g, &other));
+    host.run(Command::SetEnabled(other.clone(), false)).expect("done here");
+    until(&mut [&mut host], "being refused", |a| said(a[0]).contains("not kept"));
+    host.tell_assistant("Switch the first one off", false).expect("sent");
+    until(&mut [&mut host, &mut guest], "the answer", |a| {
+        a[0].wait_assistant(Duration::from_millis(5));
+        !a[0].agent.busy()
+    });
+    let (text, failed) = told(&service, 0, 0);
+    assert!(!failed, "{text}");
+
+    let gone: ClipId = v1[1].as_str().into();
+    unheard(&mut guest, |g| delete(g, &gone));
+    host.tell_assistant("Switch the second off, and that one on again", false).expect("sent");
+    let off = |a: &SpliceApp, i: usize| a.doc.project().clip(&v1[i]).is_some_and(|c| c.enabled == Some(false));
+    let late = Instant::now() + Duration::from_secs(30);
+    while !off(&host, 1) {
+        assert!(Instant::now() < late, "it does nothing");
+        host.wait_assistant(Duration::from_millis(5));
+    }
+    until(&mut [&mut host, &mut guest], "the answer", |a| {
+        a[0].wait_assistant(Duration::from_millis(5));
+        !a[0].agent.busy()
+    });
+    let (text, failed) = told(&service, 2, 0);
+    assert!(failed && text.contains("not kept"), "{text}");
+    let (text, failed) = told(&service, 2, 1);
+    assert!(!failed, "{text}");
+    same(&mut [&mut host, &mut guest]);
+    assert!(!off(&guest, 0) && guest.doc.project().clip(&gone).is_none(), "{}", said(&host));
+}
+
+#[test]
+fn a_shared_project_is_found_among_the_marks_of_many_runs() {
+    let dir = common::scratch("together-marks");
+    let mut host = with_clips(&dir);
+    let folder = host.config_dir.join("together");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mark = |i: usize| folder.join(format!("live-{i:08}.lock"));
+    let old = std::time::SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+    for i in 0..300 {
+        let f = std::fs::File::create(mark(i)).unwrap();
+        if i < 200 {
+            f.set_modified(old).unwrap();
+        }
+    }
+    together(&mut host, Do::Share);
+    assert_eq!(find::here(&host.config_dir).len(), 1);
+    assert!((0..200).all(|i| !mark(i).exists()) && (200..300).all(|i| mark(i).exists()));
+}

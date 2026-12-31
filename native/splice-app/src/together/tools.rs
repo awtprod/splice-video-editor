@@ -97,7 +97,7 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "claim_work",
             kind: Kind::Place,
-            about: "Takes on a part of the work, so that other AI agents leave it alone until you release it: clips, a stretch of the open sequence, or both. Changes that other agents make to it are refused; people can still change everything. Fails if another agent has any of it. Take only what you are about to work on.",
+            about: "Takes on a part of the work, so that other AI agents leave it alone until you release it: clips, a stretch of the open sequence, or both. Changes that other agents make to these clips, or to what is in the stretch, are refused; people can still change everything. The sequence's settings, its tracks' switches and faders, captions and markers are nobody's. Fails if another agent has any of it. Take only what you are about to work on.",
             schema: object(
                 &[
                     ("what", text("What you will do there, in a few words: the others read it.")),
@@ -176,7 +176,8 @@ fn look(app: &mut SpliceApp) -> Result<Did, String> {
         v
     };
     let claim = |c: &Claim| {
-        let by = at.members.iter().find(|m| m.id == c.who).map(|m| m.name.clone()).unwrap_or_default();
+        let by = at.members.iter().find(|m| m.id == c.who).map(|m| m.name.clone());
+        let by = by.unwrap_or_else(|| "somebody whose connection was lost, and who may be back in a moment".into());
         json!({
             "claim": c.id,
             "by": by,
@@ -211,8 +212,10 @@ fn claim(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     at.claiming.push_back(tx);
     at.way.say(Ask::Claim(Claim { id: 0, who: at.me(), nests, clips, span, what }));
     let then = |app: &mut SpliceApp| {
-        let id = app.together.at.as_deref().and_then(|at| at.claimed).ok_or(NOT_IN)?;
-        let said = "It is yours until you call release_work, or leave.";
+        let at = app.together.at.as_deref_mut().ok_or(NOT_IN)?;
+        let id = at.claimed.take().ok_or(NOT_IN)?;
+        at.mine.push(id);
+        let said = "It is yours until you call release_work or leave, or nothing is heard of you for ten minutes.";
         Ok(json!({ "claim": id, "note": said }).to_string())
     };
     Ok(Did::Once(rx, Box::new(then)))
@@ -333,21 +336,56 @@ impl SpliceApp {
         }
     }
 
+    /// Gives back what was taken on for a call that nobody waited for any more: the agent does not
+    /// know that it has it.
+    pub(super) fn release_unasked(&mut self) {
+        let Some(at) = self.together.at.as_deref_mut().filter(|at| !at.is_lost() && at.claiming.is_empty()) else {
+            return;
+        };
+        if self.together.agent.is_none() || self.agent.outside.busy() {
+            return;
+        }
+        let (me, mine) = (at.seat.me, &at.mine);
+        for c in at.claims.extract_if(.., |c| c.who == me && !mine.contains(&c.id)) {
+            at.way.say(Ask::Release(Some(c.id)));
+        }
+    }
+
+    /// Something is about to be done: what was refused before is not about it.
+    pub(crate) fn begins_together(&mut self) {
+        if let Some(at) = self.together.at.as_deref_mut() {
+            at.refused = None;
+        }
+    }
+
+    /// What was done, or that it did not stay in the project that all work in.
+    pub(crate) fn kept_together(&mut self, got: Result<Seen, String>) -> Result<Seen, String> {
+        match self.together.at.as_deref_mut().and_then(|at| at.refused.take()) {
+            Some(why) => Err(format!(
+                "This was not kept, and nothing of it is in the project. {why} Read the project again before you go on."
+            )),
+            None => got,
+        }
+    }
+
     /// Why an agent's call is not done now, if so. Otherwise it is at it from here on.
     pub(crate) fn not_now_together(&mut self, job: &Job) -> Option<String> {
+        self.begins_together();
         let nests: Vec<String> = self.doc.nests.iter().map(|f| f.media.to_string()).collect();
         let at = self.together.at.as_deref_mut()?;
-        at.refused = None;
         let a = self.together.agent.as_mut()?;
         if at.is_lost() {
             return Some("The connection to the shared project is lost just now, and nothing was done. Splice is trying to get back in: call again in a few seconds.".into());
         }
-        let stale = (job.tool.kind == Kind::Change && job.tool.name != "undo")
-            .then(|| at.news.concerns(&job.args, &nests))
-            .flatten();
-        if let Some(what) = stale {
+        let tool = job.tool;
+        let looks = matches!(tool.kind, Kind::Look | Kind::Picture);
+        at.news.call(job.came, looks && tool.name != "work_together");
+        // (These are about nothing that it could have read wrongly.)
+        let always = looks || ["undo", "release_work", "save_project"].contains(&tool.name);
+        let changes = tool.kind == Kind::Change;
+        if !always && let Some(what) = at.news.concerns(tool.name, &job.args, &nests, changes) {
             return Some(format!(
-                "Nothing was done, because what this call is about has changed since your last one: {what}. Read it again (list_clips), then call this once more for how it is now."
+                "Nothing was done, because what this call is about has changed since you last looked. {what}. Read it again (list_clips, list_markers_and_captions), then call this once more for how it is now."
             ));
         }
         a.doing.clone_from(&job.says);
@@ -365,13 +403,11 @@ impl SpliceApp {
                     .and(Err(format!("{why} What this call did may not have reached the others. {JOINS_AGAIN}")));
             }
         }
+        let got = self.kept_together(got);
         let Some(at) = self.together.at.as_deref_mut() else { return got };
-        let got = match at.refused.take() {
-            Some(why) => Err(format!(
-                "This was not kept, and nothing of it is in the project. {why} Read the project again before you go on."
-            )),
-            None => got,
-        };
+        if got.is_ok() {
+            at.news.looked();
+        }
         let Some(news) = at.news.tell() else { return got };
         match got {
             Ok(s) => Ok(Seen { text: format!("{}\n\n{news}", s.text), ..s }),

@@ -317,7 +317,8 @@ impl Server {
         };
         let (tx, rx) = channel();
         let gone = Arc::new(AtomicBool::new(false));
-        (self.send)(Job { tool, args, says: String::new(), answer: tx, gone: gone.clone(), shut: self.shut.clone() });
+        let (says, came, shut) = (String::new(), std::time::Instant::now(), self.shut.clone());
+        (self.send)(Job { tool, args, says, came, answer: tx, gone: gone.clone(), shut });
         Reaction::Later(Pending { id: id.clone(), modern, answer: rx, gone })
     }
 }

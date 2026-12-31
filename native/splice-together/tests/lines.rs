@@ -23,6 +23,8 @@ fn quiet() -> Wake {
 
 struct Person {
     way: Way,
+    /// What they come back with.
+    pass: String,
     seat: Seat,
     editor: Editor,
     ended: Option<String>,
@@ -49,14 +51,18 @@ impl Person {
 
 fn host(p: &ValidProject) -> (Sharing, Person) {
     let (s, way, seat) = share(p, "Host", None, quiet()).expect("shared");
-    (s, Person { way, seat, editor: editor(p, "id-"), ended: None, lost: Vec::new() })
+    (s, Person { way, pass: String::new(), seat, editor: editor(p, "id-"), ended: None, lost: Vec::new() })
 }
 
 fn guest(to: &Invitation, name: &str, agent: bool) -> Result<Person, String> {
-    let (way, w) = join(to, name, agent, quiet())?;
+    come(to, None, name, agent)
+}
+
+fn come(to: &Invitation, pass: Option<&str>, name: &str, agent: bool) -> Result<Person, String> {
+    let (way, w) = join(to, pass, name, agent, quiet())?;
     let p = w.project.clone().open().expect("valid");
     let seat = Seat::new(w.you, p.clone());
-    Ok(Person { way, seat, editor: editor(&p, &w.ids), ended: None, lost: Vec::new() })
+    Ok(Person { way, pass: w.pass.clone(), seat, editor: editor(&p, &w.ids), ended: None, lost: Vec::new() })
 }
 
 fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -177,6 +183,23 @@ fn who_is_asked_to_leave_stays_out() {
     });
     assert!(guest(&sharing.invitation(), "Cleo", false).is_ok());
     assert!(ben.ended.is_none() && HOST == a.seat.me);
+
+    // Who stayed comes back after a lost line, though the invitation they had holds no more.
+    let (pass, was) = (ben.pass.clone(), ben.seat.me);
+    let mut ben = come(&old, Some(&pass), "Ben", false).expect("back");
+    assert!(ben.seat.me != was);
+    volume(&mut ben.editor, "c1", 0.5);
+    until("Ben works on", || {
+        ben.frame();
+        a.frame();
+        a.editor.project().clip("c1").and_then(|c| c.volume) == Some(0.5)
+    });
+    // Not with the pass of who was sent away, nor one that is made up or was used.
+    let made_up = pass.replacen(&was.to_string(), &ben.seat.me.to_string(), 1);
+    for (pass, who) in [(&ann.pass, "Ann"), (&made_up, "Eve"), (&pass, "Ben")] {
+        assert!(come(&sharing.invitation(), Some(pass), who, false).is_err(), "{who} got in");
+    }
+    assert!(come(&old, Some(&format!("{HOST}-{}", &pass[2..])), "Eve", false).is_err());
 }
 
 #[test]

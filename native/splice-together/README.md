@@ -22,12 +22,13 @@ What a change is (`Change::between` two projects), when it goes onto another pro
 
 ## The line
 
-- The host makes a key pair each time a project is shared (a bare public key, no certificate). The invitation (`splice://…`) holds the addresses, the port, the key's fingerprint and a secret. Who joins takes that key and no other, and says the secret inside the encrypted line. The secret is another one after somebody was removed.
+- The host makes a key pair each time a project is shared (a bare public key, no certificate). The invitation (`splice://…`) holds the addresses, the port, the public key and a secret. Who joins takes that key and no other, and says the secret inside the encrypted line. The secret is another one after somebody was removed.
+- Who is in gets a **pass** of their own, their number sealed with a key only the hub has. After a lost line they come back with that, not with the invitation: so a new secret keeps out who was removed and nobody else. For two minutes what they have taken on is kept, and the hub says which of their changes it has, so that none counts twice.
 - The door is open to this computer only (`127.0.0.1`) until the user lets in others.
-- Everything read is bounded: 4 kB until the secret was right, 16 who are greeted at once with 10 seconds each, 32 members, 64 MB for a message from a member, 512 MB for the project. Names and texts are cut to length and to one line.
-- A member that does not keep up (4,096 messages waiting) or is silent for 45 seconds is let go; it joins again by itself and lays what it did onto what it finds.
+- Everything read is bounded: 4 kB until the secret was right, 16 who are greeted at once with 10 seconds in all for each, 32 members, 64 MB for a message from a member, 512 MB for the project. Names and texts are cut to length and to one line.
+- A member that does not keep up (4,096 messages or 256 MB waiting), is silent for 45 seconds or asks for the whole project more than 8 times in a minute is let go. It joins again by itself and lays what it did onto what it finds.
 - Both sides have to be the same version of Splice: a project has fields that an older one would drop.
 
 ## Tests
 
-`tests/keeping_up.rs` plays random sessions of several members who edit, undo and are cut off, and compares everybody's project with the hub's. `tests/hub.rs` is about who may do what, `tests/lines.rs` about real lines: who gets in, who is kept out, a large project. In the editor, `splice-app/tests/together.rs` does the same with whole windows and with agents over MCP; `SPLICE_TOGETHER_SEEDS=500` has it play more random sessions.
+`tests/keeping_up.rs` plays random sessions of several members who edit, undo and are cut off, and compares everybody's project with the hub's. `tests/hub.rs` is about who may do what, `tests/lines.rs` about real lines: who gets in, who is kept out, a large project. In the editor, `splice-app/tests/together.rs` does the same with whole windows and with agents over MCP (`SPLICE_TOGETHER_SEEDS=500` has it play more random sessions), and `together_lost.rs` is about lines that are lost and projects that are shared no more.

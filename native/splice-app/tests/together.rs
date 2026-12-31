@@ -2,94 +2,19 @@
 
 mod common;
 
-use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use common::pipe::Client;
+use common::room::{Wire, agent, joined, meanwhile, parts, root, said, same, sharing, split, start, together, until};
 use common::stand::{clips, with_clips};
-use serde_json::{Value, json};
-use splice_app::app::{SpliceApp, Startup};
+use serde_json::json;
+use splice_app::app::SpliceApp;
 use splice_app::commands::Command;
 use splice_app::keymap::Action;
-use splice_app::mcp::alone;
-use splice_app::together::tools::{AsAgent, Want};
 use splice_app::together::{Do, find};
-use splice_model::{Time, ValidProject};
+use splice_model::Time;
 use splice_together::line::Invitation;
-
-const SOON: Duration = Duration::from_secs(30);
-
-/// Lets every window work until `done`.
-#[track_caller]
-fn until(apps: &mut [&mut SpliceApp], what: &str, mut done: impl FnMut(&mut [&mut SpliceApp]) -> bool) {
-    let late = Instant::now() + SOON;
-    while !done(apps) {
-        let said: Vec<_> = apps.iter().map(|a| a.status.as_ref().map(|s| s.text.clone())).collect();
-        assert!(Instant::now() < late, "{what} did not happen: {said:?}");
-        for app in apps.iter_mut() {
-            app.unseen_frame(&egui::Context::default(), false);
-            app.run_pending();
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-}
-
-/// The whole project as `app` has it.
-fn root(app: &SpliceApp) -> ValidProject {
-    app.doc.root_project().expect("it writes back")
-}
-
-/// Until all have the same project, with nothing under way.
-#[track_caller]
-fn same(apps: &mut [&mut SpliceApp]) {
-    let mut still = 0;
-    until(apps, "all having the same", |apps| {
-        let first = root(apps[0]);
-        let level = apps.iter().all(|a| splice_model::edit::same_project(&first, &root(a)));
-        still = if level { still + 1 } else { 0 };
-        still > 20
-    });
-}
-
-fn together(app: &mut SpliceApp, what: Do) {
-    app.run(Command::Together(what)).expect("it is done");
-}
-
-/// Another window that has joined the project `host` shares.
-fn joined(dir: &Path, host: &mut SpliceApp) -> SpliceApp {
-    let mut app = common::app(dir);
-    app.prefs.together.name = "Guest".into();
-    let all = find::here(&app.config_dir);
-    assert_eq!(all.len(), 1, "{all:?}");
-    together(&mut app, Do::Join(Box::new(all[0].invitation.clone())));
-    until(&mut [host, &mut app], "joining", |apps| apps[1].together.at.is_some());
-    app
-}
-
-fn sharing(dir: &Path) -> SpliceApp {
-    let mut app = with_clips(dir);
-    app.prefs.together.name = "Host".into();
-    together(&mut app, Do::Share);
-    app
-}
-
-fn start(app: &SpliceApp, clip: &str) -> f64 {
-    app.doc.project().clip(clip).unwrap_or_else(|| panic!("no clip {clip}")).start.as_secs_f64()
-}
-
-fn said(app: &SpliceApp) -> String {
-    app.status.as_ref().map(|s| s.text.clone()).unwrap_or_default()
-}
-
-fn split(app: &mut SpliceApp, at: f64) {
-    app.doc.editor.time = app.doc.project().frame_rate.snap(Time::from_secs_f64(at).unwrap());
-    app.selection.clear();
-    app.run(Command::Action(Action::AddEditAll)).expect("split");
-}
 
 #[test]
 fn two_windows_edit_one_project_and_each_undoes_its_own() {
@@ -266,42 +191,6 @@ fn others_work_in_and_around_a_nest_that_is_open() {
     assert!(guest.doc.project().media_by_id(&nest).is_none());
 }
 
-/// Passes on what goes between a guest and a host, until it is cut.
-struct Wire {
-    port: u16,
-    ends: Arc<Mutex<Vec<TcpStream>>>,
-}
-
-impl Wire {
-    fn to(port: u16) -> Wire {
-        let door = TcpListener::bind("127.0.0.1:0").unwrap();
-        let wire = Wire { port: door.local_addr().unwrap().port(), ends: Arc::default() };
-        let ends = wire.ends.clone();
-        std::thread::spawn(move || {
-            for one in door.incoming().flatten() {
-                let Ok(other) = TcpStream::connect(("127.0.0.1", port)) else { continue };
-                for (mut from, mut to) in [(one.try_clone().unwrap(), other.try_clone().unwrap()), (other, one)] {
-                    ends.lock().unwrap().push(from.try_clone().unwrap());
-                    std::thread::spawn(move || {
-                        let mut some = [0; 4096];
-                        while let Ok(n @ 1..) = from.read(&mut some) {
-                            if to.write_all(&some[..n]).is_err() {
-                                break;
-                            }
-                        }
-                        let _ = to.shutdown(Shutdown::Both);
-                    });
-                }
-            }
-        });
-        wire
-    }
-
-    fn cut(&self) {
-        self.ends.lock().unwrap().drain(..).for_each(|s| drop(s.shutdown(Shutdown::Both)));
-    }
-}
-
 #[test]
 fn a_lost_line_is_found_again_and_what_was_done_meanwhile_is_kept() {
     let dir = common::scratch("together-lost");
@@ -434,36 +323,6 @@ fn whatever_three_do_they_end_with_the_same_project() {
             let left = splice_model::change::Change::between(&was, &root(app));
             assert!(left.is_empty(), "seed {seed}: leaving a nest changed {left:?}\n{log:#?}");
         }
-    }
-}
-
-/// An AI agent that has joined what is shared with these settings.
-fn agent(config: &Path, name: &str) -> (Client, std::thread::JoinHandle<Result<(), String>>) {
-    let (c, input, output) = Client::new();
-    let config = config.to_path_buf();
-    let who = AsAgent::new(Want::Here, Some(name.into()));
-    let work = move || {
-        let startup = Startup { config_dir: Some(config), ..Startup::default() };
-        alone::join(startup, None, false, who, input, output)
-    };
-    (c, std::thread::spawn(work))
-}
-
-/// Has the windows run while agents work.
-fn meanwhile<T: Send + 'static>(apps: &mut [&mut SpliceApp], work: impl FnOnce() -> T + Send + 'static) -> T {
-    let t = std::thread::spawn(work);
-    until(apps, "the agents' work", |_| t.is_finished());
-    t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
-}
-
-/// What a tool answered, and what others did since.
-fn parts(got: Result<Value, String>) -> (Value, String) {
-    match got.expect("it is done") {
-        Value::String(s) => match s.split_once("\n\nSince your last call") {
-            Some((a, b)) => (serde_json::from_str(a).unwrap_or(json!(a)), b.into()),
-            None => (json!(s), String::new()),
-        },
-        v => (v, String::new()),
     }
 }
 

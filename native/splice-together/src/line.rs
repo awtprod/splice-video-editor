@@ -7,10 +7,12 @@
 
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs as _, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use ring::hmac;
 use ring::rand::{SecureRandom as _, SystemRandom};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
@@ -24,6 +26,8 @@ use rustls::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 
+use crate::words::Who;
+
 /// The most of one message: before somebody is let in, from a member, and from the hub (which
 /// sends whole projects).
 pub const FIRST: usize = 4 << 10;
@@ -31,13 +35,14 @@ pub const FROM_MEMBER: usize = 64 << 20;
 pub const FROM_HUB: usize = 512 << 20;
 
 /// How long the other side may take over greeting, and over taking what is sent.
-const PATIENCE: Duration = Duration::from_secs(10);
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 const SENDS: Duration = Duration::from_secs(30);
 /// Something is said at least this often, and a line is dead when nothing came for so long.
 const SIGN: Duration = Duration::from_secs(10);
 const DEAD: Duration = Duration::from_secs(45);
 /// The most messages that wait to be sent: a member who takes in nothing is given up.
 const WAITING: usize = 4096;
+const WAITING_BYTES: usize = 256 << 20;
 /// How much of a message is encrypted at a time.
 const PIECE: usize = 256 << 10;
 
@@ -101,6 +106,11 @@ impl Invitation {
         hex(&self.secret)
     }
 
+    /// Whether it leads only to this computer from itself.
+    pub fn is_here(&self) -> bool {
+        self.hosts == [Ipv4Addr::LOCALHOST.to_string()]
+    }
+
     /// The same for somebody on this computer.
     pub fn here(&self) -> Invitation {
         Invitation { hosts: vec![Ipv4Addr::LOCALHOST.to_string()], ..self.clone() }
@@ -141,6 +151,17 @@ pub struct Key {
     config: Arc<ServerConfig>,
     public: [u8; 32],
     secret: Mutex<[u8; 16]>,
+    /// What members' passes are made with.
+    seals: hmac::Key,
+}
+
+/// Who is let in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Entry {
+    /// Somebody with the invitation.
+    New,
+    /// Who was this member, and lost the line.
+    Back(Who),
 }
 
 impl Key {
@@ -159,16 +180,29 @@ impl Key {
             .map_err(|e| trouble(&e))?
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(Arc::new(both))));
-        Ok(Key { config: Arc::new(config), public, secret: Mutex::new(random()?) })
+        let seals = hmac::Key::new(hmac::HMAC_SHA256, &random::<32>()?);
+        Ok(Key { config: Arc::new(config), public, secret: Mutex::new(random()?), seals })
     }
 
     fn secret(&self) -> MutexGuard<'_, [u8; 16]> {
         self.secret.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether `said` is the invitation's secret.
-    pub(crate) fn lets_in(&self, said: &str) -> bool {
-        same(said, &hex(&*self.secret()))
+    /// Whom `said` lets in: it is the invitation's secret, or a member's pass.
+    pub(crate) fn lets_in(&self, said: &str) -> Option<Entry> {
+        if same(said, &hex(&*self.secret())) {
+            return Some(Entry::New);
+        }
+        let (who, seal) = said.split_once('-')?;
+        let who = who.parse().ok()?;
+        let mine = hmac::verify(&self.seals, &Who::to_be_bytes(who), &unhex(seal)?);
+        mine.is_ok().then_some(Entry::Back(who))
+    }
+
+    /// What member `who` comes back with after the line was lost, whatever the invitation is by
+    /// then. (Whether they still may is the hub's to say.)
+    pub(crate) fn pass(&self, who: Who) -> String {
+        format!("{who}-{}", hex(hmac::sign(&self.seals, &who.to_be_bytes()).as_ref()))
     }
 
     /// Another secret: who has only the old invitation is not let in any more.
@@ -313,11 +347,6 @@ impl Greeting {
         Err(if why.is_empty() { "The computer that shares the project cannot be found.".into() } else { why })
     }
 
-    /// Whether the other side is on this computer.
-    pub fn is_here(&self) -> bool {
-        self.socket.peer_addr().is_ok_and(|a| a.ip().to_canonical().is_loopback())
-    }
-
     fn send_all(&mut self) -> std::io::Result<()> {
         self.socket.set_write_timeout(Some(PATIENCE))?;
         while self.tls.wants_write() {
@@ -363,6 +392,16 @@ impl Greeting {
         while self.turn().is_ok() {}
     }
 
+    /// The first message of somebody who is not let in yet, in what is left of the time for greeting.
+    pub(crate) fn hear_first<T: DeserializeOwned>(&mut self) -> Result<T, String> {
+        loop {
+            if let Some(m) = next(&mut self.heard, FIRST)? {
+                return read(&m);
+            }
+            self.turn().map_err(|e| broken(&e))?;
+        }
+    }
+
     /// The next message, of at most `most` bytes.
     pub(crate) fn hear<T: DeserializeOwned>(&mut self, most: usize) -> Result<T, String> {
         self.until = Instant::now() + PATIENCE;
@@ -391,9 +430,10 @@ impl Greeting {
         socket.set_write_timeout(Some(SENDS))?;
         let (tx, rx) = sync_channel(WAITING);
         let (tls, writes) = (Arc::new(Mutex::new(tls)), socket.try_clone()?);
-        let own = tls.clone();
+        let (own, waiting, over) = (tls.clone(), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (left, ended) = (waiting.clone(), over.clone());
         std::thread::Builder::new().name("splice-together-out".into()).spawn(move || {
-            let _ = send_on(&own, &writes, &rx);
+            let _ = send_on(&own, &writes, &rx, &left);
             // (Which ends the other thread as well, once it has read what is still coming.)
             let _ = writes.shutdown(Shutdown::Write);
             let _ = writes.set_read_timeout(Some(PATIENCE));
@@ -401,6 +441,13 @@ impl Greeting {
         std::thread::Builder::new().name("splice-together-in".into()).spawn(move || {
             let mut buffer = vec![0u8; 64 << 10];
             loop {
+                if ended.load(Ordering::Acquire) {
+                    // (Nobody hears it. Read it is all the same for a moment: what was said last
+                    // would be lost with it.)
+                    let until = Instant::now() + PATIENCE;
+                    while Instant::now() < until && socket.read(&mut buffer).is_ok_and(|n| n > 0) {}
+                    break;
+                }
                 match next(&mut heard, most).and_then(|m| m.map(|m| read::<T>(&m)).transpose()) {
                     Ok(Some(m)) => {
                         if hears(Some(m)) {
@@ -433,7 +480,7 @@ impl Greeting {
             let _ = socket.shutdown(Shutdown::Both);
             hears(None);
         })?;
-        Ok(Line { out: tx })
+        Ok(Line { out: tx, waiting, over })
     }
 }
 
@@ -482,12 +529,20 @@ fn read<T: DeserializeOwned>(m: &[u8]) -> Result<T, String> {
 }
 
 /// Sends what comes in until nobody sends any more.
-fn send_on(tls: &Mutex<Connection>, mut socket: &TcpStream, rx: &Receiver<Arc<[u8]>>) -> std::io::Result<()> {
+fn send_on(
+    tls: &Mutex<Connection>,
+    mut socket: &TcpStream,
+    rx: &Receiver<Arc<[u8]>>,
+    waiting: &AtomicUsize,
+) -> std::io::Result<()> {
     let tls = || tls.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     loop {
         let (m, last) = match rx.recv_timeout(SIGN) {
-            Ok(m) => (m, false),
+            Ok(m) => {
+                waiting.fetch_sub(m.len(), Ordering::AcqRel);
+                (m, false)
+            }
             Err(RecvTimeoutError::Timeout) => ([0; 4].into(), false),
             Err(RecvTimeoutError::Disconnected) => (Arc::from([]), true),
         };
@@ -512,14 +567,28 @@ fn send_on(tls: &Mutex<Connection>, mut socket: &TcpStream, rx: &Receiver<Arc<[u
     }
 }
 
-/// A line's end to speak into. Dropped, the line ends once everything is sent.
+/// A line's end to speak into. Dropped, the line ends once everything is sent, and nothing is heard
+/// of the other side any more.
 pub struct Line {
     out: SyncSender<Arc<[u8]>>,
+    /// The bytes that wait to be sent.
+    waiting: Arc<AtomicUsize>,
+    over: Arc<AtomicBool>,
+}
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        self.over.store(true, Ordering::Release);
+    }
 }
 
 impl Line {
     /// Sends it. False when the line has ended, or the other side takes in nothing any more.
     pub(crate) fn send(&self, m: Arc<[u8]>) -> bool {
+        // (One message is always taken, however long.)
+        if self.waiting.fetch_add(m.len(), Ordering::AcqRel) > WAITING_BYTES {
+            return false;
+        }
         match self.out.try_send(m) {
             Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
@@ -551,4 +620,86 @@ pub fn addresses() -> Vec<String> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    /// The two ends of a line, still greeting each other.
+    fn two(key: &Key) -> (Greeting, Greeting) {
+        let door = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a door");
+        let to = key.invitation(Vec::new(), door.local_addr().expect("a port").port()).here();
+        let guest = std::thread::spawn(move || Greeting::reach(&to).expect("reached"));
+        let host = Greeting::answer(door.accept().expect("somebody").0, key).expect("a line");
+        (host, guest.join().expect("no panic"))
+    }
+
+    #[test]
+    fn who_is_not_let_in_yet_has_so_long_however_they_go_on() {
+        let (mut host, mut guest) = two(&Key::new().expect("a key"));
+        let began = Instant::now();
+        std::thread::spawn(move || {
+            // (A message of a hundred bytes that comes a byte at a time.)
+            for b in [0, 0, 0, 100].into_iter().chain([b' '; 60]) {
+                let _ = guest.tls.writer().write_all(&[b]);
+                let _ = guest.send_all();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        assert!(host.hear_first::<String>().is_err());
+        assert!(began.elapsed() < PATIENCE * 3, "it took {:?}", began.elapsed());
+    }
+
+    #[test]
+    fn nothing_is_heard_of_who_goes_on_talking_after_the_line_has_ended() {
+        let (host, mut guest) = two(&Key::new().expect("a key"));
+        let heard = Arc::new(AtomicUsize::new(0));
+        let hears = heard.clone();
+        let line = host.talk::<String>(FROM_MEMBER, move |m| {
+            hears.fetch_add(usize::from(m.is_some()), Ordering::AcqRel);
+            true
+        });
+        let line = line.expect("a line");
+        let long = "x".repeat(1 << 20);
+        guest.say(&long).expect("said");
+        let until = Instant::now() + PATIENCE * 10;
+        while heard.load(Ordering::Acquire) == 0 {
+            assert!(Instant::now() < until, "it was not heard");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(line.say(&"That was all."));
+        drop(line);
+        // What was said last arrives, and then nobody takes in anything any more.
+        assert_eq!(guest.hear::<String>(FIRST).as_deref(), Ok("That was all."));
+        let before = heard.load(Ordering::Acquire);
+        let began = Instant::now();
+        while guest.say(&long).is_ok() {
+            assert!(began.elapsed() < PATIENCE * 10, "the line is still there");
+        }
+        assert!(heard.load(Ordering::Acquire) <= before + 1, "it was listened to");
+    }
+
+    #[test]
+    fn who_takes_in_nothing_is_given_up_before_much_waits_for_them() {
+        let (host, _guest) = two(&Key::new().expect("a key"));
+        let line = host.talk::<String>(FROM_MEMBER, |_| true).expect("a line");
+        let much: Arc<[u8]> = vec![0; 64 << 20].into();
+        let sent = (0..WAITING).take_while(|_| line.send(much.clone())).count();
+        assert!((3..=6).contains(&sent), "{sent} were taken");
+    }
+
+    #[test]
+    fn a_pass_is_for_one_member_of_one_project() {
+        let (key, other) = (Key::new().expect("a key"), Key::new().expect("a key"));
+        assert_eq!(key.lets_in(&key.pass(7)), Some(Entry::Back(7)));
+        assert_eq!(key.lets_in(&key.invitation(Vec::new(), 1).secret()), Some(Entry::New));
+        for bad in
+            [other.pass(7), key.pass(7).replacen('7', "8", 1), "7-".into(), "7".into(), "-é".into(), String::new()]
+        {
+            assert_eq!(key.lets_in(&bad), None, "{bad}");
+        }
+    }
 }

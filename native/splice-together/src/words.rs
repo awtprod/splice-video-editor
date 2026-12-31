@@ -13,8 +13,9 @@ pub const FORM: u32 = 1;
 /// The longest name, note and sentence that is passed on, in characters.
 const NAME: usize = 40;
 const LINE: usize = 200;
-/// The most clips that a place or a claim names.
+/// The most clips that a place or a claim names, and the longest id in them.
 const CLIPS: usize = 500;
+const ID: usize = 200;
 
 /// A member's number, for as long as the project is shared.
 pub type Who = u32;
@@ -36,10 +37,16 @@ pub struct Place {
     pub doing: String,
 }
 
+/// The ids that somebody else names, `most` of them. (One that is longer than any is of nothing.)
+fn ids(mut all: Vec<String>, most: usize) -> Vec<String> {
+    all.truncate(most);
+    all.iter_mut().filter(|id| id.len() > ID).for_each(|id| *id = String::new());
+    all
+}
+
 impl Place {
     fn tidied(mut self) -> Place {
-        self.nests.truncate(64);
-        self.clips.truncate(CLIPS);
+        (self.nests, self.clips) = (ids(self.nests, 64), ids(self.clips, CLIPS));
         self.doing = line(&self.doing);
         self
     }
@@ -94,7 +101,7 @@ pub struct Hello {
     pub form: u32,
     /// Their Splice's version: what a project may be is not the same in every one.
     pub version: String,
-    /// The invitation's secret.
+    /// The invitation's secret, or the pass of who was in before ([`Welcome::pass`]).
     pub secret: String,
     pub name: String,
     pub agent: bool,
@@ -114,9 +121,16 @@ pub struct Welcome {
     pub claims: Vec<Claim>,
     /// What was done last, the oldest first.
     pub did: Vec<Did>,
-    /// The project's file, for members on the same computer: its media may be named from there.
+    /// The project's file: its media may be named from there.
     #[serde(default)]
     pub file: Option<String>,
+    /// The latest of this member's own changes that are in the project, by their numbers. (They
+    /// may not have heard that these count: the line was lost.)
+    #[serde(default)]
+    pub taken: Vec<u64>,
+    /// What they come back with after the line was lost.
+    #[serde(default)]
+    pub pass: String,
 }
 
 /// What a member says to the hub.
@@ -175,7 +189,7 @@ pub enum Tell {
     Save(Who),
     /// How saving went.
     Saved(Result<(), String>),
-    /// To members on the host's computer: where the project's file is now.
+    /// Where the project's file is now.
     File(Option<String>),
     /// It is over, and why. (The last thing somebody hears.)
     Over(String),
@@ -209,8 +223,7 @@ impl Ask {
             Ask::Place(p) => Ask::Place(p.tidied()),
             Ask::Change { n, change, said } => Ask::Change { n, change, said: line(&said) },
             Ask::Claim(mut c) => {
-                c.nests.truncate(64);
-                c.clips.truncate(CLIPS);
+                (c.nests, c.clips) = (ids(c.nests, 64), ids(c.clips, CLIPS));
                 c.what = line(&c.what);
                 Ask::Claim(c)
             }

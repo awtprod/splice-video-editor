@@ -13,6 +13,7 @@ use egui_kittest::kittest::Queryable as _;
 use serde_json::json;
 use splice_app::app::{SpliceApp, Startup};
 use splice_app::commands::Command;
+use splice_app::dialogs::{Dialog, Then};
 use splice_app::mcp::alone;
 use splice_app::together::tools::{AsAgent, Want};
 use splice_app::together::{Do, find};
@@ -128,6 +129,66 @@ fn a_project_is_shared_with_a_click_and_everybody_is_seen() {
     drop(agent);
     work.join().unwrap().expect("a clean end");
     eprintln!("pictures in {}", screens().display());
+}
+
+/// A window that shares a saved project of three clips, and somebody else in it.
+fn shared(name: &str) -> Option<(Harness<'static, SpliceApp>, SpliceApp)> {
+    let dir = common::scratch(name);
+    let (mut app, rs) = gpu_app(&dir)?;
+    let mut maker = with_clips(&dir);
+    maker.doc.save(Some(&dir.join("film.splice"))).expect("saved");
+    app.run(Command::Open(dir.join("film.splice"))).expect("opened");
+    app.run(Command::Together(Do::Share)).expect("shared");
+    let mut h = harness(app, Some(rs), [1280.0, 800.0]);
+    let mut guest = common::app(&dir);
+    let to = find::here(&h.state().config_dir)[0].invitation.clone();
+    guest.run(Command::Together(Do::Join(Box::new(to)))).expect("asked");
+    both(&mut h, &mut guest, "joining", |a, g| members(a) == 2 && g.together.at.is_some());
+    Some((h, guest))
+}
+
+fn delete_the_first(app: &mut SpliceApp) {
+    let clip = clips(app, "V1")[0].as_str().into();
+    app.run(Command::Delete { ids: vec![clip], ripple: false }).expect("deleted");
+}
+
+/// What others do while a dialog asks what comes next is asked about too.
+#[test]
+fn a_new_project_waits_for_what_others_have_done_meanwhile() {
+    let Some((mut h, mut guest)) = shared("together-new") else { return };
+    h.state_mut().ask_new_project();
+    h.step();
+    delete_the_first(&mut guest);
+    both(&mut h, &mut guest, "the other's work", |a, _| a.doc.dirty());
+    click(&mut h, "Create");
+    assert!(matches!(h.state().dialog, Some(Dialog::Unsaved(_))), "it is not gone without a question");
+    assert_eq!(clips(h.state(), "V1").len(), 2);
+    h.step();
+    click(&mut h, "Don't save");
+    step_until(&mut h, "the new one", |a| a.doc.project().clips.is_empty());
+    assert!(h.state().together.at.is_none());
+    both(&mut h, &mut guest, "being told", |_, g| g.together.at.is_none());
+    assert_eq!(clips(&guest, "V1").len(), 2);
+}
+
+/// The window is closed while the pointer is held down, so that nothing has come in for a moment.
+#[test]
+fn a_window_that_is_closed_asks_about_what_others_did_last() {
+    let Some((mut h, mut guest)) = shared("together-close") else { return };
+    let pos = egui::pos2(640.0, 790.0);
+    let button = egui::PointerButton::Primary;
+    let pointer = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+    h.input_mut().events.extend([egui::Event::PointerMoved(pos), pointer(true)]);
+    h.step();
+    let did = |a: &SpliceApp| a.together.at.as_ref().map_or(0, |at| at.did.len());
+    delete_the_first(&mut guest);
+    both(&mut h, &mut guest, "the word that it counts", |_, g| did(g) == 1);
+    assert!(did(h.state()) == 0 && !h.state().doc.dirty());
+    h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+    h.step();
+    assert!(matches!(h.state().dialog, Some(Dialog::Unsaved(Then::Quit))), "it is not gone without a question");
+    assert!(!h.state().allow_close && h.state().together.at.is_none());
+    assert_eq!(clips(h.state(), "V1").len(), 2);
 }
 
 #[test]

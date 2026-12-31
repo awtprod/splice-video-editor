@@ -40,7 +40,7 @@ impl Room {
         };
         let mut people = vec![person(HOST, "id-")];
         for i in 0..others {
-            let (who, say) = hub.come(&format!("Guest {i}"), false, true, now).expect("let in");
+            let (who, say) = hub.come(&format!("Guest {i}"), false, now).expect("let in");
             let Some((To::One(_), Tell::Welcome(w))) = say.first() else { panic!("no welcome") };
             people.push(person(who, &w.ids));
         }
@@ -77,7 +77,7 @@ impl Room {
         let Some(tell) = p.to.pop_front().map(sent) else { return false };
         let root = p.editor.project().clone();
         let moved = match &tell {
-            Tell::Welcome(w) => p.seat.again(w.you, w.project.clone(), &root).expect("a project"),
+            Tell::Welcome(w) => p.seat.again(w, &root).expect("a project"),
             t => match p.seat.take(t, &root) {
                 Ok(m) => m,
                 Err(_) => {
@@ -100,6 +100,23 @@ impl Room {
         let some = ask.is_some();
         p.from.extend(ask);
         some
+    }
+
+    /// The line to somebody is cut, whatever was on it, and they come back. (The hub may not have
+    /// noticed the one when it hears of the other.)
+    fn cut(&mut self, i: usize, noticed: bool) {
+        let p = &mut self.people[i];
+        (p.to, p.from) = Default::default();
+        let (was, now) = (p.seat.me, Instant::now());
+        if noticed {
+            let say = self.hub.lose(was, now);
+            self.deliver(say);
+            self.people[i].to.clear();
+        }
+        let (me, say) = self.hub.come_back(was, now).expect("back");
+        self.people[i].seat.me = me;
+        self.deliver(say);
+        self.hears(i);
     }
 
     fn settle(&mut self) {
@@ -142,13 +159,17 @@ fn sent<T: serde::Serialize + serde::de::DeserializeOwned>(message: T) -> T {
 fn whatever_they_do_all_end_with_the_same() {
     let runs = std::env::var("SPLICE_TOGETHER_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
     let first: u64 = std::env::var("SPLICE_TOGETHER_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-    let (mut told, mut changes, mut nests, mut luts) = (0, 0, 0, 0);
+    let (mut told, mut changes, mut nests, mut luts, mut cuts) = (0, 0, 0, 0, 0);
     for seed in first..first + runs {
         let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let mut room = Room::new(&film_and_camera(12), 1 + dice.below(3));
         let n = room.people.len();
         for _ in 0..150 {
             let i = dice.below(n);
+            if i > 0 && dice.below(30) == 0 {
+                room.cut(i, dice.below(2) == 0);
+                cuts += 1;
+            }
             match dice.below(5) {
                 0 => anything(&mut room.people[i].editor, &mut dice),
                 1 => {
@@ -183,8 +204,10 @@ fn whatever_they_do_all_end_with_the_same() {
         }
         room.all_alike();
     }
-    println!("{runs} runs: {told} times something was in the way, {changes} undone, {nests} nests, {luts} LUTs");
-    assert!(told > 10 && changes > 200 && nests > 10 && luts > 10, "{told} {changes} {nests} {luts}");
+    println!(
+        "{runs} runs: {told} times something was in the way, {changes} undone, {nests} nests, {luts} LUTs, {cuts} cuts"
+    );
+    assert!(told > 10 && changes > 200 && nests > 10 && luts > 10 && cuts > 100, "{told} {changes} {nests} {luts}");
 }
 
 /// The first two of a room of three.
@@ -288,6 +311,31 @@ fn more_steps_than_can_be_on_their_way_all_arrive() {
     r.all_alike();
     assert_eq!(r.hub.state().clip("c3").and_then(|c| c.volume), Some(0.1));
     assert!(r.people[1].told.is_empty() && r.hub.state().clips.len() == 7);
+}
+
+/// What somebody made had reached the hub, but not the word of it, when their line was cut.
+#[test]
+fn what_others_removed_since_does_not_come_back_with_who_was_cut_off() {
+    for noticed in [true, false] {
+        let mut r = two();
+        r.settle();
+        assert!(title(&mut r.people[1].editor, 200));
+        r.sends(1);
+        assert!(volume(&mut r.people[1].editor, "c1", 0.5));
+        r.sends(1);
+        r.hub_hears(1);
+        while r.hears(0) {}
+        let made = r.hub.state().clips.iter().find(|c| c.title.is_some()).expect("it counts").id.to_string();
+        assert!(delete(&mut r.people[0].editor, &made, false));
+        r.sends(0);
+        r.hub_hears(0);
+        r.cut(1, noticed);
+        r.settle();
+        r.all_alike();
+        assert!(r.hub.state().clip(&made).is_none(), "it was removed");
+        assert_eq!(r.hub.state().clip("c1").and_then(|c| c.volume), Some(0.5), "this had not arrived");
+        assert!(r.people[1].told.is_empty(), "{:?}", r.people[1].told);
+    }
 }
 
 #[test]

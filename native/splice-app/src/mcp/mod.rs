@@ -57,6 +57,8 @@ pub struct Job {
     pub args: Value,
     /// What the user is told of it, once it is done.
     pub says: String,
+    /// When it was sent.
+    pub came: Instant,
     pub answer: Sender<Value>,
     /// Nobody waits for it any more.
     pub gone: Arc<AtomicBool>,

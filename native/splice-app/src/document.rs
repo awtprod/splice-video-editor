@@ -7,7 +7,7 @@
 //! `docs/native/architecture.md`: once each source has been probed, a source with no matrix tag
 //! and no `colorMatrix` (or one tagged SMPTE 240M or FCC) gets `colorMatrix: bt601`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -85,6 +85,9 @@ pub struct Document {
     /// It is somebody else's, who shares it ([`crate::together`]) and keeps it: nothing in it is
     /// unsaved here.
     shared: bool,
+    /// Where it is a copy of what somebody else shares: the names of files that saving it has
+    /// changed, each with what it is there.
+    shared_names: Option<HashMap<String, String>>,
     /// The whole project with every open nest written back, for the levels it was made from.
     root_cache: std::cell::RefCell<Option<RootCache>>,
 }
@@ -168,6 +171,7 @@ impl Document {
             foreign: None,
             nests: Vec::new(),
             shared: false,
+            shared_names: None,
             root_cache: Default::default(),
         }
     }
@@ -215,7 +219,7 @@ impl Document {
     /// named from there, and a copy never goes over it.
     pub(crate) fn joined(project: ValidProject, file: Option<PathBuf>) -> Document {
         let mut d = Document::from_project(project, None, Origin::New, Vec::new());
-        (d.source_path, d.shared) = (file, true);
+        (d.source_path, d.shared, d.shared_names) = (file, true, Some(HashMap::new()));
         d
     }
 
@@ -224,11 +228,28 @@ impl Document {
         self.shared
     }
 
-    /// It is shared (again), or a copy of the user's own from now on, which is saved nowhere.
-    pub(crate) fn set_shared(&mut self, on: bool) {
-        self.shared = on;
-        if !on {
-            self.saved = blank();
+    /// It is a copy of the user's own from now on, which is saved nowhere.
+    pub(crate) fn no_longer_shared(&mut self) {
+        (self.shared, self.saved) = (false, blank());
+    }
+
+    /// It is shared again. If it was saved meanwhile, that is another file from now on: the names it
+    /// has there are nobody's here.
+    pub(crate) fn shared_again(&mut self) {
+        let names = self.shared_names.replace(HashMap::new()).unwrap_or_default();
+        if !names.is_empty() {
+            self.rename_files(&|v| names.get(v).cloned());
+        }
+        (self.path, self.disk, self.origin, self.shared) = (None, None, Origin::New, true);
+        self.autosave_key = autosave_key(None);
+    }
+
+    /// The files by other names in every state of every open sequence ([`Editor::rename_files`]).
+    fn rename_files(&mut self, name: &dyn Fn(&str) -> Option<String>) {
+        self.editor.rename_files(name);
+        for f in &mut self.nests {
+            f.parent.rename_files(name);
+            f.entered = renamed_files(&f.entered, name).unwrap_or(f.entered.clone());
         }
     }
 
@@ -415,16 +436,26 @@ impl Document {
         }
         self.saved_generation = generation;
         self.saving.take_if(|s| s.0 <= generation);
+        if self.shared {
+            // (The line came back while a copy was written: that is a file of its own.)
+            return;
+        }
         self.disk = Some(disk);
         // Now that the copy in the new folder exists, the open document takes its folder and
         // the media paths that resolve from it: in every state that undo and redo bring back, and
         // in the sequences around an open nest. Not an undo step: it is part of the save.
         if let Some(name) = path.parent().and_then(|dir| self.names_from(dir)) {
-            self.editor.rename_files(&name);
-            for f in &mut self.nests {
-                f.parent.rename_files(&name);
-                f.entered = renamed_files(&f.entered, &name).unwrap_or(f.entered.clone());
-            }
+            let names = self.shared_names.take().map(std::cell::RefCell::new);
+            self.rename_files(&|v| {
+                let new = name(v)?;
+                if let Some(names) = &names {
+                    let mut names = names.borrow_mut();
+                    let there = names.get(v).cloned().unwrap_or_else(|| v.into());
+                    names.insert(new.clone(), there);
+                }
+                Some(new)
+            });
+            self.shared_names = names.map(std::cell::RefCell::into_inner);
         }
         self.autosave_key = autosave_key(Some(path));
         // The recovered work is saved: the writer removed the other run's recovery files.
@@ -1071,7 +1102,7 @@ pub(crate) fn hold_open(dir: &Path, path: &Path) -> (Option<std::fs::File>, bool
 
 /// Removes the lock files of runs that are over. (Only day-old ones: a copy that starts this moment
 /// may have made its file and not hold it yet.)
-fn sweep_locks(dir: &Path) {
+pub(crate) fn sweep_locks(dir: &Path) {
     let day = std::time::Duration::from_secs(24 * 3600);
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();

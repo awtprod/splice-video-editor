@@ -33,7 +33,7 @@ splice-app: transitions slow_shaders raw_proxies system_clipboard queue assistan
 splice-app: key_repeat keymap_file keys_off_clip multicam_listening relink_nests timeline_cancel timeline_group_move timeline_range_export timeline_slip_reverse subclips
 
 [app-4]
-splice-app: subject maps depth separate models sound_fx camera upright together together_ui
+splice-app: subject maps depth separate models sound_fx camera upright together together_lost together_ui
 
 [app-5]
 splice-app: tracking following mcp denoise assistant_care playback

@@ -1007,6 +1007,9 @@ impl SpliceApp {
         if self.agent.called_off.take().is_some_and(|c| c == then) {
             return;
         }
+        if !self.together_lets_go(&then) {
+            return self.leave_for(then);
+        }
         match then {
             Then::Quit => {
                 if !self.queue_holds_quit() {
@@ -1051,8 +1054,10 @@ impl SpliceApp {
                 // The unsaved-changes prompt was answered before this browser opened.
                 if crate::interchange::OpenAs::for_path(&p) == crate::interchange::OpenAs::Foreign {
                     self.open_settled = Some(p.clone());
+                    self.pending.push(Command::Open(p));
+                } else {
+                    self.chosen_for(Then::Open(p));
                 }
-                self.pending.push(Command::Open(p));
             }
             Purpose::SaveAs => {
                 let name = b.name.trim();
@@ -1485,7 +1490,7 @@ impl SpliceApp {
                         if ui.button("Create").clicked() {
                             let (_, n, d) = RATES[rate];
                             if let Some(r) = FrameRate::new(n, d) {
-                                self.pending.push(Command::NewProject { name: name.clone(), width, height, rate: r });
+                                self.chosen_for(Then::New { name: name.clone(), width, height, rate: r });
                             }
                             keep = false;
                         }

@@ -1147,7 +1147,9 @@ impl SpliceApp {
         if let Err(e) = self.doc.root_project() {
             return Err(format!("{e} {}", self.recovery_note()));
         }
-        if then.is_some() {
+        if let Some(then) = &then {
+            // (What others do while it is written would be lost with what is left.)
+            self.together_lets_go(then);
             self.doc.editor.edit_block = Some("Saving before continuing…".into());
             self.start_autosave();
             self.dialog = Some(Dialog::Saving(target.clone()));
@@ -1861,7 +1863,7 @@ impl SpliceApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.typing.after.push(Command::Quit);
                 ctx.request_repaint();
-            } else if self.doc.dirty() || self.voice.recording() {
+            } else if self.doc.dirty() || self.voice.recording() || self.shares() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.request_quit();
             } else if self.queue_holds_quit() {

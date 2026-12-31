@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use serde::{Deserialize, Serialize};
 use splice_together::line::Invitation;
 
-use crate::document::{hold_live, is_live, session_id, session_tag};
+use crate::document::{hold_live, is_live, session_id, session_tag, sweep_locks};
 
 /// The most files looked at, and the largest.
 const MOST: usize = 64;
@@ -56,6 +56,8 @@ impl Posted {
     pub fn new(config: &Path, name: String, file: Option<PathBuf>, agents: bool) -> Posted {
         static MADE: AtomicU32 = AtomicU32::new(0);
         let n = MADE.fetch_add(1, Ordering::Relaxed);
+        // (Each run that shares something leaves the mark that it was alive.)
+        sweep_locks(&folder(config));
         Posted { at: folder(config).join(format!("{}-{n}.json", session_tag())), name, file, agents }
     }
 
@@ -83,8 +85,9 @@ impl Posted {
 pub fn here(config: &Path) -> Vec<Found> {
     let dir = folder(config);
     let mut all = Vec::new();
-    for f in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).take(MOST * 2) {
-        if f.extension().is_none_or(|e| e != "json") || std::fs::metadata(&f).map_or(true, |m| m.len() > LARGEST) {
+    let files = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path());
+    for f in files.filter(|f| f.extension().is_some_and(|e| e == "json")).take(MOST * 2) {
+        if std::fs::metadata(&f).map_or(true, |m| m.len() > LARGEST) {
             continue;
         }
         let Some(note) = std::fs::read(&f).ok().and_then(|t| serde_json::from_slice::<Note>(&t).ok()) else { continue };

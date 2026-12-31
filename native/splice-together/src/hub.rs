@@ -15,8 +15,14 @@ pub const MEMBERS: usize = 32;
 const CLAIMS: usize = 20;
 /// How much of what was done is told to who joins later.
 const TOLD: usize = 60;
-/// A claim ends when nothing has been heard of who has it for this long.
+/// A claim ends when nothing has been heard of who has it for this long; or of who has lost the
+/// line, for this one: they come back soon or not at all.
 const CLAIM_ENDS: Duration = Duration::from_secs(600);
+const COMES_BACK: Duration = Duration::from_secs(120);
+/// How many of a member's changes are remembered: more are not on their way at once.
+const REMEMBERED: usize = crate::seat::ON_THEIR_WAY;
+/// How often somebody may ask for the whole project again, and in what time.
+const AGAIN: (usize, Duration) = (8, Duration::from_secs(60));
 
 /// Who is to hear something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,8 +42,16 @@ struct Seated {
     member: Member,
     /// When something was last heard of them.
     heard: Instant,
-    /// They are on this computer.
-    here: bool,
+    /// The numbers of their latest changes that count.
+    taken: VecDeque<u64>,
+    /// When they have asked for the whole project.
+    again: VecDeque<Instant>,
+}
+
+impl Seated {
+    fn new(member: Member, now: Instant) -> Seated {
+        Seated { member, heard: now, taken: VecDeque::new(), again: VecDeque::new() }
+    }
 }
 
 pub struct Hub {
@@ -46,6 +60,8 @@ pub struct Hub {
     /// What ids made in this session begin with, before the member's number.
     tag: String,
     members: Vec<Seated>,
+    /// Who has lost the line and may come back.
+    lost: Vec<Seated>,
     next: Who,
     did: VecDeque<Did>,
     claims: Vec<Claim>,
@@ -63,7 +79,8 @@ impl Hub {
             state,
             revision: 0,
             tag: tag.into(),
-            members: vec![Seated { member: host, heard: now, here: true }],
+            members: vec![Seated::new(host, now)],
+            lost: Vec::new(),
             next: HOST + 1,
             did: VecDeque::new(),
             claims: Vec::new(),
@@ -97,8 +114,26 @@ impl Hub {
         std::iter::once(name.clone()).chain(numbered).find(|n| !taken(n)).unwrap_or(name)
     }
 
-    /// Lets somebody in. `here`: they are on this computer.
-    pub fn come(&mut self, name: &str, agent: bool, here: bool, now: Instant) -> Result<(Who, Say), String> {
+    /// Lets somebody in.
+    pub fn come(&mut self, name: &str, agent: bool, now: Instant) -> Result<(Who, Say), String> {
+        let member = Member { id: self.next, name: name.into(), agent, place: Place::default() };
+        self.seat(Seated::new(member, now), now)
+    }
+
+    /// Lets back in who was member `was` until the line was lost. (That may not be known here yet.)
+    /// They have another number from then on, and what they have taken on is still theirs.
+    pub fn come_back(&mut self, was: Who, now: Instant) -> Result<(Who, Say), String> {
+        self.forget_lost(now);
+        let of = |all: &[Seated]| all.iter().position(|s| s.member.id == was && was != HOST);
+        let (seated, lost) = (of(&self.members), of(&self.lost));
+        let from = if seated.is_some() { &mut self.members } else { &mut self.lost };
+        let i = seated.or(lost).ok_or("You are not a member of this project any more: ask for an invitation.")?;
+        let s = from.remove(i);
+        self.seat(s, now)
+    }
+
+    fn seat(&mut self, mut s: Seated, now: Instant) -> Result<(Who, Say), String> {
+        let agent = s.member.agent;
         if agent && !self.agents {
             return Err("AI agents are not let into this project. The person who shares it can allow it in Splice: \
                         Window, Work together."
@@ -107,16 +142,21 @@ impl Hub {
         if self.members.len() >= MEMBERS {
             return Err(format!("There are {MEMBERS} in this project already: no more can join."));
         }
-        let id = self.next;
+        let (was, id) = (s.member.id, self.next);
         self.next += 1;
-        let member = Member { id, name: self.free_name(name, id), agent, place: Place::default() };
-        self.members.push(Seated { member, heard: now, here });
+        (s.member.id, s.member.name, s.heard) = (id, self.free_name(&s.member.name, id), now);
+        self.members.push(s);
+        self.claims.iter_mut().filter(|c| c.who == was).for_each(|c| c.who = id);
         let hello = Tell::Welcome(self.welcome(id));
-        Ok((id, vec![(To::One(id), hello), (To::Others(id), self.everybody())]))
+        let mut say = vec![(To::One(id), hello), (To::Others(id), self.everybody())];
+        if self.claims.iter().any(|c| c.who == id) {
+            say.push((To::Others(id), Tell::Claims(self.claims.clone())));
+        }
+        Ok((id, say))
     }
 
     fn welcome(&self, who: Who) -> Box<Welcome> {
-        let here = self.members.iter().any(|s| s.member.id == who && s.here);
+        let taken = self.members.iter().find(|s| s.member.id == who).map(|s| s.taken.iter().copied().collect());
         Box::new(Welcome {
             you: who,
             ids: if who == HOST { "id-".into() } else { format!("{}-{who}-", self.tag) },
@@ -125,15 +165,37 @@ impl Hub {
             members: self.members().cloned().collect(),
             claims: self.claims.clone(),
             did: self.did.iter().cloned().collect(),
-            file: self.file.clone().filter(|_| here),
+            file: self.file.clone(),
+            taken: taken.unwrap_or_default(),
+            pass: String::new(),
         })
     }
 
-    /// Somebody is gone, by themselves or not.
+    /// The line to somebody is lost. For a while they can come back, and what they have taken on
+    /// is still theirs.
+    pub fn lose(&mut self, who: Who, now: Instant) -> Say {
+        let Some(i) = self.members.iter().position(|s| s.member.id == who) else { return Vec::new() };
+        let mut s = self.members.remove(i);
+        s.heard = now;
+        if self.lost.len() >= MEMBERS {
+            self.lost.remove(0);
+        }
+        self.lost.push(s);
+        vec![(To::All, self.everybody())]
+    }
+
+    /// Who does not come back after all is gone.
+    fn forget_lost(&mut self, now: Instant) {
+        self.lost.retain(|s| now.duration_since(s.heard) <= COMES_BACK);
+    }
+
+    /// Somebody is gone, by themselves or not, and does not come back with their pass.
     pub fn leave(&mut self, who: Who) -> Say {
-        let there = self.members.len();
-        self.members.retain(|s| s.member.id != who);
-        if self.members.len() == there {
+        let mut gone = false;
+        for all in [&mut self.members, &mut self.lost] {
+            gone |= all.extract_if(.., |s| s.member.id == who).count() > 0;
+        }
+        if !gone {
             return Vec::new();
         }
         let mut say = self.release(|c| c.who == who);
@@ -152,9 +214,10 @@ impl Hub {
     pub fn take(&mut self, who: Who, ask: Ask, now: Instant) -> Say {
         let Some(seated) = self.members.iter_mut().find(|s| s.member.id == who) else { return Vec::new() };
         seated.heard = now;
-        let quiet = |w: Who| self.members.iter().any(|s| s.member.id == w && now.duration_since(s.heard) > CLAIM_ENDS);
-        let quiet: Vec<Who> = self.claims.iter().map(|c| c.who).filter(|w| quiet(*w)).collect();
-        let mut say = self.release(|c| quiet.contains(&c.who));
+        self.forget_lost(now);
+        let heard = self.members.iter().filter(|s| now.duration_since(s.heard) <= CLAIM_ENDS);
+        let there: Vec<Who> = heard.chain(&self.lost).map(|s| s.member.id).collect();
+        let mut say = self.release(|c| !there.contains(&c.who));
         say.extend(match ask.tidied() {
             Ask::Change { n, change, said } => self.change(who, n, change, said),
             Ask::Place(place) => {
@@ -163,7 +226,22 @@ impl Hub {
                 }
                 vec![(To::Others(who), Tell::Place(who, place))]
             }
-            Ask::Again => vec![(To::One(who), Tell::Welcome(self.welcome(who)))],
+            Ask::Again => {
+                let asked = self.members.iter_mut().find(|s| s.member.id == who).map(|s| &mut s.again);
+                let often = asked.is_some_and(|all| {
+                    all.retain(|t| now.duration_since(*t) < AGAIN.1);
+                    all.push_back(now);
+                    all.len() > AGAIN.0
+                });
+                if often {
+                    // (Each time is the whole project: that would be all the hub does.)
+                    let mut say = vec![(To::Last(who), Tell::Over("The shared project cannot be followed.".into()))];
+                    say.extend(self.leave(who));
+                    say
+                } else {
+                    vec![(To::One(who), Tell::Welcome(self.welcome(who)))]
+                }
+            }
             Ask::Save => vec![(To::One(HOST), Tell::Save(who))],
             Ask::Claim(c) => self.claim(who, c),
             Ask::Release(which) => self.release(|c| c.who == who && which.is_none_or(|id| id == c.id)),
@@ -178,11 +256,11 @@ impl Hub {
             // What only the host says.
             Ask::Saved(how) if who == HOST => vec![(To::All, Tell::Saved(how))],
             Ask::File(file) if who == HOST => {
-                self.file = file;
-                let here = self.members.iter().filter(|s| s.here && s.member.id != HOST);
-                here.map(|s| (To::One(s.member.id), Tell::File(self.file.clone()))).collect()
+                self.file.clone_from(&file);
+                vec![(To::Others(HOST), Tell::File(file))]
             }
-            Ask::Remove(other) if who == HOST && other != HOST && self.member(other).is_some() => {
+            // (Also who has just lost the line.)
+            Ask::Remove(other) if who == HOST && other != HOST => {
                 let mut say = vec![(To::Last(other), Tell::Removed)];
                 say.extend(self.leave(other));
                 say
@@ -205,6 +283,12 @@ impl Hub {
         let what = if said.is_empty() { words::told(&change, &self.state, &next) } else { said };
         self.state = next;
         self.revision += 1;
+        if let Some(s) = self.members.iter_mut().find(|s| s.member.id == who) {
+            s.taken.push_back(n);
+            if s.taken.len() > REMEMBERED {
+                s.taken.pop_front();
+            }
+        }
         let did = Did { who, name, agent, what };
         self.did.push_back(did.clone());
         if self.did.len() > TOLD {
@@ -225,6 +309,21 @@ impl Hub {
         if others.is_empty() {
             return None;
         }
+        let whose = |c: &Claim| {
+            let mut all = self.members.iter().chain(&self.lost).map(|s| &s.member);
+            all.find(|m| m.id == c.who).map_or("somebody", |m| &m.name)
+        };
+        let not_yours = |thing: String, c: &Claim| {
+            format!(
+                "Nothing was done. {thing} belongs to work that {} has taken on: {}. Work elsewhere, or \
+                 try again when they have released it (work_together says what is taken).",
+                whose(c),
+                c.what
+            )
+        };
+        if let Some(c) = others.iter().find(|c| self.ends_claimed_nest(change, &c.nests)) {
+            return Some(not_yours("A nested sequence in it".into(), c));
+        }
         let mut found = None;
         change.each(&mut |nests, thing, does| {
             let Thing::Clip(id) = thing else { return };
@@ -243,13 +342,34 @@ impl Hub {
             }
         });
         let (claim, id, made) = found?;
-        let whose = self.member(claim.who).map_or("somebody", |m| &m.name);
-        let thing = if made { "The place of a new clip".into() } else { format!("Clip {id}") };
-        Some(format!(
-            "Nothing was done. {thing} belongs to work that {whose} has taken on: {}. Work elsewhere, or \
-             try again when they have released it (work_together says what is taken).",
-            claim.what
-        ))
+        Some(not_yours(if made { "The place of a new clip".into() } else { format!("Clip {id}") }, claim))
+    }
+
+    /// Whether `change` takes away the sequence inside `nests`, or a clip that shows it.
+    fn ends_claimed_nest(&self, change: &Change, nests: &[String]) -> bool {
+        let mut ends = false;
+        for (depth, nest) in nests.iter().enumerate() {
+            let around = &nests[..depth];
+            change.each(&mut |at, thing, does| {
+                if !around.iter().map(String::as_str).eq(at.iter().copied()) {
+                    return;
+                }
+                let shows = |id: &str| {
+                    let clip = words::inside(&self.state, around).and_then(|p| p.clips.find(id));
+                    clip.and_then(|c| c.media_id.as_ref()).is_some_and(|m| *m == **nest)
+                };
+                ends |= match thing {
+                    Thing::Media(id) if id == nest => match &does {
+                        Does::Changed(fields) => fields.contains(&"nestedProject"),
+                        does => *does == Does::Gone,
+                    },
+                    Thing::Media(_) => false,
+                    Thing::Clip(id) => does == Does::Gone && shows(id),
+                    Thing::Field(_) => false,
+                };
+            });
+        }
+        ends
     }
 
     fn claim(&mut self, who: Who, mut c: Claim) -> Say {
@@ -290,8 +410,9 @@ impl Hub {
         self.next_claim += 1;
         let id = c.id;
         self.claims.push(c);
-        let mut say = answer(Ok(id));
-        say.push((To::All, Tell::Claims(self.claims.clone())));
+        // (The list first: with the answer they know that it is in there.)
+        let mut say = vec![(To::All, Tell::Claims(self.claims.clone()))];
+        say.extend(answer(Ok(id)));
         say
     }
 }

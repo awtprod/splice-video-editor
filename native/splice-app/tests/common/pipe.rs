@@ -59,6 +59,23 @@ impl Client {
         writeln!(self.to, "{m}").unwrap();
     }
 
+    /// Several tools at once, before the first answer; what they said.
+    pub fn call_all(&mut self, calls: &[(&str, Value)]) -> Vec<Result<Value, String>> {
+        let first = self.n + 1;
+        let mut all = String::new();
+        for (name, args) in calls {
+            self.n += 1;
+            let params = json!({ "name": name, "arguments": args });
+            all +=
+                &format!("{}\n", json!({ "jsonrpc": "2.0", "id": self.n, "method": "tools/call", "params": params }));
+        }
+        self.to.write_all(all.as_bytes()).unwrap();
+        let mut got: Vec<Value> = calls.iter().map(|_| self.hear()).collect();
+        got.sort_by_key(|v| v["id"].as_u64());
+        assert_eq!(got[0]["id"], first);
+        got.iter().map(|v| told(&v["result"])).collect()
+    }
+
     pub fn hear(&mut self) -> Value {
         let mut line = String::new();
         std::io::BufRead::read_line(&mut self.from, &mut line).expect("a line");

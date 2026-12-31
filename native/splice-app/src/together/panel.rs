@@ -254,7 +254,13 @@ impl SpliceApp {
         if ui.checkbox(&mut others, "People on other computers may join").on_hover_text(about).changed() {
             asked.push(Do::Others(others));
         }
-        let invitation = at.invitation().map(|i| i.to_string()).unwrap_or_default();
+        let invitation = at.invitation();
+        if others && invitation.as_ref().is_some_and(|i| i.is_here()) {
+            let why =
+                "This computer is in no network just now, so nobody can reach it. Copy the invitation once it is.";
+            ui.add(Label::new(RichText::new(why).color(theme::WARN)).wrap());
+        }
+        let invitation = invitation.map(|i| i.to_string()).unwrap_or_default();
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             let about = if others {

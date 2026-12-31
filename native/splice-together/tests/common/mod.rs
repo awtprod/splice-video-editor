@@ -138,7 +138,7 @@ fn grade(e: &mut Editor, clip: &str, which: usize) -> bool {
     .unwrap_or(false)
 }
 
-fn nested(e: &mut Editor, clip: &str) -> bool {
+pub fn nested(e: &mut Editor, clip: &str) -> bool {
     let (mut taken, clips) = (Default::default(), [ClipId::from(clip)]);
     nest::all_ids(e.project(), &mut taken);
     e.apply(|p, ctx, ids| nest::nest_selection(p, &clips, true, "Nest", 0, &taken, ids, &mut None, ctx))

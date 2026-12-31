@@ -25,7 +25,7 @@ use splice_model::change::{Change, Clash};
 use splice_model::edit::Ids;
 use splice_together::line::Invitation;
 use splice_together::seat::{Astray, Moved, Seat};
-use splice_together::session::{Sharing, Way, join, share};
+use splice_together::session::{Ended, Sharing, Way, join, share};
 use splice_together::words::{Ask, Claim, Did, HOST, Member, Place, Tell, Welcome, Who};
 
 use crate::app::SpliceApp;
@@ -40,7 +40,7 @@ const TRIES: Duration = Duration::from_secs(60);
 const AGAIN: Duration = Duration::from_secs(2);
 /// The longest one frame takes in what others did.
 const A_WHILE: Duration = Duration::from_millis(12);
-/// How long is waited, when Splice closes, for what is still on its way.
+/// How long is waited, when it ends here, for what is still on its way.
 const LAST_WORDS: Duration = Duration::from_secs(3);
 /// How many changes are listed.
 const LISTED: usize = 60;
@@ -115,8 +115,9 @@ pub struct Shared {
     seat: Seat,
     /// This window shares it.
     host: Option<Host>,
-    /// How to come back to it.
+    /// How to come back to it: where it is, and what lets this member in again.
     to: Option<Invitation>,
+    pass: String,
     lost: Option<Lost>,
     pub members: Vec<Member>,
     pub claims: Vec<Claim>,
@@ -134,6 +135,8 @@ pub struct Shared {
     saving: Vec<Sender<Result<(), String>>>,
     claiming: VecDeque<Sender<Result<(), String>>>,
     claimed: Option<u32>,
+    /// The claims of its own that an agent has been told of.
+    mine: Vec<u32>,
 }
 
 struct Host {
@@ -171,6 +174,7 @@ impl Shared {
             seat,
             host: None,
             to: None,
+            pass: String::new(),
             lost: None,
             members: Vec::new(),
             claims: Vec::new(),
@@ -183,6 +187,7 @@ impl Shared {
             saving: Vec::new(),
             claiming: VecDeque::new(),
             claimed: None,
+            mine: Vec::new(),
         }
     }
 
@@ -219,6 +224,17 @@ impl Shared {
         self.host.as_ref().map(|h| h.sharing.invitation())
     }
 
+    /// An agent hears what others did while it could not: `moved` brought it into `root`.
+    fn missed(&mut self, moved: &Moved, root: &ValidProject) {
+        if moved.change.is_empty() {
+            return;
+        }
+        let now = self.seat.settled();
+        let what = splice_together::words::told(&moved.change, root, now);
+        let did = Did { who: HOST, name: "While the connection was lost".into(), agent: false, what };
+        self.news.add(&moved.change, &did, root, now);
+    }
+
     /// What was done, for the list.
     fn note(&mut self, did: &Did) {
         self.did.push_back(did.clone());
@@ -229,6 +245,9 @@ impl Shared {
 
     fn welcomed(&mut self, w: Welcome) {
         (self.members, self.claims, self.did) = (w.members, w.claims, w.did.into());
+        if !w.pass.is_empty() {
+            self.pass = w.pass;
+        }
     }
 }
 
@@ -254,7 +273,7 @@ impl SpliceApp {
                 if self.together.joining.take().is_some() {
                     self.doc.editor.edit_block = None;
                 }
-                self.leave_shared();
+                self.leave_shared()?;
             }
             Do::Others(on) => {
                 let at = self.together.at.as_deref_mut().ok_or(NOT_SHARED)?;
@@ -329,11 +348,11 @@ impl SpliceApp {
     }
 
     /// Reaches for a shared project, on a thread of its own.
-    fn reach(&self, to: &Invitation, name: String, agent: bool) -> Reached {
+    fn reach(&self, to: &Invitation, pass: Option<String>, name: String, agent: bool) -> Reached {
         let (tx, rx) = channel();
         let (to, wake) = (to.clone(), self.agent.wake());
         let work = move || {
-            let _ = tx.send(join(&to, &name, agent, wake.clone()));
+            let _ = tx.send(join(&to, pass.as_deref(), &name, agent, wake.clone()));
             wake();
         };
         if let Err(e) = std::thread::Builder::new().name("splice-together-joins".into()).spawn(work) {
@@ -348,7 +367,7 @@ impl SpliceApp {
             Some(a) => (a.name(), true),
             None => (self.together_name(), false),
         };
-        let from = self.reach(&to, name, agent);
+        let from = self.reach(&to, None, name, agent);
         if !agent {
             // (What was done meanwhile would be gone when it opens.)
             self.doc.editor.edit_block = Some("A shared project is being joined…".into());
@@ -385,7 +404,7 @@ impl SpliceApp {
     }
 
     fn come_in(&mut self, to: Invitation, way: Way, w: Welcome, project: ValidProject) {
-        let mut d = Document::joined(project.clone(), w.file.as_ref().map(PathBuf::from));
+        let mut d = Document::joined(project.clone(), file_of(w.file.as_deref()));
         d.editor.ids = ids_of(&w, &project);
         self.replace_document(d);
         let mut at = Shared::new(way, Seat::new(w.you, project));
@@ -397,21 +416,83 @@ impl SpliceApp {
     }
 
     /// Ends the sharing, or leaves somebody else's project: what is open stays as a copy.
-    fn leave_shared(&mut self) {
-        let Some(at) = self.together.at.take() else { return };
-        at.way.say(Ask::Bye);
-        if at.is_host() {
+    fn leave_shared(&mut self) -> Result<(), String> {
+        if self.shares() {
+            self.end_sharing()?;
             self.notify("The project is not shared any more.");
-        } else {
+        } else if let Some(at) = self.together.at.take() {
+            at.way.say(Ask::Bye);
             self.keep_a_copy();
             self.notify("You have left the shared project. What is open is a copy of your own: save it to keep it.");
+        }
+        Ok(())
+    }
+
+    /// Whether this window shares its project.
+    pub(crate) fn shares(&self) -> bool {
+        self.together.at.as_ref().is_some_and(|at| at.is_host())
+    }
+
+    /// Shares the project no more. What the others have done until then comes in first: they were
+    /// told that it counts. An error while nothing can come in; it goes on being shared then.
+    fn end_sharing(&mut self) -> Result<(), String> {
+        self.voice_lets_go()?;
+        self.doc.root_project()?;
+        self.together_send("");
+        // (The hub hears of it after everything that was said until now, and ends the way to here.)
+        drop(self.together.at.as_deref_mut().and_then(|at| at.host.take()));
+        let until = Instant::now() + LAST_WORDS;
+        while let Some(at) = self.together.at.as_deref() {
+            match at.way.next() {
+                Ok(Some(Tell::Save(_))) => {}
+                Ok(Some(tell)) => self.hear_together(tell),
+                Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(1)),
+                Ok(None) => {
+                    log::warn!("the shared project did not end in time: something others did last may be missing");
+                    break;
+                }
+                Err(Ended) => break,
+            }
+        }
+        self.together.at = None;
+        Ok(())
+    }
+
+    /// The open project is about to be given up for `then`, and whether its unsaved work may go has
+    /// been asked: if it is shared here, that ends now. False when the others' last work came in
+    /// with that, so that it is to be asked again.
+    pub(crate) fn together_lets_go(&mut self, then: &Then) -> bool {
+        let chooses = match then {
+            // (These only ask what is to be opened.)
+            Then::OpenDialog | Then::NewProject => true,
+            Then::Open(p) => crate::interchange::OpenAs::for_path(p) == crate::interchange::OpenAs::Foreign,
+            Then::Quit => self.queue.unfinished() > 0,
+            _ => false,
+        };
+        if chooses || !self.shares() {
+            return true;
+        }
+        let saved = !self.doc.dirty();
+        if let Err(why) = self.end_sharing() {
+            log::warn!("what others did last is not in the project that is left: {why}");
+        }
+        !(saved && self.doc.dirty())
+    }
+
+    /// Goes on with `then`, for which unsaved work was asked about before something else was
+    /// chosen. Others may have worked on since: then it is asked again.
+    pub(crate) fn chosen_for(&mut self, then: Then) {
+        if self.shares() {
+            self.leave_for(then);
+        } else {
+            self.pending.extend(then.command());
         }
     }
 
     /// What is open is the user's own from now on. (An agent's never is: nobody would look for it.)
     fn keep_a_copy(&mut self) {
         if self.doc.is_shared() && self.together.agent.is_none() {
-            self.doc.set_shared(false);
+            self.doc.no_longer_shared();
         }
     }
 
@@ -425,6 +506,11 @@ impl SpliceApp {
     /// Splice closes: what is still on its way goes out first.
     pub(crate) fn together_exit(&mut self) {
         self.together.joining = None;
+        if self.shares()
+            && let Err(why) = self.end_sharing()
+        {
+            log::warn!("what others did last is not in the project: {why}");
+        }
         let until = Instant::now() + LAST_WORDS;
         while self.on_its_way() && self.together.at.as_ref().is_some_and(|at| !at.is_lost()) && Instant::now() < until {
             self.together_frame(None, false);
@@ -451,6 +537,7 @@ impl SpliceApp {
         if self.together.at.is_none() {
             return;
         }
+        self.release_unasked();
         // (A recording goes into the sequence it was begun in.)
         if !hands_on && !self.voice.recording() {
             self.together_send("");
@@ -550,8 +637,11 @@ impl SpliceApp {
                     }
                 }
             }
-            Tell::Welcome(w) => match at.seat.again(w.you, w.project.clone(), &root) {
+            Tell::Welcome(w) => match at.seat.again(&w, &root) {
                 Ok(moved) => {
+                    if self.together.agent.is_some() {
+                        at.missed(&moved, &root);
+                    }
                     at.welcomed(*w);
                     self.take_in(moved);
                 }
@@ -580,7 +670,7 @@ impl SpliceApp {
                     }
                 }
             }
-            Tell::File(file) => self.doc.source_path = file.map(PathBuf::from),
+            Tell::File(file) => self.doc.source_path = file_of(file.as_deref()),
             Tell::Over(why) => self.over(why),
             Tell::Removed => {
                 if let Some(a) = &mut self.together.agent {
@@ -625,6 +715,9 @@ impl SpliceApp {
                 "Somebody else has removed or replaced the nested sequence “{}”: you are in the one around it.",
                 left.name
             ));
+            if let Some(at) = self.together.at.as_deref_mut().filter(|_| self.together.agent.is_some()) {
+                at.news.left(&left.name);
+            }
         }
         let status = self.status.take();
         self.after_change();
@@ -724,6 +817,9 @@ impl SpliceApp {
         }
         let now = Instant::now();
         at.lost = Some(Lost { since: now, next: now, trying: None });
+        // (Whoever waits for a word waits for nothing: it does not come over another line.)
+        let waits = at.saving.drain(..).chain(at.claiming.drain(..));
+        waits.for_each(|tx| drop(tx.send(Err(NO_WORD.into()))));
         // (Until it is back, nobody else has what is done here.)
         self.keep_a_copy();
         self.notify_failure(
@@ -743,7 +839,8 @@ impl SpliceApp {
             if Instant::now() >= lost.next {
                 let me = at.members.iter().find(|m| m.id == at.seat.me);
                 let (name, agent) = me.map_or((String::new(), false), |m| (m.name.clone(), m.agent));
-                let trying = Some(self.reach(&to, name, agent));
+                let pass = Some(at.pass.clone());
+                let trying = Some(self.reach(&to, pass, name, agent));
                 if let Some(lost) = self.together.at.as_deref_mut().and_then(|at| at.lost.as_mut()) {
                     lost.trying = trying;
                 }
@@ -753,13 +850,19 @@ impl SpliceApp {
         match rx.try_recv() {
             Err(TryRecvError::Empty) => {}
             Ok(Ok((way, w))) => {
+                // (Until then it may have been saved as a copy: that is a file of its own from now on.)
+                self.doc.shared_again();
                 let Ok(root) = self.doc.root_project() else { return self.over(NO_WAY_BACK.into()) };
-                match at.seat.again(w.you, w.project.clone(), &root) {
+                match at.seat.again(&w, &root) {
                     Ok(moved) => {
                         (at.way, at.lost) = (way, None);
+                        self.doc.source_path = file_of(w.file.as_deref());
                         let ids = ids_of(&w, &root);
+                        if self.together.agent.is_some() {
+                            at.missed(&moved, &root);
+                        }
                         at.welcomed(*w);
-                        self.doc.set_shared(true);
+                        self.mark_open();
                         let levels = self.doc.nests.iter_mut().map(|f| &mut f.parent).chain([&mut self.doc.editor]);
                         levels.for_each(|e| e.ids = ids.clone());
                         self.notify("You are back in the shared project.");
@@ -793,6 +896,22 @@ fn ids_of(w: &Welcome, p: &ValidProject) -> Ids {
     ids
 }
 
+/// The shared project's file, as this computer has it. (Another kind of system names it otherwise.)
+fn file_of(told: Option<&str>) -> Option<PathBuf> {
+    told.map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+const NO_WORD: &str = "The connection was lost before there was an answer: look whether it was done (work_together), and call again if not.";
 const NOT_SHARED: &str = "This project is not shared.";
 const NOT_THE_HOST: &str = "Only who shares the project can do that.";
 const NO_WAY_BACK: &str = "The connection to the shared project is lost, and what is open cannot be laid onto it.";
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_path_of_another_kind_of_system_is_none_here() {
+        let both = ["/home/ann/film.splice", r"C:\Films\film.splice"].map(|p| super::file_of(Some(p)).is_some());
+        assert_eq!(both, [cfg!(unix), cfg!(windows)]);
+        assert_eq!(super::file_of(Some("film.splice")).or(super::file_of(None)), None);
+    }
+}

@@ -4,9 +4,10 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{delete, editor, film, put, title, volume, with_sound};
+use common::{delete, editor, film, nested, put, title, volume, with_sound};
 use splice_model::Time;
 use splice_model::change::Change;
+use splice_model::edit::project_ops;
 use splice_model::edit::session::Editor;
 use splice_together::hub::{Hub, MEMBERS, Say, To};
 use splice_together::words::{Ask, Claim, HOST, Place, Tell, Who};
@@ -18,7 +19,7 @@ fn hub(clips: i64) -> Hub {
 }
 
 fn come(h: &mut Hub, name: &str, agent: bool) -> Who {
-    h.come(name, agent, true, Instant::now()).expect("let in").0
+    h.come(name, agent, Instant::now()).expect("let in").0
 }
 
 fn change(h: &mut Hub, who: Who, f: impl FnOnce(&mut Editor) -> bool) -> Tell {
@@ -30,7 +31,7 @@ fn change(h: &mut Hub, who: Who, f: impl FnOnce(&mut Editor) -> bool) -> Tell {
     own.expect("an answer").1
 }
 
-fn what(t: &Tell) -> &str {
+fn what_of(t: &Tell) -> &str {
     match t {
         Tell::Taken { did, .. } => &did.what,
         Tell::Refused { why, .. } => why,
@@ -39,22 +40,31 @@ fn what(t: &Tell) -> &str {
 }
 
 fn claim(h: &mut Hub, who: Who, clips: &[&str], span: Option<(i64, i64)>) -> Result<u32, String> {
+    claim_in(h, who, &[], clips, span)
+}
+
+fn claim_in(h: &mut Hub, who: Who, nests: &[&str], clips: &[&str], span: Option<(i64, i64)>) -> Result<u32, String> {
     let c = Claim {
         id: 0,
         who: 0,
-        nests: Vec::new(),
+        nests: nests.iter().map(|n| n.to_string()).collect(),
         clips: clips.iter().map(|c| c.to_string()).collect(),
         span: span.map(|(a, b)| (Time::from_secs(a), Time::from_secs(b))),
         what: "colour of scene 1".into(),
     };
-    let say = h.take(who, Ask::Claim(c), Instant::now());
-    say.into_iter().find_map(|(_, t)| if let Tell::Claimed(a) = t { Some(a) } else { None }).expect("an answer")
+    let mut say = h.take(who, Ask::Claim(c), Instant::now());
+    let Some((To::One(_), Tell::Claimed(got))) = say.pop() else { panic!("the answer is not the last word: {say:?}") };
+    if let Ok(id) = got {
+        // (They read the list as soon as they have the answer.)
+        assert!(say.iter().any(|(_, t)| matches!(t, Tell::Claims(c) if c.iter().any(|c| c.id == id))));
+    }
+    got
 }
 
 #[test]
 fn agents_come_in_only_where_they_may_and_names_are_told_apart() {
     let mut h = Hub::new(film(1), "Host", "t", None, Instant::now());
-    let e = h.come("Claude", true, true, Instant::now()).expect_err("not allowed");
+    let e = h.come("Claude", true, Instant::now()).expect_err("not allowed");
     assert!(e.contains("Work together"), "{e}");
     h.agents = true;
     let (a, b) = (come(&mut h, "Claude\u{202e}\n", true), come(&mut h, "Claude", true));
@@ -64,7 +74,7 @@ fn agents_come_in_only_where_they_may_and_names_are_told_apart() {
     while h.members().count() < MEMBERS {
         come(&mut h, "", false);
     }
-    assert!(h.come("One more", false, true, Instant::now()).is_err());
+    assert!(h.come("One more", false, Instant::now()).is_err());
     let say = h.leave(a);
     assert!(matches!(&say[..], [(To::All, Tell::Members(m))] if m.len() == MEMBERS - 1));
     assert_eq!(h.leave(a), Say::new());
@@ -75,31 +85,27 @@ fn agents_come_in_only_where_they_may_and_names_are_told_apart() {
 }
 
 #[test]
-fn where_the_file_is_only_this_computer_hears() {
+fn everybody_hears_where_the_file_is() {
     let mut h = hub(1);
-    for here in [true, false] {
-        let (_, say) = h.come("Somebody", false, here, Instant::now()).expect("let in");
-        let Tell::Welcome(w) = &say[0].1 else { panic!("no welcome") };
-        assert_eq!(w.file.is_some(), here);
-        // (Nor when they ask again.)
-        let say = h.take(w.you, Ask::Again, Instant::now());
-        assert!(matches!(&say[0].1, Tell::Welcome(w) if w.file.is_some() == here));
-    }
+    let (who, say) = h.come("Somebody", false, Instant::now()).expect("let in");
+    assert!(matches!(&say[0].1, Tell::Welcome(w) if w.file.as_deref() == Some("/films/a.splice")));
     let moved = Some("/films/b.splice".to_string());
     let say = h.take(HOST, Ask::File(moved.clone()), Instant::now());
-    assert_eq!(say, vec![(To::One(1), Tell::File(moved))]);
+    assert_eq!(say, vec![(To::Others(HOST), Tell::File(moved.clone()))]);
+    let say = h.take(who, Ask::Again, Instant::now());
+    assert!(matches!(&say[0].1, Tell::Welcome(w) if w.file == moved));
 }
 
 #[test]
 fn what_was_done_is_told_in_plain_words() {
     let mut h = hub(5);
     let a = come(&mut h, "Ann", false);
-    assert_eq!(what(&change(&mut h, a, |e| put(e, "c4", 200, 2))), "moved “Interview”");
-    assert_eq!(what(&change(&mut h, a, |e| volume(e, "c1", 0.5))), "changed the sound of “Interview”");
+    assert_eq!(what_of(&change(&mut h, a, |e| put(e, "c4", 200, 2))), "moved “Interview”");
+    assert_eq!(what_of(&change(&mut h, a, |e| volume(e, "c1", 0.5))), "changed the sound of “Interview”");
     let said = change(&mut h, a, |e| delete(e, "c0", true));
-    assert_eq!(what(&said), "removed “Interview”; moved “Interview” and 3 others");
+    assert_eq!(what_of(&said), "removed “Interview”; moved “Interview” and 3 others");
     let said = change(&mut h, a, |e| title(e, 400));
-    assert!(what(&said).starts_with("added “"), "{}", what(&said));
+    assert!(what_of(&said).starts_with("added “"), "{}", what_of(&said));
 
     // A picture and its sound are one thing.
     let mut h = Hub::new(with_sound(2), "Host", "t", None, Instant::now());
@@ -109,7 +115,7 @@ fn what_was_done_is_told_in_plain_words() {
         delete(e, "s0", false);
         true
     });
-    assert_eq!(what(&said), "removed “Interview”");
+    assert_eq!(what_of(&said), "removed “Interview”");
 }
 
 #[test]
@@ -119,7 +125,7 @@ fn what_an_agent_has_taken_on_other_agents_leave_alone_and_people_do_not() {
     let id = claim(&mut h, a, &["c1"], Some((40, 60))).expect("free");
     // The same clip, a clip in the stretch, and one that comes into it.
     let said = change(&mut h, b, |e| volume(e, "c1", 0.5));
-    assert!(what(&said).contains("Claude") && what(&said).contains("colour of scene 1"), "{}", what(&said));
+    assert!(what_of(&said).contains("Claude") && what_of(&said).contains("colour of scene 1"), "{}", what_of(&said));
     let into: [fn(&mut Editor) -> bool; 4] =
         [|e| volume(e, "c4", 0.5), |e| put(e, "c7", 45, 2), |e| title(e, 50), |e| delete(e, "c0", true)];
     for f in into {
@@ -144,6 +150,105 @@ fn what_an_agent_has_taken_on_other_agents_leave_alone_and_people_do_not() {
     // It ends with who has it, too.
     h.leave(b);
     assert!(matches!(change(&mut h, a, |e| volume(e, "c2", 0.1)), Tell::Taken { .. }));
+}
+
+#[test]
+fn what_is_taken_on_in_a_nest_is_not_taken_away_with_it() {
+    let mut h = hub(4);
+    let (a, b, ann) = (come(&mut h, "Claude", true), come(&mut h, "Codex", true), come(&mut h, "Ann", false));
+    assert!(matches!(change(&mut h, ann, |e| nested(e, "c1")), Tell::Taken { .. }));
+    let nest = h.state().media.iter().find(|m| m.nested_project.is_some()).expect("a nest").id.to_string();
+    let shows = |h: &Hub| {
+        let of = |c: &splice_model::schema::Clip| c.media_id.as_ref().is_some_and(|m| *m == *nest);
+        h.state().clips.iter().find(|c| of(c)).map(|c| c.id.to_string())
+    };
+    let inside = h.state().media_by_id(&nest).and_then(|m| m.nested_project.as_ref()).expect("a nest");
+    let clip = inside.clips.iter().next().expect("a clip").id.to_string();
+    claim_in(&mut h, a, &[&nest], &[&clip], None).expect("free");
+    let around = shows(&h).expect("on the timeline");
+    let without = |e: &mut Editor| {
+        delete(e, &around, false)
+            && e.apply(|p, ctx, _| project_ops::remove_media(p, &[nest.as_str().into()], ctx)).unwrap_or(false)
+    };
+    for (what, said) in
+        [("the clip", change(&mut h, b, |e| delete(e, &around, false))), ("its item", change(&mut h, b, without))]
+    {
+        assert!(what_of(&said).contains("Claude"), "{what}: {}", what_of(&said));
+    }
+    // What does not take it away goes on, and so does whatever a person does.
+    assert!(matches!(change(&mut h, b, |e| volume(e, "c2", 0.5)), Tell::Taken { .. }));
+    assert!(matches!(change(&mut h, b, |e| put(e, &around, 300, 2)), Tell::Taken { .. }));
+    assert!(matches!(change(&mut h, ann, without), Tell::Taken { .. }));
+    assert!(shows(&h).is_none());
+}
+
+#[test]
+fn who_lost_the_line_comes_back_with_what_they_had() {
+    let mut h = hub(3);
+    let now = Instant::now();
+    let (a, b) = (come(&mut h, "Claude", true), come(&mut h, "Codex", true));
+    let id = claim(&mut h, a, &["c1"], None).expect("free");
+    assert!(matches!(change(&mut h, a, |e| volume(e, "c1", 0.6)), Tell::Taken { .. }));
+    let say = h.lose(a, now);
+    assert!(matches!(&say[..], [(To::All, Tell::Members(m))] if m.len() == 2), "{say:?}");
+    let refused = change(&mut h, b, |e| volume(e, "c1", 0.5));
+    assert!(what_of(&refused).contains("Claude"), "still theirs: {}", what_of(&refused));
+
+    // Back, under another number; and once more before the hub knows of the second loss.
+    let mut was = a;
+    for _ in 0..2 {
+        let (me, say) = h.come_back(was, now).expect("back");
+        let Tell::Welcome(w) = &say[0].1 else { panic!("no welcome") };
+        assert!(me != was && w.you == me && w.ids.contains(&format!("-{me}-")));
+        assert_eq!((w.taken.as_slice(), w.claims.len(), w.claims[0].who, w.claims[0].id), (&[1][..], 1, me, id));
+        assert!(say.iter().any(|(to, t)| *to == To::Others(me) && matches!(t, Tell::Claims(c) if c[0].who == me)));
+        assert_eq!(h.members().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Host", "Codex", "Claude"]);
+        assert!(h.come_back(was, now).is_err(), "once each");
+        assert_eq!(h.lose(was, now), Say::new(), "that was the old line");
+        was = me;
+    }
+    assert!(matches!(change(&mut h, was, |e| volume(e, "c1", 0.7)), Tell::Taken { .. }));
+
+    // Not after they left, were sent away, or stayed away too long; and nobody is the host.
+    h.lose(was, now);
+    let late = now + Duration::from_secs(121);
+    assert!(h.come_back(was, late).is_err());
+    let say = h.take(b, Ask::Place(Place::default()), late);
+    assert!(say.contains(&(To::All, Tell::Claims(Vec::new()))), "{say:?}");
+    let ann = come(&mut h, "Ann", false);
+    let ben = come(&mut h, "Ben", false);
+    h.lose(ben, now);
+    [ann, ben].into_iter().for_each(|who| drop(h.take(HOST, Ask::Remove(who), now)));
+    h.take(b, Ask::Bye, now);
+    assert!([ann, ben, b, HOST].iter().all(|w| h.come_back(*w, now).is_err()));
+    // An agent not where agents are not let in any more.
+    let c = come(&mut h, "Claude", true);
+    h.agents = false;
+    assert!(h.come_back(c, now).expect_err("kept out").contains("AI agents"));
+}
+
+#[test]
+fn who_asks_for_everything_again_and_again_is_let_go() {
+    let mut h = hub(2);
+    let (now, a) = (Instant::now(), come(&mut h, "Ann", false));
+    let whole = |say: Say| matches!(&say[..], [(To::One(_), Tell::Welcome(_))]);
+    assert!((0..8).all(|_| whole(h.take(a, Ask::Again, now))));
+    let later = now + Duration::from_secs(61);
+    assert!((0..8).all(|_| whole(h.take(a, Ask::Again, later))));
+    let say = h.take(a, Ask::Again, later);
+    assert!(matches!(&say[0], (To::Last(w), Tell::Over(_)) if *w == a), "{say:?}");
+    assert_eq!(h.members().count(), 1);
+}
+
+#[test]
+fn what_somebody_names_is_no_longer_than_a_name_is() {
+    let mut h = hub(2);
+    let a = come(&mut h, "Ann", false);
+    let long = "x".repeat(1 << 20);
+    let place = Place { nests: vec![long.clone(); 65], clips: vec!["c1".into(), long.clone()], ..Default::default() };
+    let say = h.take(a, Ask::Place(Place { doing: long, ..place }), Instant::now());
+    let [(_, Tell::Place(_, p))] = &say[..] else { panic!("{say:?}") };
+    assert!(p.nests == [""; 64] && p.clips == ["c1", ""] && p.doing.len() < 210, "{p:?}");
 }
 
 #[test]

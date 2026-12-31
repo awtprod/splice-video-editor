@@ -327,7 +327,7 @@ impl SpliceApp {
                     ui.horizontal(|ui| {
                         if ui.button("Open").clicked() {
                             let then = crate::dialogs::Then::OpenForeign(found.path.clone(), chosen as i64);
-                            let settled = self.open_settled.take().is_some_and(|p| p == found.path);
+                            let settled = self.open_settled.take().is_some_and(|p| p == found.path) && !self.shares();
                             if settled {
                                 self.continue_with(then);
                             } else {

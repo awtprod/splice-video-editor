@@ -405,6 +405,9 @@ impl SpliceApp {
         if self.doc.dirty() && !asked.discard {
             return Err(UNSAVED.into());
         }
+        if !self.together_lets_go(&then) && !asked.discard {
+            return Err(UNSAVED.into());
+        }
         let was = self.generation;
         let ran = self.run(then.command().ok_or("That cannot be opened.")?);
         self.it_opened(was);
