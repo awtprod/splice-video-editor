@@ -1,10 +1,22 @@
 # Known issues
 
 Problems that are known and not fixed yet, and what to do meanwhile. The native editor
-(0.2.0-alpha.3, and the older alphas) comes first, then the older [reference application](#the-reference-application).
+(0.2.0-alpha.4, and the older alphas) comes first, then the older [reference application](#the-reference-application).
 What is not built at all is listed under [What it lacks](../README.md#what-it-lacks).
 
 ## The native editor
+
+### In 0.2.0-alpha.3 and older (fixed in 0.2.0-alpha.4)
+
+- **Two windows with the same project overwrite each other's saves**: the last one to save wins, and nothing is said.
+  Meanwhile, keep a project open in one window only. 0.2.0-alpha.4 asks first.
+- **Phone films and photos stored on their side or upside down are shown that way.** Meanwhile, turn and scale the clip. In
+  0.2.0-alpha.4 they stand, and it marks the clips of older projects for you to look at.
+- **A title's start cannot be dragged to an earlier time.** Meanwhile, move the title and drag its end.
+- **Every digit typed into a number field is an undo step of its own.** Meanwhile, undo as often as you typed.
+- **Escape does not close the small windows** (Models, Proxies and others); it takes the selection away. Meanwhile, use their
+  close button.
+- **The status line can go on naming something the assistant has put right.** Meanwhile, go by the clip's own row.
 
 ### In 0.2.0-alpha.2 and older (fixed in 0.2.0-alpha.3)
 
@@ -48,10 +60,20 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
   Meanwhile, use "Make keyframes" before you hand the project over.
 - From 0.2.0-alpha.3 on, a project that Splice cannot read because a newer one made it says so, with both versions.
 
-### In 0.2.0-alpha.3 (some in older ones too)
+### Going back from 0.2.0-alpha.4 to 0.2.0-alpha.3 or older
 
-- **Two windows with the same project overwrite each other's saves**: the last one to save wins, and nothing is said.
-  Meanwhile, keep a project open in one window only.
+- **Phone films and photos lie on their side or upside down in 0.2.0-alpha.3**, and what was placed or drawn on them, also what hides a
+  part of the picture, sits somewhere else. The project opens and nothing is said. Meanwhile, hand over a rendered movie
+  instead. A project saved there is marked again when 0.2.0-alpha.4 opens it.
+- **Depth and magic masks have to be worked out again there**, and the clicks of a magic mask on such a film are in the
+  wrong places.
+- **0.2.0-alpha.3 saves over what a window of 0.2.0-alpha.4 has saved**, without asking. The other way round it asks.
+- **Exports waiting in the render queue of 0.2.0-alpha.4 are not made there.** They stay for the newer Splice.
+
+### In 0.2.0-alpha.4 (some in older ones too)
+
+- **Two windows that save the same project in the same instant can still replace each other's work**: Splice looks at the
+  file right before it replaces it, but those are two steps. Meanwhile, keep a project open in one window.
 - **Depth drifts in long shots, and the magic mask can go over to the wrong thing** without knowing it. Meanwhile, watch the
   whole shot, and keyframe **Far** or click again where it goes wrong ([Effects](effects.md#depth-masks-native-application)).
 - **The 3D camera can take something large that moves by itself for the scene.** Meanwhile, look at the last frame, and put
@@ -62,8 +84,6 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
   magic or depth mask made there, also with `--lost-agreed`, and needs `--separated DIR` for separated sound. Where a title or
   a corner pin lost its place it only prints a notice. Meanwhile, export from the editor.
 - **Camera RAW stored on its side is shown on its side,** and so is a stream that says so only inside its picture data. Meanwhile, turn and scale the clip. (Phone films and photos stand upright.)
-- **A title's start cannot be dragged to an earlier time.** Meanwhile, move the title and drag its end.
-- **The status line can go on naming something the assistant has put right.** Meanwhile, go by the clip's own row.
 
 - **DPX pictures say their timecode and frame rate; PNG, TIFF and OpenEXR have no place for either**, so exports in those
   say none. Drop-frame timecode is written with its right numbers, but a DPX cannot say that it is drop-frame: where the other

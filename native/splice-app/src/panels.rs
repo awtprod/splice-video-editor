@@ -790,7 +790,7 @@ impl SpliceApp {
             };
             egui::ComboBox::from_label("Sound").selected_text(text).show_ui(ui, |ui| {
                 if !is_audio {
-                    ui.selectable_value(&mut sound, SoundTarget::WithPicture, "With picture (V2 → A2)");
+                    ui.selectable_value(&mut sound, SoundTarget::WithPicture, "With picture (V2 to A2)");
                 }
                 for n in 1..=acount.max(1) {
                     ui.selectable_value(&mut sound, SoundTarget::Track(n), format!("A{n}"));

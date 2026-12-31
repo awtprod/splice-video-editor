@@ -810,6 +810,8 @@ pub enum Dialog {
     Saving(PathBuf),
     Recover,
     Unsaved(Then),
+    /// The project's file was saved by another window or program since: save over it?
+    Changed(Box<crate::writer::ChangedFile>),
     NewProject {
         name: String,
         width: u32,
@@ -1289,6 +1291,11 @@ impl SpliceApp {
     /// Draws the open dialog, if any.
     pub fn show_dialog(&mut self, ctx: &egui::Context) {
         if self.dialog.is_none()
+            && let Some(changed) = self.changed_file.take()
+        {
+            self.dialog = Some(Dialog::Changed(Box::new(changed)));
+        }
+        if self.dialog.is_none()
             && let Some((title, reason)) = self.errors.pop_front()
         {
             self.dialog = Some(Dialog::Error(title, reason));
@@ -1409,6 +1416,40 @@ impl SpliceApp {
                     });
                 });
                 Dialog::Unsaved(then)
+            }
+            Dialog::Changed(changed) => {
+                egui::Modal::new(Id::unique("changed-file")).show(ctx, |ui| {
+                    ui.set_width(480.0);
+                    ui.heading("Save over the other version?");
+                    let name = changed.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    ui.label(format!(
+                        "{name} was changed by another window or program since it was opened here. Nothing is \
+                         saved yet."
+                    ));
+                    ui.label("Save this version under another name to keep both, or replace the other one.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Save under another name…").clicked() {
+                            keep = false;
+                            let mut b = FileBrowser::new(Purpose::SaveAs, self.start_dirs_for(&Purpose::SaveAs));
+                            let stem = changed.path.file_stem().map(|n| n.to_string_lossy().into_owned());
+                            b.name = format!("{} copy.{}", stem.unwrap_or_default(), crate::document::EXTENSION);
+                            b.find_places(self.prefs.recent_folders.clone());
+                            b.then = changed.then.clone();
+                            self.dialog = Some(Dialog::File(Box::new(b)));
+                            return;
+                        }
+                        if ui.button("Replace it").clicked() {
+                            keep = false;
+                            if let Err(e) = self.replace_changed((*changed).clone()) {
+                                self.show_error("Could not save the project", e);
+                            }
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                });
+                Dialog::Changed(changed)
             }
             Dialog::NewProject { mut name, mut width, mut height, mut rate } => {
                 egui::Modal::new(Id::unique("new-project")).show(ctx, |ui| {

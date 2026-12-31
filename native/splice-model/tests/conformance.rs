@@ -54,6 +54,8 @@
 //! - **extract past a linked clip**: where a clip that ends after the range begins is linked to one
 //!   that does too and stays (locked, or without sync lock), the reference pulls the two apart, and
 //!   mostly ends their link; splice-model refuses (`edit.link-aligned`).
+//! - **a title's start**: the reference lets a title begin no earlier than what it was cut from;
+//!   a title has no footage, so splice-model lets it (one that plays backwards, end later). The same trim with an hour before each title.
 //!
 //! # The self-test
 //!
@@ -903,6 +905,7 @@ const REASONS: &[&str] = &[
     "sub-tick keyframe time",
     "extract without sync lock",
     "extract past a linked clip",
+    "a title's start",
 ];
 
 /// Ops whose reference implementation can rewrite a time it did not change by float noise.
@@ -987,6 +990,9 @@ fn predict(r: &Record) -> Vec<(&'static str, Expect)> {
         // that last whole frame and each partner's 10 ms shorter.
         if let Some((cf, offsets)) = trim_counterfactual(r) {
             out.push(("rounding past the source", as_expect(&r.rerun_shifted(&cf, &offsets))));
+        }
+        if let Some(expect) = title_start(r) {
+            out.push(("a title's start", expect));
         }
         // An end trim of a clip that already reads past its source's end: the reference clamps
         // the edge to the source, moving it (inward, even against an outward drag) by less than
@@ -1352,6 +1358,42 @@ fn trim_counterfactual(r: &Record) -> Option<(Project, Vec<(String, Time)>)> {
     }
     let target_changed = lengths.iter().any(|(id, _)| id == target) || offsets.iter().any(|(id, _)| id == target);
     target_changed.then(|| (with_own_media(&cf, &lengths), offsets))
+}
+
+/// See "a title's start": the reference's own outcome with an hour before the start of each title
+/// that the trim would take further back than it goes, given back afterwards. (One that plays
+/// backwards begins at its end edge.)
+fn title_start(r: &Record) -> Option<Expect> {
+    let (edge, at, _) = requested(r).filter(|_| r.op == "trimEdge" && !r.history())?;
+    let target = r.before.clip(r.args["id"].as_str()?)?;
+    let to = r.before.frame_rate.snap(at);
+    let back = if edge == Edge::Start { target.start - to } else { to - target.end() };
+    let hour = Time::from_secs(3600);
+    let mut cf = r.before.to_project();
+    let mut offsets = Vec::new();
+    for id in r.touched() {
+        let i = cf.clips.position(&id)?;
+        let c = &r.before.clips[i];
+        if c.kind == ClipKind::Title
+            && (edge == Edge::Start) != c.is_reverse()
+            && splice_model::edit::scale(back, c.speed()) > c.source_in
+        {
+            cf.clips.make_mut(i).source_in += hour;
+            offsets.push((id, Time::ZERO - hour));
+        }
+    }
+    if offsets.is_empty() {
+        return None;
+    }
+    let mut out = r.rerun_shifted(&cf, &offsets);
+    if let Outcome::Accepted(p) = &mut out {
+        for (id, _) in &offsets {
+            let i = p.clips.position(id)?;
+            let kept = p.clips[i].source_in.max(Time::ZERO);
+            p.clips.make_mut(i).source_in = kept;
+        }
+    }
+    Some(as_expect(&out))
 }
 
 /// The drag's counterfactual (see "already past its source"): an end trim dragged outward where a

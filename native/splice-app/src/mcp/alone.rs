@@ -178,6 +178,7 @@ fn frame(app: &mut SpliceApp, ctx: &egui::Context, began: Instant, next: &Next) 
     if !matches!(app.dialog, None | Some(crate::dialogs::Dialog::Saving(_))) {
         app.dialog = None;
         app.errors.clear();
+        app.changed_file = None;
     }
 }
 
