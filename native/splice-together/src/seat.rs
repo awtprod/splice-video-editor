@@ -177,7 +177,7 @@ impl Seat {
             Ok(next) => (next, None),
             Err(clash) => (self.seen.clone(), Some(in_the_way(&clash, &self.seen))),
         };
-        let since = Some(&since).filter(|_| why.is_none());
+        let since = why.is_none().then_some(&since);
         let lost = lost.or(why).map(|why| {
             // What the hub had, with what was open here and stays. (With something that was taken
             // nothing is lost: it goes on what it went on before.)

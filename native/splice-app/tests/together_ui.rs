@@ -74,7 +74,7 @@ fn a_project_is_shared_with_a_click_and_everybody_is_seen() {
     guest.prefs.together.name = "Ben".into();
     let to = find::here(&config)[0].invitation.clone();
     guest.run(Command::Together(Do::Join(Box::new(to)))).expect("asked");
-    both(&mut h, &mut guest, "joining", |a, _| members(a) == 2);
+    both(&mut h, &mut guest, "joining", |a, g| members(a) == 2 && g.together.at.is_some());
     let v1 = clips(&guest, "V1");
     let (mut agent, input, output) = Client::new();
     let ids = v1.clone();
