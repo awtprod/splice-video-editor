@@ -53,6 +53,10 @@ impl Hasher for FastHasher {
     fn write_u8(&mut self, n: u8) {
         self.write_u64(u64::from(n));
     }
+    // (A clip's lane, which is asked about for every clip.)
+    fn write_u16(&mut self, n: u16) {
+        self.write_u64(u64::from(n));
+    }
     fn write_u32(&mut self, n: u32) {
         self.write_u64(u64::from(n));
     }
