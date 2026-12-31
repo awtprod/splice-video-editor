@@ -18,6 +18,7 @@
 
 pub mod camera;
 pub mod camera_raw;
+mod chain;
 pub mod change;
 pub mod clips;
 pub mod denoise;

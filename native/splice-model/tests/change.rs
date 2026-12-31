@@ -212,6 +212,27 @@ fn a_step_that_others_have_overtaken_is_given_up() {
     assert!(!anna.try_undo().unwrap());
 }
 
+/// (Where work is shared it may turn out that a step did not hold: it is as if it had been taken back.)
+#[test]
+fn a_step_that_others_took_back_is_none_to_undo() {
+    let p = base();
+    let mut ann = session(&p, "a");
+    opacity(&mut ann, "b", 50.0);
+    let kept = ann.project().clone();
+    delete(&mut ann, "c", false);
+    let back = Change::between(ann.project(), &kept);
+    ann.absorb(&back).unwrap();
+    assert!(ann.undo());
+    let opacity = |e: &Editor| e.project().clip("b").unwrap().opacity;
+    assert_eq!(opacity(&ann), p.clip("b").unwrap().opacity, "the step before it was taken back");
+    assert_eq!(names(ann.project()), names(&p));
+    assert!(!ann.undo());
+    assert!(ann.redo());
+    assert_eq!(opacity(&ann), Some(50.0));
+    assert!(!ann.redo(), "nor does it come back");
+    assert_eq!(names(ann.project()), names(&p));
+}
+
 /// What is joined, or typed letter by letter, is one step also when theirs comes in between.
 #[test]
 fn a_step_goes_on_while_others_work() {
@@ -293,7 +314,7 @@ fn work_in_a_nested_sequence_goes_together_with_work_around_it() {
     assert_eq!(theirs.clip(&first).unwrap().opacity, Some(50.0));
     let around = change.on(&p).unwrap();
     assert_eq!((around.clip("c").unwrap().volume, inside(&around)), (Some(0.25), inside(&p)));
-    assert!(!change.removes_media(&media));
+    assert!(!change.ends_nest(&media));
 }
 
 /// New clips and new orders come out as they were made.
@@ -364,4 +385,123 @@ fn nonsense_is_refused() {
         }
     }
     assert!(refused > all.len(), "{refused} of {}", all.len() * 7);
+}
+
+/// Undo of a step that others had to do with while it was still being added to: they took back what
+/// it had done, and then undid that.
+#[test]
+fn a_step_that_was_open_undoes_what_a_closed_one_does() {
+    let open = |e: &mut Editor, how: &str, on: bool| match how {
+        "joined" => e.join(on),
+        "typed" => e.typing(on.then(|| "volume".into())),
+        _ => {}
+    };
+    let sync = |was: &ValidProject, from: &Editor, to: &mut Editor| {
+        to.absorb(&Change::between(was, from.project())).expect("nothing is in the way");
+    };
+    for how in ["closed", "joined", "typed"] {
+        // A clip that Anna puts in.
+        let p = base();
+        let (mut anna, mut ben) = (session(&p, "x"), session(&p, "y"));
+        anna.time = Time::from_secs(60);
+        open(&mut anna, how, true);
+        assert!(anna.apply(|p, ctx, ids| ops::add_to_timeline(p, "m", ctx, ids)).unwrap());
+        open(&mut anna, how, false);
+        let new = anna.project().clips.iter().find(|c| p.clip(&c.id).is_none()).unwrap().id.to_string();
+        sync(&p, &anna, &mut ben);
+        let was = ben.project().clone();
+        delete(&mut ben, &new, false);
+        sync(&was, &ben, &mut anna);
+        let was = ben.project().clone();
+        assert!(ben.try_undo().unwrap());
+        sync(&was, &ben, &mut anna);
+        assert!(anna.try_undo().unwrap(), "{how}");
+        assert_eq!(names(anna.project()), ["a", "b", "c", "over"], "{how}");
+
+        // A volume that she sets.
+        let (mut anna, mut ben) = (session(&p, "x"), session(&p, "y"));
+        change(&mut anna, "a", volume(0.3));
+        sync(&p, &anna, &mut ben);
+        let was = anna.project().clone();
+        open(&mut anna, how, true);
+        change(&mut anna, "a", volume(0.5));
+        open(&mut anna, how, false);
+        sync(&was, &anna, &mut ben);
+        let was = ben.project().clone();
+        change(&mut ben, "a", volume(0.3));
+        sync(&was, &ben, &mut anna);
+        let was = ben.project().clone();
+        assert!(ben.try_undo().unwrap());
+        sync(&was, &ben, &mut anna);
+        assert!(anna.try_undo().unwrap(), "{how}");
+        assert_eq!(anna.project().clip("a").unwrap().volume, Some(0.3), "{how}");
+    }
+}
+
+/// What others made is called what one's own next clips would have been.
+#[test]
+fn new_things_are_not_called_what_others_made() {
+    let p = base();
+    let (mut anna, mut ben) = (session(&p, "x"), session(&p, "x"));
+    let add = |e: &mut Editor, at: i64| {
+        e.time = Time::from_secs(at);
+        assert!(e.apply(|p, ctx, ids| ops::add_to_timeline(p, "m", ctx, ids)).expect("an id of its own"));
+    };
+    add(&mut ben, 60);
+    ben.time = Time::from_secs(5);
+    assert!(ben.apply(ops::split).unwrap());
+    assert!(ben.apply(ops::add_marker).unwrap());
+    let made = ben.project().clips.len();
+    anna.absorb(&Change::between(&p, ben.project())).unwrap();
+    add(&mut anna, 80);
+    anna.time = Time::from_secs(15);
+    assert!(anna.apply(ops::split).unwrap());
+    assert!(anna.apply(ops::add_marker).unwrap());
+    assert_eq!(anna.project().clips.len(), made + 2);
+    assert_eq!(anna.project().markers.iter().flatten().count(), 2);
+}
+
+/// A selected clip that others take away leaves nothing selected, not the first clip there is.
+#[test]
+fn a_selected_clip_that_others_take_away() {
+    let p = base();
+    for (gone, left) in [("over", None), ("c", Some(id("over")))] {
+        let (mut anna, mut ben) = (session(&p, "x"), session(&p, "y"));
+        anna.selected = Some(id("over"));
+        delete(&mut ben, gone, false);
+        anna.absorb(&Change::between(&p, ben.project())).unwrap();
+        assert_eq!(anna.selected, left);
+    }
+}
+
+/// A step that was not kept is none to undo, also when others change the same thing later on. Those
+/// before and after it are.
+#[test]
+fn a_step_that_was_not_kept_is_forgotten() {
+    let p = base();
+    for joined in [false, true] {
+        let mut anna = session(&p, "x");
+        change(&mut anna, "b", volume(0.5));
+        let before = anna.project().clone();
+        anna.join(joined);
+        delete(&mut anna, "a", false);
+        anna.join(false);
+        // The hub refuses that while the next step is on its way.
+        let without = anna.project().clone();
+        opacity(&mut anna, "c", 50.0);
+        anna.absorb(&Change::between(&without, &before)).unwrap();
+        anna.forget_lost();
+        assert_eq!(anna.undo_depth(), 2);
+        let mut ben = session(anna.project(), "y");
+        change(&mut ben, "a", volume(0.75));
+        anna.absorb(&Change::between(anna.project(), ben.project())).unwrap();
+        assert!(anna.try_undo().unwrap());
+        assert_eq!(anna.project().clip("c").unwrap().opacity, p.clip("c").unwrap().opacity);
+        assert!(anna.try_undo().unwrap());
+        assert_eq!(anna.project().clip("b").unwrap().volume, p.clip("b").unwrap().volume);
+        assert!(!anna.try_undo().expect("nothing is left to undo"));
+        assert_eq!(anna.project().clip("a").unwrap().volume, Some(0.75));
+        assert!(anna.try_redo().unwrap() && anna.try_redo().unwrap() && !anna.try_redo().unwrap());
+        assert_eq!(names(anna.project()), ["a", "b", "c", "over"]);
+    }
 }
