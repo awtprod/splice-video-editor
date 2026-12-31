@@ -12,6 +12,7 @@
 //! that was sent or saved does not tell the two apart. And a LUT, which is large and held by many
 //! clips, is named by what is in it; its samples are in a change once, where somebody gets it anew.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -252,8 +253,9 @@ pub(crate) fn walk(v: &Value, eat: &mut dyn FnMut(&[u8])) {
 }
 
 /// Whether the two are the same, but for fields that are `null` in one.
-fn same(a: &Value, b: &Value) -> bool {
-    diff(Some(a), Some(b)).is_none()
+fn same(a: Option<&Value>, b: Option<&Value>) -> bool {
+    let (a, b) = (there(a), there(b));
+    a == b || a.map(sum) == b.map(sum)
 }
 
 pub(crate) fn json(v: &impl Serialize) -> Value {
@@ -353,6 +355,7 @@ fn diff(was: Option<&Value>, now: Option<&Value>) -> Option<Diff> {
         (Some(Value::Array(a)), None) if !a.is_empty() && ids(a).is_some() => {
             Some(Diff::Items(Box::new(Items { none: true, ..items_between(a, &[]) })))
         }
+        _ if same(was, now) => None,
         _ => Some(Diff::Set(was.map(sum), now.cloned())),
     }
 }
@@ -382,9 +385,20 @@ fn order_between(was: &[String], now: &[String]) -> Option<Vec<String>> {
     (!same).then(|| now.to_vec())
 }
 
-/// Lays changes onto states. Told to be `free`, it leaves out what clashes and goes on.
+/// How a change is laid onto a state.
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    /// All of it, or nothing.
+    Whole,
+    /// What clashes is left out.
+    Free,
+    /// What it is about is as the change has it, whatever it was.
+    Over,
+}
+
+/// Lays changes onto states.
 struct Laying {
-    free: bool,
+    how: How,
     clashes: Vec<Clash>,
     at: Vec<String>,
     /// The LUTs that somebody may have from now on: the project's own, and those the change brings.
@@ -393,8 +407,8 @@ struct Laying {
 
 impl Laying {
     /// `p` with `change` done to it, not yet checked.
-    fn lay(free: bool, change: &Change, p: &Project) -> (Result<Project, Clash>, Vec<Clash>) {
-        let mut l = Laying { free, clashes: Vec::new(), at: Vec::new(), luts: HashMap::new() };
+    fn lay(how: How, change: &Change, p: &Project) -> (Result<Project, Clash>, Vec<Clash>) {
+        let mut l = Laying { how, clashes: Vec::new(), at: Vec::new(), luts: HashMap::new() };
         if change.brings_luts() {
             // (One that is there already is that one, and not held a second time.)
             let mut seen = HashSet::new();
@@ -427,11 +441,16 @@ impl Laying {
 
     fn clash(&mut self, why: Why) -> Result<(), Clash> {
         let c = Clash::new(&self.at, why);
-        if !self.free {
+        if self.how == How::Whole {
             return Err(c);
         }
         self.clashes.push(c);
         Ok(())
+    }
+
+    /// Whether something that is `now` this is what the change takes it for, `was`.
+    fn is(&self, now: Option<u64>, was: Option<u64>) -> bool {
+        self.how == How::Over || now == was
     }
 
     fn inside<T>(&mut self, name: &str, f: impl FnOnce(&mut Laying) -> Result<T, Clash>) -> Result<T, Clash> {
@@ -465,10 +484,10 @@ impl Laying {
     fn value(&mut self, d: &Diff, now: Option<&Value>) -> Result<Option<Option<Value>>, Clash> {
         match (d, there(now)) {
             (Diff::Set(was, new), now) => {
-                if there(new.as_ref()) == now {
+                if same(new.as_ref(), now) {
                     return Ok(None);
                 }
-                if now.map(sum) == *was {
+                if self.is(now.map(sum), *was) {
                     return Ok(Some(new.clone()));
                 }
                 self.clash(if now.is_none() { Why::Gone } else { Why::Changed })?;
@@ -496,7 +515,7 @@ impl Laying {
         let mut list = Chain::new(list.into_iter().map(|v| (id_of(&v).unwrap_or_default(), v)));
         for (id, was) in &items.gone {
             let Some(v) = list.get(id) else { continue };
-            if sum(v) == *was {
+            if self.is(Some(sum(v)), Some(*was)) {
                 list.take(id);
             } else {
                 self.inside(id, |l| l.clash(Why::Changed))?;
@@ -514,7 +533,8 @@ impl Laying {
         for (after, v) in &items.added {
             let Some(id) = id_of(v) else { return Err(self.nonsense("something new has no id")) };
             match list.get(&id) {
-                Some(there) if same(there, v) => {}
+                Some(there) if same(Some(there), Some(v)) => {}
+                Some(_) if self.how == How::Over => list.set(&id, v.clone()),
                 Some(_) => self.inside(&id, |l| l.clash(Why::There))?,
                 None => list.put(after.as_deref(), id, v.clone()),
             }
@@ -559,10 +579,11 @@ impl Laying {
 
     /// What items say of the nests that were changed in them, now that everything else is done.
     fn around_nests(&self, change: &Change, was: &Project, next: &mut Project) -> Result<(), Clash> {
-        let mut changed = change.media.changed.iter().filter(|(_, d)| d.nested.is_some()).peekable();
-        if changed.peek().is_none() {
+        let changed: Vec<_> = change.media.changed.iter().filter(|(_, d)| d.nested.is_some()).collect();
+        if changed.is_empty() {
             return Ok(());
         }
+        let used = nest::uses(&next.clips, &changed.iter().map(|(id, _)| id.as_str()).collect());
         let places: HashMap<String, usize> = next.media.iter().zip(0..).map(|(m, i)| (m.id.to_string(), i)).collect();
         let olds: HashMap<&str, &Arc<Media>> = was.media.iter().map(|m| (m.id.as_str(), m)).collect();
         for (id, d) in changed {
@@ -570,7 +591,7 @@ impl Laying {
             let laid = next.media[i].clone();
             let (Some(old), Some(nest)) = (olds.get(id.as_str()), laid.nested_project.as_deref()) else { continue };
             let mut item = Media { nested_project: old.nested_project.clone(), ..(*laid).clone() };
-            nest::put_in(&mut item, nest, &next.clips, next.frame_rate);
+            nest::put_in(&mut item, nest, used.get(id.as_str()).copied(), next.frame_rate);
             // (But for what the change says itself.)
             let said: Vec<&str> = OF_THE_NEST.into_iter().filter(|name| d.fields.contains_key(*name)).collect();
             if !said.is_empty() {
@@ -635,7 +656,7 @@ impl Laying {
         let mut list = Chain::new(std::mem::take(all).into_iter().map(|m| (m.id.to_string(), m)));
         for (id, was) in &items.gone {
             let Some(m) = list.get(id) else { continue };
-            if sum(&media_json((**m).clone())) == *was {
+            if self.is(Some(sum(&media_json((**m).clone()))), Some(*was)) {
                 list.take(id);
             } else {
                 self.inside(id, |l| l.clash(Why::Changed))?;
@@ -652,7 +673,8 @@ impl Laying {
         for (after, v) in &items.added {
             let new = self.item(v.clone(), &HashMap::new())?;
             match list.get(&new.id) {
-                Some(m) if **m == *new || same(&media_json((**m).clone()), &media_json((*new).clone())) => {}
+                Some(m) if **m == *new || sum(&media_json((**m).clone())) == sum(&media_json((*new).clone())) => {}
+                Some(_) if self.how == How::Over => list.set(new.id.clone().as_str(), new),
                 Some(_) => self.inside(&new.id, |l| l.clash(Why::There))?,
                 None => list.put(after.as_deref(), new.id.to_string(), new),
             }
@@ -701,7 +723,7 @@ impl Laying {
         let mut gone: HashSet<&str> = HashSet::new();
         for (id, was) in &items.gone {
             let Some(c) = all.find(id) else { continue };
-            if sum(&clip_json(c)) == *was {
+            if self.is(Some(sum(&clip_json(c))), Some(*was)) {
                 gone.insert(id);
             } else {
                 self.inside(id, |l| l.clash(Why::Changed))?;
@@ -731,8 +753,12 @@ impl Laying {
                 None => all.find(&new.id),
             };
             if let Some(c) = there {
-                if **c != *new && !same(&clip_json(c), v) {
-                    self.inside(&new.id, |l| l.clash(Why::There))?;
+                let other = **c != *new && !same(Some(&clip_json(c)), Some(v));
+                match &mut between {
+                    _ if !other => {}
+                    _ if self.how != How::Over => self.inside(&new.id, |l| l.clash(Why::There))?,
+                    Some(list) => list.set(new.id.clone().as_str(), new),
+                    None => all.position(&new.id).into_iter().for_each(|i| all.set(i, new.clone())),
                 }
                 continue;
             }
@@ -842,13 +868,13 @@ impl Change {
         if self.is_empty() {
             return Ok(p.clone());
         }
-        settled(p, Laying::lay(false, self, p).0?).map_err(Clash::together)
+        settled(p, Laying::lay(How::Whole, self, p).0?).map_err(Clash::together)
     }
 
     /// `p` with as much of this done to it as nothing is in the way of, and what was. (Nothing of
     /// it when the rest does not go together.)
     pub fn as_far_as_free(&self, p: &ValidProject) -> (ValidProject, Vec<Clash>) {
-        let (next, mut clashes) = Laying::lay(true, self, p);
+        let (next, mut clashes) = Laying::lay(How::Free, self, p);
         match next.and_then(|next| settled(p, next).map_err(Clash::together)) {
             Ok(next) => (next, clashes),
             Err(e) => {
@@ -861,8 +887,22 @@ impl Change {
     /// `p` with as much of this done to it as nothing is in the way of (which need not be a project
     /// that can be), if that is anything.
     pub(crate) fn part_on(&self, p: &Project) -> Option<Project> {
-        let next = Laying::lay(true, self, p).0.ok()?;
+        let next = Laying::lay(How::Free, self, p).0.ok()?;
         (!Change::between(p, &next).is_empty()).then_some(next)
+    }
+
+    /// Whether there is nothing between the two: told by the first clip that is another, where many are.
+    pub(crate) fn none_between(before: &Project, after: &Project) -> bool {
+        let other = |(a, b): (&Arc<Clip>, &Arc<Clip>)| {
+            !Arc::ptr_eq(a, b) && a != b && !same(Some(&clip_json(a)), Some(&clip_json(b)))
+        };
+        !before.clips.iter().zip(after.clips.iter()).any(other) && Change::between(before, after).is_empty()
+    }
+
+    /// `p` with everything this is about as it is after this, whatever it is in `p`. (That need not be a
+    /// project that can be either.)
+    pub(crate) fn over(&self, p: &Project) -> Project {
+        Laying::lay(How::Over, self, p).0.unwrap_or_else(|_| p.clone())
     }
 
     /// Takes out what this does inside the sequence nested in item `media`, with what is written
@@ -981,6 +1021,12 @@ fn media_between(before: &Project, after: &Project, luts: &mut Luts) -> Items<Me
     let new: HashSet<&str> = now.iter().map(|m| m.id.as_str()).collect();
     let gone = was.iter().filter(|m| !new.contains(m.id.as_str()));
     out.gone = gone.map(|m| (m.id.to_string(), sum(&media_json((**m).clone())))).collect();
+    // (Of the items that have changed, asked when the first nest among them is met.)
+    let used = OnceCell::new();
+    let uses = || {
+        let other = |m: &&Arc<Media>| m.nested_project.is_some() && old.get(m.id.as_str()).is_some_and(|o| !same(o, m));
+        nest::uses(&after.clips, &now.iter().filter(other).map(|m| m.id.as_str()).collect())
+    };
     for (i, m) in now.iter().enumerate() {
         let Some(o) = old.get(m.id.as_str()) else {
             out.added.push((i.checked_sub(1).map(|i| now[i].id.to_string()), media_json((**m).clone())));
@@ -999,7 +1045,7 @@ fn media_between(before: &Project, after: &Project, luts: &mut Luts) -> Items<Me
             if d.nested.is_some() {
                 // What follows from the nest is not told, but where it is something else.
                 let mut item = (***o).clone();
-                nest::put_in(&mut item, y, &after.clips, after.frame_rate);
+                nest::put_in(&mut item, y, used.get_or_init(uses).get(m.id.as_str()).copied(), after.frame_rate);
                 let follows = object(json(&bare(&item)));
                 for name in OF_THE_NEST {
                     if there(follows.get(name)) == there(b.get(name)) {

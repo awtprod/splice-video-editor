@@ -17,14 +17,18 @@
 //! Debug builds (every test) also run the full `validateProject` after each commit and require
 //! the same outcome, so the incremental checks are proven equivalent on every traced edit.
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
+use serde_json::Value;
+
 use super::{curves, requested_transition_length, transition_before};
 use crate::error::{Code, ModelError, Result, fail};
 use crate::ids::ClipId;
-use crate::schema::{Clip, ClipKind, Lane, Project, TrackRef, Transition};
+use crate::schema::{Clip, ClipKind, Lane, Media, Project, TrackRef, Transition};
 use crate::time::Time;
 use crate::valid::ValidProject;
 
@@ -167,13 +171,23 @@ fn validate_delta(before: &Project, after: &Project, delta: &Delta) -> Result<()
             *counts.entry(c.id.as_str()).or_default() += 1;
         }
     }
-    let has_media = |id: &str| after.media_by_id(id).is_some();
-    let media_value =
-        |id: &str| after.media_by_id(id).map(|m| std::borrow::Cow::Owned(crate::migrate::media_json(m, after)));
+    // (Found, and written out for the checks that ask what is in it, once for all clips of an item.)
+    let of: HashSet<&str, Fast> = delta.changed.iter().filter_map(|c| c.media_id.as_deref()).collect();
+    let items: HashMap<&str, (&Arc<Media>, OnceCell<Value>), Fast> = after
+        .media
+        .iter()
+        .filter(|m| of.contains(m.id.as_str()))
+        .map(|m| (m.id.as_str(), (m, OnceCell::new())))
+        .collect();
+    let has_media = |id: &str| items.contains_key(id) || after.media_by_id(id).is_some();
+    let media_value = |id: &str| match items.get(id) {
+        Some((m, v)) => Some(Cow::Borrowed(v.get_or_init(|| crate::migrate::media_json(m, after)))),
+        None => after.media_by_id(id).map(|m| Cow::Owned(crate::migrate::media_json(m, after))),
+    };
     let mut luts = crate::luts::Valid::default();
     for clip in &delta.changed {
         let taken = if many { counts[clip.id.as_str()] > 1 } else { after.clips.count_id(&clip.id) > 1 };
-        let mut shown = std::borrow::Cow::Borrowed(&**clip);
+        let mut shown = Cow::Borrowed(&**clip);
         if let Some(l) = clip.color.as_ref().and_then(|c| c.lut.as_ref()).and_then(|l| luts.stand_in(l))
             && let Some(color) = &mut std::sync::Arc::make_mut(shown.to_mut()).color
         {
