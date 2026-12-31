@@ -414,6 +414,8 @@ pub struct SpliceApp {
     /// A save that found another version in the project's file: asked about as soon as no other
     /// dialog is open.
     pub changed_file: Option<crate::writer::ChangedFile>,
+    /// Why the last save did not write the project's file.
+    pub(crate) unsaved: Option<String>,
     /// The project file marked as open in this window ([`crate::document::hold_open`]).
     open_mark: Option<(PathBuf, Option<std::fs::File>)>,
     /// Tests: folders and addresses to open are recorded here instead of opened.
@@ -654,6 +656,7 @@ impl SpliceApp {
             log_dir,
             errors: std::collections::VecDeque::new(),
             changed_file: None,
+            unsaved: None,
             open_mark: None,
             record_opens: None,
             pending: Vec::new(),
@@ -1146,6 +1149,7 @@ impl SpliceApp {
             self.dialog = Some(Dialog::Saving(target.clone()));
         }
         let job = self.doc.save_job(target.clone(), then)?;
+        self.unsaved = None;
         self.notify(format!("Saving {}…", target.display()));
         self.writer.send(job);
         Ok(())
@@ -1245,6 +1249,7 @@ impl SpliceApp {
                     }
                     Err(e) => {
                         self.show_error("Could not save the project", e.clone());
+                        self.unsaved = Some(e.clone());
                         self.doc.save_failed();
                         if let Some(then) = then {
                             self.save_kept_it(&then, &e);
@@ -1277,6 +1282,7 @@ impl SpliceApp {
                     self.doc.save_failed();
                     let why = changed.why();
                     self.notify_failure(format!("Could not save the project: {why}"));
+                    self.unsaved = Some(why.clone());
                     if let Some(then) = changed.then.take() {
                         // (What was called off while the save was on its way does not follow a later one.)
                         let off = self.agent.called_off.take().is_some_and(|c| c == then);

@@ -711,6 +711,32 @@ fn the_question_goes_with_a_save_elsewhere() {
     assert_eq!((video_tracks(&reopen(&path)), std::fs::read(&copy).unwrap()), (5, before));
 }
 
+/// The file asked about is still the project's own when it is gone by then, also through a linked folder.
+#[cfg(unix)]
+#[test]
+fn a_file_that_went_away_while_it_was_asked_about_is_saved() {
+    use splice_app::dialogs::Then;
+    let dir = common::scratch("sv-gone-linked");
+    let (real, link) = (dir.join("real"), dir.join("link"));
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let (_first, _, path) = two_windows(&real);
+    let mut second = common::app(&dir);
+    second.run(Command::Open(link.join("p.splice"))).unwrap();
+    let mut other = splice_app::document::Document::open(&path).unwrap();
+    other.editor.apply(splice_model::edit::ops::add_marker).unwrap();
+    other.save(None).unwrap();
+    second.run(Command::AddTrack(TrackKind::Video)).unwrap();
+    second.start_save(None, Some(Then::Quit)).unwrap();
+    common::settle(&mut second);
+    let asked = second.changed_file.take().expect("it asks");
+    std::fs::remove_file(&path).unwrap();
+    second.replace_changed(asked).unwrap();
+    common::settle(&mut second);
+    assert_eq!(video_tracks(&reopen(&path)), 6);
+    assert!(second.close_now, "and it goes on with quitting");
+}
+
 /// Under another name both versions are kept, and the new file is the document's own from then on.
 #[test]
 fn save_as_keeps_both_versions() {

@@ -303,9 +303,11 @@ fn save_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     if app.agent.outside.alone.is_some() {
         // (No window shows how it went, or waits for it.)
         app.wait_background(std::time::Duration::from_secs(60));
-        // (A project without changes is refused too, where the file holds another version.)
-        if app.doc.dirty() || app.status.as_ref().is_some_and(|s| s.error) {
-            let why = app.status.as_ref().map_or_else(String::new, |s| s.text.clone());
+        // (How the save itself went: other work ends in this time too, and may fail or change the project.)
+        if app.writer.pending > 0 {
+            return Err("The project is not saved yet: writing it takes long. Save again to see how it went.".into());
+        }
+        if let Some(why) = app.unsaved.take() {
             return Err(format!("The project was not saved. {why}"));
         }
         return Ok(Did::Said("Saved.".into()));
