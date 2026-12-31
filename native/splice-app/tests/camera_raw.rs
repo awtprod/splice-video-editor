@@ -640,6 +640,9 @@ fn looking_at_the_other_panels_numbers_edits_nothing() {
     let dir = common::scratch("raw-others");
     let film = common::media(&dir).h264;
     let long = [0.012_345_6, 0.0, 0.0, 0.112_345_6];
+    // (Known already: it would be measured beside all this, and go into the project when it is found.)
+    let noise = json!({"luma": 1.0, "lumaGrain": 100.0, "color": 1.0, "colorGrain": 100.0,
+        "levels": [1.0, 1.0, 1.0, 1.0, 1.0]});
     let mut c = clip("c", "f", 0.0);
     c.as_object_mut().unwrap().extend(
         json!({"opacity": 66.666_666, "volume": 33.333_333,
@@ -650,7 +653,7 @@ fn looking_at_the_other_panels_numbers_edits_nothing() {
                     "qualifier": {"luma": {"low": 10.123_45, "high": 50.987_65}}}]},
             "audioFx": {"boost": 1.234_567,
                 "eq": {"bands": [{"type": "peak", "freq": 1000.123, "q": 1.234_567, "gain": 3.456_789}]}},
-            "denoise": {"luma": 66.666_666, "color": 223.456_7},
+            "denoise": {"luma": 66.666_666, "color": 223.456_7, "noise": noise},
             "effects": {"key": {"color": "#00ff00", "similarity": 20.5, "choke": 1.25},
                 "crop": {"left": 10.123_456}}})
         .as_object()
