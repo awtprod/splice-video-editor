@@ -88,7 +88,7 @@ pub const PROJECT_FIELDS: [(&str, &str); 34] = [
 ];
 
 /// Clip fields and what the writer does with them.
-pub const CLIP_FIELDS: [&str; 54] = [
+pub const CLIP_FIELDS: [&str; 56] = [
     "id",
     "type",
     "track",
@@ -135,6 +135,8 @@ pub const CLIP_FIELDS: [&str; 54] = [
     "resolveItemId",
     "resolveFrames",
     "resolveFlags",
+    "resolveLut",
+    "resolveLutLoaded",
     "resolveTransitionId",
     "premiereTrack",
     "premiereIndex",
@@ -822,6 +824,20 @@ pub fn first_overlap(
     None
 }
 
+/// What another piece, or a copy, of an item takes along.
+#[derive(Debug, Default)]
+struct Carried {
+    /// The new item's id.
+    item_id: String,
+    /// Whether its copy of the grade is written (`None`: there is none).
+    grade: Option<bool>,
+    /// The same of the Fusion composition.
+    composition: Option<bool>,
+    /// The new item's own columns, and the other tables' rows.
+    columns: Row,
+    rows: Vec<(String, Row)>,
+}
+
 /// One Splice clip that will be on the timeline.
 #[derive(Debug, Clone)]
 pub struct Placed {
@@ -1462,7 +1478,7 @@ impl<'w, 's> Writer<'w, 's> {
             }
         }
         self.current_media = media.clone();
-        let base = self.baseline(entry_index)?;
+        let base = self.baseline(entry_index, project)?;
         self.base_clips = HashMap::new();
         for c in base.get("clips").and_then(Json::as_array).into_iter().flatten() {
             if let Some(c) = c.as_object()
@@ -1547,13 +1563,16 @@ impl<'w, 's> Writer<'w, 's> {
         Ok(())
     }
 
-    fn baseline(&mut self, entry_index: usize) -> SResult<Map<String, Json>> {
+    fn baseline(&mut self, entry_index: usize, project: &Map<String, Json>) -> SResult<Map<String, Json>> {
         let mut source = Map::new();
         source.insert("format".into(), Json::from("library"));
         // Read as the native editor reads it: a disabled clip keeps its own opacity there.
-        let was = std::mem::replace(&mut self.model.native, true);
+        let was = (self.model.native, self.model.work);
+        self.model.native = true;
+        // (A project from before grades, the mixer and Fusion titles were opened has none of them.)
+        self.model.work = truthy(project.get("resolveSource").and_then(|s| s.get(importer::WORK)));
         let read = importer::to_splice(self.model, entry_index as i64, None, source);
-        self.model.native = was;
+        (self.model.native, self.model.work) = was;
         match read {
             Ok(Json::Object(m)) => Ok(m),
             // Without it nothing says what was changed, or deleted.
@@ -1874,6 +1893,13 @@ impl<'w, 's> Writer<'w, 's> {
         let kind = match json::s(clip.get("type")) {
             Some("video") => "video",
             Some("audio") => "audio",
+            // A Fusion title opens as a title: its first piece is the item it was.
+            Some("title")
+                if json::s(clip.get("resolveItemId"))
+                    .is_some_and(|r| !claimed.contains(r) && timeline.item(r).is_some_and(|i| i.1 == "video")) =>
+            {
+                "video"
+            }
             _ => "",
         };
         let title = if truthy(clip.get("title")) {
@@ -1957,9 +1983,6 @@ impl<'w, 's> Writer<'w, 's> {
         let track_id = timeline.track_id(kind, number);
         let rid = json::s(clip.get("resolveItemId")).map(str::to_string);
         let mut seed = rid.as_ref().and_then(|r| timeline.item(r)).cloned();
-        if seed.is_some() && rid.as_ref().is_some_and(|r| claimed.contains(r)) {
-            seed = None;
-        }
         if let Some((_, skind, _, srow)) = &seed {
             let media_ref = rows::filled(srow, "MediaRef").map(str::to_string);
             // A clip whose media is no longer the item's own (Replace Clip, or a media made up in
@@ -1977,6 +2000,13 @@ impl<'w, 's> Writer<'w, 's> {
                 seed = None;
             }
         }
+        // Another piece or a copy of an item that is already in its place is a new item, with a copy
+        // of the first one's grade and Fusion composition.
+        let first = seed.take_if(|_| rid.as_ref().is_some_and(|r| claimed.contains(r)));
+        let carried = match &first {
+            Some((_, _, _, row)) if kind == "video" => Some(self.carried(row)?),
+            _ => None,
+        };
         let Some(track_id) = track_id else {
             let what = format!(
                 "Clips on tracks the Resolve timeline does not have (new tracks are not written){}",
@@ -1999,7 +2029,8 @@ impl<'w, 's> Writer<'w, 's> {
             self.report.at(NOT_WRITTEN, "Clips before the timeline start or shorter than one frame", place);
             return Ok(None);
         }
-        self.not_written(&clip, kind, seed.as_ref().map(|s| &s.3), &place);
+        let graded = carried.as_ref().is_some_and(|c| c.grade == Some(true));
+        self.not_written(&clip, kind, seed.as_ref().map(|s| &s.3), graded, &place);
         if let Some((sid, _, old_track, row)) = seed {
             claimed.insert(sid.clone());
             let mut update = Row::new();
@@ -2175,7 +2206,10 @@ impl<'w, 's> Writer<'w, 's> {
             );
             return Ok(None);
         };
-        let item_id = self.fresh();
+        let item_id = match &carried {
+            Some(c) => c.item_id.clone(),
+            None => self.fresh(),
+        };
         if kind == "audio" && json::int(clip.get("audioStream")).is_some_and(|s| s > 0) {
             self.report.at(NOT_WRITTEN, "New sound clips playing an audio stream other than the first", place);
             return Ok(None);
@@ -2215,7 +2249,31 @@ impl<'w, 's> Writer<'w, 's> {
             );
             skip_disabled = true;
         }
+        let new = self.inserts.len();
         self.inserts.push(("Sm2TiItem".into(), row));
+        if let Some(c) = carried {
+            for (had, kept, lost) in [
+                (
+                    c.grade,
+                    "Color page grades of cut and copied clips (each has a copy of its own)",
+                    "Color page grades of cut and copied clips that other parts of the project share",
+                ),
+                (
+                    c.composition,
+                    "Fusion compositions of cut and copied clips (each has a copy of its own; check the timing of one \
+                     that moves)",
+                    "Fusion compositions of cut and copied clips that other parts of the project share",
+                ),
+            ] {
+                match had {
+                    Some(true) => self.report.at(EXACT, kept, place.clone()),
+                    Some(false) => self.report.at(NOT_WRITTEN, lost, place.clone()),
+                    None => {}
+                }
+            }
+            self.inserts[new].1.extend(c.columns);
+            self.inserts.extend(c.rows);
+        }
         self.operations.insert("add_items".into());
         Ok(Some(Placed {
             clip,
@@ -2225,16 +2283,115 @@ impl<'w, 's> Writer<'w, 's> {
             s: start + rel,
             d: duration,
             i: source_in,
-            new: Some(self.inserts.len() - 1),
+            new: Some(new),
             view: Some(view),
             partners: Some(Vec::new()),
             skip_disabled,
         }))
     }
 
-    fn not_written(&mut self, clip: &Map<String, Json>, kind: &str, seed: Option<&Row>, place: &str) {
-        let base =
-            if seed.is_some() { self.base_clips.get(&json::key(clip.get("resolveItemId"))).cloned() } else { None };
+    /// The rows that give another piece, or a copy, of `item` its own grade and Fusion composition:
+    /// Resolve has them once for each item, also where two are the same.
+    fn carried(&mut self, item: &Row) -> SResult<Carried> {
+        const TABLE: &str = "ListMgt::LmVersionTable";
+        const VERSION: &str = "ListMgt::LmVersion";
+        const VERSIONS: &str = "ListMgt::LmVersion_ListMgt::LmVersionTable";
+        const COMPOSITION: &str = "Sm2TiCompositionTable";
+        let id_of = |table: &str| format!("{table}_id");
+        let mut out = Carried { item_id: self.fresh(), ..Carried::default() };
+        // A row that names a row this does not copy is not copied.
+        let shares = |row: &Row, own: &[&str]| {
+            row.iter().any(|(c, v)| {
+                !own.contains(&c.as_str())
+                    && matches!(v, Value::Text(t) if t.len() == 36 && t.bytes().filter(|b| *b == b'-').count() == 4)
+            })
+        };
+        let own_item = rows::pystr(rows::get(item, "Sm2TiItem_id"));
+
+        if let Some(old) = rows::filled(item, "pLmVerTable")
+            && self.seed.cols(VERSION).is_some()
+            && self.seed.cols(VERSIONS).is_some()
+            && let Some(mut table) = self.seed.row(TABLE, old)?
+        {
+            let versions = self.seed.rows(VERSION, &format!("{} = ?", q(&id_of(TABLE))), &[&old])?;
+            if versions.iter().any(|v| rows::int(v, "HasCorrection").is_some_and(|c| c != 0)) {
+                let links = self.seed.rows(VERSIONS, "DbOwner = ?", &[&old])?;
+                let known: Vec<String> = versions.iter().map(|v| rows::pystr(rows::get(v, &id_of(VERSION)))).collect();
+                let knows = |v: &Value| known.contains(&rows::pystr(v));
+                let mut whole = rows::text(&table, "Sm2TiItem_id") == Some(own_item.as_str())
+                    && knows(rows::get(&table, "pActive"))
+                    && links.iter().all(|l| knows(rows::get(l, "DbAssociate")))
+                    && !shares(&table, &[&id_of(TABLE), "pActive", "Sm2TiItem_id"])
+                    && !versions.iter().any(|v| shares(v, &[&id_of(VERSION), &id_of(TABLE)]))
+                    && self.holders(&id_of(TABLE), old, &[TABLE, VERSION])?.is_empty();
+                for v in &known {
+                    whole &= self.holders(&id_of(VERSION), v, &[VERSION])?.is_empty();
+                }
+                out.grade = Some(whole);
+                if whole {
+                    let new = self.fresh();
+                    let fresh: HashMap<String, String> = known.into_iter().map(|v| (v, self.fresh())).collect();
+                    let renew = |row: &mut Row, column: &str| {
+                        let v = fresh.get(&rows::pystr(rows::get(row, column))).cloned().unwrap_or_default();
+                        row.insert(column.into(), rows::t(v));
+                    };
+                    table.insert(id_of(TABLE), rows::t(new.clone()));
+                    table.insert("Sm2TiItem_id".into(), rows::t(out.item_id.clone()));
+                    renew(&mut table, "pActive");
+                    out.rows.push((TABLE.into(), table));
+                    for mut v in versions {
+                        renew(&mut v, &id_of(VERSION));
+                        v.insert(id_of(TABLE), rows::t(new.clone()));
+                        out.rows.push((VERSION.into(), v));
+                    }
+                    for mut l in links {
+                        renew(&mut l, "DbAssociate");
+                        l.insert("DbOwner".into(), rows::t(new.clone()));
+                        out.rows.push((VERSIONS.into(), l));
+                    }
+                    out.columns.insert("pLmVerTable".into(), rows::t(new));
+                }
+            }
+        }
+        if let Some(old) = rows::filled(item, "CompositionTable")
+            && let Some(mut table) = self.seed.row(COMPOSITION, old)?
+            && rows::blob(&table, "CompositionBA").is_some_and(|b| !b.is_empty())
+            && rows::int(&table, "ActiveCompositionIdx") != Some(-1)
+        {
+            let whole = rows::text(&table, "Sm2TiItem_id") == Some(own_item.as_str())
+                && !shares(&table, &[&id_of(COMPOSITION), "Sm2TiItem_id"])
+                && self.holders(&id_of(COMPOSITION), old, &[COMPOSITION])?.is_empty();
+            out.composition = Some(whole);
+            if whole {
+                let new = self.fresh();
+                table.insert(id_of(COMPOSITION), rows::t(new.clone()));
+                table.insert("Sm2TiItem_id".into(), rows::t(out.item_id.clone()));
+                out.rows.push((COMPOSITION.into(), table));
+                out.columns.insert("CompositionTable".into(), rows::t(new));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The tables with a row whose `column` is `id`, but for `known`.
+    fn holders(&self, column: &str, id: &str, known: &[&str]) -> SResult<Vec<String>> {
+        let mut out = Vec::new();
+        for (table, cols) in &self.seed.columns {
+            if !known.contains(&table.as_str())
+                && cols.iter().any(|c| c == column)
+                && !self.seed.rows(table, &format!("{} = ? LIMIT 1", q(column)), &[&id])?.is_empty()
+            {
+                out.push(table.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// `graded`: another piece or a copy of an item, with a copy of its grade.
+    fn not_written(&mut self, clip: &Map<String, Json>, kind: &str, seed: Option<&Row>, graded: bool, place: &str) {
+        let origin = self.base_clips.get(&json::key(clip.get("resolveItemId"))).cloned();
+        let shown_grade = origin.clone().filter(|_| graded || seed.is_some()).unwrap_or_default();
+        let base = origin.filter(|_| seed.is_some());
         let dflt = |field: &str, default: Option<Json>| default_of(field).or(default).unwrap_or(Json::Null);
         let was = |field: &str, default: Option<Json>| match &base {
             Some(b) => b.get(field).cloned().unwrap_or_else(|| dflt(field, default)),
@@ -2299,9 +2456,11 @@ impl<'w, 's> Writer<'w, 's> {
             );
         }
         let color = json::obj_or_empty(clip.get("color"));
-        let before_color = json::obj_or_empty(Some(&was("color", None)));
-        let mut tone: Vec<&String> = color
-            .keys()
+        let before_color = json::obj_or_empty(shown_grade.get("color"));
+        // (What was reset in Splice is only in the grade it was opened with.)
+        let keys: BTreeSet<&String> = color.keys().chain(before_color.keys()).collect();
+        let mut tone: Vec<&String> = keys
+            .into_iter()
             .filter(|k| !["lut", "lutName", "lutIntensity"].contains(&k.as_str()))
             .filter(|k| {
                 let neutral = match COLOR_FIELDS.iter().find(|(f, _)| f == k) {
@@ -2309,7 +2468,7 @@ impl<'w, 's> Writer<'w, 's> {
                     None if splice_model::grade::is_key(k) => Json::from(0.0),
                     None => Json::Null,
                 };
-                !same(&color[*k], before_color.get(*k).unwrap_or(&neutral))
+                !same(color.get(*k).unwrap_or(&neutral), before_color.get(*k).unwrap_or(&neutral))
             })
             .collect();
         tone.sort();
@@ -2325,8 +2484,19 @@ impl<'w, 's> Writer<'w, 's> {
                 format!("{place} ({})", tone.iter().map(|s| in_words(s)).collect::<Vec<_>>().join(", ")),
             );
         }
-        if truthy(color.get("lut")) && !same(&color["lut"], before_color.get("lut").unwrap_or(&Json::Null)) {
-            add("Splice LUTs (Resolve grades are not written)", place.into());
+        // (The LUT its grade ends in is read from Resolve's folder, and is known by its name.)
+        let lut = shown_grade.get("resolveLut").and_then(Json::as_str).map(super::grade::lut_name);
+        // (Its file's own name may differ: the case of its letters, a link.)
+        let loaded = clip.get("resolveLutLoaded").and_then(Json::as_str);
+        let title = color.get("lut").and_then(|c| c.get("title")).and_then(Json::as_str);
+        let its_own = lut.is_some() && title.is_some() && (title == lut || title == loaded);
+        let what = "Splice LUTs (Resolve grades are not written)";
+        if truthy(color.get("lut")) && !its_own {
+            add(what, place.into());
+        } else if its_own && !same(color.get("lutIntensity").unwrap_or(&Json::from(100)), &Json::from(100)) {
+            add(what, format!("{place} (its strength)"));
+        } else if lut.is_some() && !truthy(color.get("lut")) && truthy(clip.get("resolveLutLoaded")) {
+            add(what, format!("{place} (taken off)"));
         }
         for (field, what) in [
             ("fadeIn", "Clip fades (Resolve fade handles are not written)"),
@@ -2340,6 +2510,19 @@ impl<'w, 's> Writer<'w, 's> {
             ("audioStream", "Changes of the audio stream an existing clip plays"),
         ] {
             if (field == "audioStream" || field == "title") && seed.is_none() {
+                continue;
+            }
+            if field == "title" && json::s(clip.get("type")) == Some("title") {
+                let x = |c: Option<Json>| {
+                    c.and_then(|t| t.get("x").cloned()).filter(|x| truthy(Some(x))).unwrap_or(Json::from(0))
+                };
+                let moved = !same(&x(clip.get("transform").cloned()), &x(Some(was("transform", None))));
+                if moved || changed("title", None) || changed("titleStyle", None) {
+                    add(
+                        "The text, look and place of Fusion titles changed in Splice (Resolve keeps its own)",
+                        place.into(),
+                    );
+                }
                 continue;
             }
             if changed(field, None) {

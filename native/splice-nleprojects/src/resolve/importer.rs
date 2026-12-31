@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::{Map, Value as Json, json};
 
 use super::blobs::{self, BlobError, Budget, Kd};
+use super::fusion::Composition;
 use super::source::Source;
+use super::{fairlight, fusion, grade};
 use crate::py;
 use crate::xml::Element;
 use crate::{Error, Result};
@@ -19,7 +21,8 @@ thread_local! {
 
 /// Runs `open`, reading Resolve projects as the native editor shows them: it has a switch for a
 /// disabled clip, so a clip disabled in Resolve opens disabled with its own opacity (the reference
-/// has no such switch and makes it transparent).
+/// has no such switch and makes it transparent); and Color page grades, the Fairlight mixer and
+/// Fusion titles open as its own settings (the reference names them as not imported).
 pub fn for_native<T>(open: impl FnOnce() -> T) -> T {
     struct Back(bool);
     impl Drop for Back {
@@ -42,6 +45,11 @@ pub const MAX_TIMELINES: usize = 2_000;
 const MAX_VOLUME: f64 = 200.0;
 const TRACK_LOCKED: i64 = 0x1;
 const TRACK_OFF: i64 = 0x2;
+/// The mark in `resolveSource` of a project whose grades, mixer and Fusion titles were opened as
+/// Splice's settings.
+pub const WORK: &str = "work";
+/// An audio track that is on solo.
+const TRACK_SOLO: i64 = 0x20;
 const CLIP_OFF: i64 = 0x2;
 const MAX_SUMMARY_FOLDERS: usize = 4;
 const MAX_EXAMPLES: usize = 5;
@@ -314,6 +322,9 @@ pub struct Model<'a> {
     pub used_media: HashSet<String>,
     /// Read for the native editor ([`for_native`]).
     pub native: bool,
+    /// Grades, the mixer and Fusion titles open as Splice's own settings: for the native editor, but
+    /// for the timeline of a project it opened before it did so ([`WORK`]).
+    pub work: bool,
 }
 
 impl<'a> Model<'a> {
@@ -638,6 +649,7 @@ pub fn read(source: &Source) -> Result<Model<'_>> {
         handle_order: vec![],
         used_media: HashSet::new(),
         native: NATIVE.get(),
+        work: NATIVE.get(),
     };
     let project = &source.project;
     m.name = text(Some(project), "ProjectName").unwrap_or_else(|| "Resolve project".into());
@@ -1138,6 +1150,51 @@ fn clip_fx(model: &mut Model, item: &Element) -> Result<bool> {
     Ok(r.unwrap_or(false))
 }
 
+/// The colour settings of the grade a clip or a timeline has (`None`: it corrects nothing).
+fn graded(el: &Element, budget: &mut Budget) -> std::result::Result<Option<grade::Shown>, BlobError> {
+    if !filled(el, "pLmVerTable") {
+        return Ok(None);
+    }
+    let missing = || BlobError("it is not in the project, or larger than Splice reads".into());
+    let table = path(el, &["pLmVerTable", "ListMgt__LmVersionTable"]).ok_or_else(missing)?;
+    let active = text(Some(table), "pActive");
+    let mut versions = table
+        .find("Locals")
+        .into_iter()
+        .flat_map(|l| &l.children)
+        .flat_map(|e| &e.children)
+        .filter(|v| v.tag == "ListMgt__LmVersion");
+    // (Where it names one that is not here, none of the others is it.)
+    let version = match active.as_deref() {
+        Some(id) => versions.find(|v| v.get("DbId") == Some(id)),
+        None => versions.next(),
+    }
+    .ok_or_else(missing)?;
+    if !matches!(text(Some(version), "HasCorrection").as_deref(), Some("true" | "1")) {
+        return Ok(None);
+    }
+    let body = raw(Some(version), "Body")?.filter(|b| !b.is_empty()).ok_or_else(missing)?;
+    let body = blobs::unwrap(&body, budget, grade::MAX_MESSAGE)?;
+    grade::read(&body, budget).map(Some)
+}
+
+/// The Fusion composition a clip has.
+fn composed(item: &Element, budget: &mut Budget) -> std::result::Result<Option<Composition>, BlobError> {
+    if !filled(item, "CompositionTable") {
+        return Ok(None);
+    }
+    let table = path(item, &["CompositionTable", "Sm2TiCompositionTable"]);
+    let Some(data) = table.and_then(|t| t.find("CompositionBA")) else {
+        return Err(BlobError("it is not in the project, or larger than Splice reads".into()));
+    };
+    // (-1: none of them.)
+    let active = blobs::parse_int(text(table, "ActiveCompositionIdx").as_deref()).unwrap_or(0);
+    match (raw(Some(data), ".")?.filter(|b| !b.is_empty()), usize::try_from(active)) {
+        (Some(data), Ok(active)) => fusion::read(&data, active, budget).map(Some),
+        _ => Ok(None),
+    }
+}
+
 fn frames(item: &Element, tag: &str, default: Option<i64>) -> std::result::Result<(Option<i64>, f64), BlobError> {
     match text(Some(item), tag) {
         None => Ok((default, 0.0)),
@@ -1284,12 +1341,24 @@ pub fn to_splice(
     if let Some(label) = nested_label(timeline.kind).filter(|_| timeline.kind != "timeline") {
         w.add(format!("{tl_name} is a Resolve {label}; its angles or layers are opened as ordinary tracks."));
     }
+    // What grades, compositions and the mixer hold is counted apart from what the project needs, so
+    // that they cannot keep it from opening.
+    let mut work = Budget::default();
+    let mut mixer = None;
     if let Some(seq) = seq {
         let fields = match raw(Some(seq), "FieldsBlob").map_err(|e| Error::invalid(e.0))? {
             Some(d) if !d.is_empty() && blobs::is_keyed_dict(&d) => blobs::keyed_dict(&d).unwrap_or_default(),
             _ => blobs::KeyedDict::default(),
         };
-        if fields.get("FLStudioModelBA").is_some_and(kd_truthy) {
+        if model.work {
+            mixer = fields.get("FLStudioModelBA").and_then(Kd::as_bytes).filter(|b| !b.is_empty()).map(<[u8]>::to_vec);
+            if !matches!(graded(seq, &mut work), Ok(None)) {
+                w.add(format!("{tl_name}: the timeline’s own Color page grade is not imported."));
+            }
+            if !composed(seq, &mut work).is_ok_and(|c| c.is_none_or(|c| c.nothing())) {
+                w.add(format!("{tl_name}: the timeline’s own Fusion composition is not imported."));
+            }
+        } else if fields.get("FLStudioModelBA").is_some_and(kd_truthy) {
             w.add(format!("{tl_name}: Fairlight mixer settings, buses and track automation are not imported."));
         }
     }
@@ -1309,6 +1378,7 @@ pub fn to_splice(
     let mut track_flags = Map::new();
     let mut track_state = Map::new();
     let mut track_mix = Map::new();
+    let mut audio_labels: Vec<String> = Vec::new();
     let mut states: Vec<(&str, i64)> =
         vec![("disabled clips", 0), ("hidden tracks", 0), ("muted tracks", 0), ("locked tracks", 0)];
     let mut counts: BTreeMap<&str, usize> = [("video", 0), ("audio", 0)].into_iter().collect();
@@ -1410,6 +1480,9 @@ pub fn to_splice(
                 let number = *count;
                 let label = text(Some(track), "UserDefinedName")
                     .unwrap_or_else(|| format!("{}{number}", if kind == "video" { "Video " } else { "Audio " }));
+                if kind == "audio" {
+                    audio_labels.push(label.clone());
+                }
                 if number > MAX_TRACKS {
                     let n = track.find("Items").map(|i| i.children.len()).unwrap_or(0);
                     w.add(format!("{tl_name} · {label}: Splice edits up to {MAX_TRACKS} tracks of each kind; this track ({n} items) is not imported."));
@@ -1431,10 +1504,14 @@ pub fn to_splice(
                         state_set(&mut track_state, &key, "hidden");
                         bump(&mut states, "hidden tracks");
                     } else if f & TRACK_OFF != 0 {
-                        track_mix.insert(splice_track.to_string(), json!({"mute": true}));
+                        mix_set(&mut track_mix, splice_track, "mute", Json::Bool(true));
                         bump(&mut states, "muted tracks");
                     }
                     flags = Some(f & !(TRACK_LOCKED | TRACK_OFF));
+                    if model.work && kind == "audio" && f & TRACK_SOLO != 0 {
+                        mix_set(&mut track_mix, splice_track, "solo", Json::Bool(true));
+                        flags = flags.map(|f| f & !TRACK_SOLO);
+                    }
                 }
                 if let Some(f) = flags.filter(|f| *f != 0) {
                     w.add(format!("{tl_name} · {label}: the track carries other Resolve track flags ({f}) that Splice does not interpret."));
@@ -1538,7 +1615,23 @@ pub fn to_splice(
                             ));
                         }
                         let pretty = text(Some(item), "PrettyType");
-                        if tag == "Sm2TiGenerator"
+                        let composition = if model.work { composed(item, &mut work) } else { Ok(None) };
+                        let title = match &composition {
+                            Ok(Some(c)) if tag == "Sm2TiVideoClip" && pretty.as_deref() == Some("Fusion Title") => {
+                                c.title(size)
+                            }
+                            _ => None,
+                        };
+                        let is_title = title.is_some();
+                        if let Some((words, style)) = title {
+                            clip.insert("type".into(), Json::from("title"));
+                            clip.insert("mediaId".into(), Json::Null);
+                            clip.insert("title".into(), Json::from(words));
+                            clip.insert("titleStyle".into(), Json::Object(style));
+                            w.add(format!(
+                                "{place}: the Fusion title opens as a Splice title: its text, with a font, size, place and color close to its own. Its animation and other Fusion tools are not shown."
+                            ));
+                        } else if tag == "Sm2TiGenerator"
                             || (tag == "Sm2TiVideoClip" && pretty.as_deref() == Some("Fusion Title"))
                         {
                             let what = if pretty.as_deref() == Some("Fusion Title") {
@@ -1653,11 +1746,43 @@ pub fn to_splice(
                             Err(e) => return Err(Error::invalid(e.0)),
                             _ => {}
                         }
-                        if filled(item, "pLmVerTable") {
-                            w.add(format!("{place}: its Color page grade (nodes and versions) is not imported."));
+                        if !model.work {
+                            if filled(item, "pLmVerTable") {
+                                w.add(format!("{place}: its Color page grade (nodes and versions) is not imported."));
+                            }
+                            if filled(item, "CompositionTable") {
+                                w.add(format!("{place}: its Fusion composition is not imported."));
+                            }
                         }
-                        if filled(item, "CompositionTable") {
-                            w.add(format!("{place}: its Fusion composition is not imported."));
+                        match if model.work { graded(item, &mut work) } else { Ok(None) } {
+                            Ok(Some(shown)) => {
+                                clip.insert("color".into(), Json::Object(shown.color));
+                                if let Some(lut) = shown.lut {
+                                    clip.insert("resolveLut".into(), Json::from(lut));
+                                }
+                                if shown.approximate {
+                                    w.add(format!("{place}: its Color page grade opens as Splice’s own color settings, which are close to it, not exact."));
+                                }
+                                for what in shown.left_out {
+                                    w.add(format!("{place}: {what}"));
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => w.add(format!("{place}: its Color page grade could not be read ({}).", e.0)),
+                        }
+                        match composition {
+                            // (Said above, or changes nothing.)
+                            Ok(_) if is_title || pretty.as_deref() == Some("Fusion Title") => {}
+                            Ok(Some(c)) if !c.nothing() => {
+                                w.add(format!("{place}: its Fusion composition is not shown ({}).", c.describe()));
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                w.add(format!(
+                                    "{place}: its Fusion composition is not shown and could not be read ({}).",
+                                    e.0
+                                ));
+                            }
                         }
                         if clip_fx(model, item)? {
                             w.add(format!("{place}: its Fairlight clip effects are not imported."));
@@ -1695,6 +1820,33 @@ pub fn to_splice(
                     }
                 }
             }
+        }
+    }
+
+    let mut master_fx = Map::new();
+    if let Some(data) = mixer {
+        let read = blobs::qcompressed(&data, &mut work, fairlight::MAX_MODEL)
+            .and_then(|m| fairlight::read(&m, audio_labels.len()));
+        match read {
+            Ok(mixer) => {
+                for (i, mix) in mixer.tracks.into_iter().enumerate().take(MAX_TRACKS) {
+                    for (key, value) in mix {
+                        mix_set(&mut track_mix, -(i as i64 + 1), &key, value);
+                    }
+                }
+                master_fx = mixer.master;
+                for (track, what) in mixer.notes {
+                    match track.and_then(|t| audio_labels.get(t)) {
+                        Some(label) => w.add(format!("{tl_name} · {label}: {what}")),
+                        None => w.add(format!("{tl_name}: {what}")),
+                    }
+                }
+                w.add(format!("{tl_name}: Splice cannot tell whether the Fairlight mixer has automation. If it has, it is not imported."));
+            }
+            Err(e) => w.add(format!(
+                "{tl_name}: the Fairlight mixer could not be read ({}). Its settings, buses and automation are not imported.",
+                e.0
+            )),
         }
     }
 
@@ -1958,10 +2110,16 @@ pub fn to_splice(
     if !track_mix.is_empty() {
         project.insert("trackMix".into(), Json::Object(track_mix));
     }
+    if !master_fx.is_empty() {
+        project.insert("masterFx".into(), Json::Object(master_fx));
+    }
     if let Some(d) = drop {
         project.insert("dropFrame".into(), Json::Bool(d));
     }
     if let Some(Json::Object(s)) = project.get_mut("resolveSource") {
+        if model.work {
+            s.insert(WORK.into(), Json::from(1));
+        }
         s.insert("linkedMedia".into(), Json::from(linked_count));
         s.insert("summary".into(), Json::Array(summary));
     }
@@ -2009,6 +2167,12 @@ fn state_set(state: &mut Map<String, Json>, key: &str, what: &str) {
     }
 }
 
+fn mix_set(mix: &mut Map<String, Json>, track: i64, key: &str, value: Json) {
+    if let Some(m) = mix.entry(track.to_string()).or_insert_with(|| json!({})).as_object_mut() {
+        m.insert(key.into(), value);
+    }
+}
+
 fn bump(states: &mut [(&str, i64)], what: &str) {
     if let Some(s) = states.iter_mut().find(|(k, _)| *k == what) {
         s.1 += 1;
@@ -2019,7 +2183,12 @@ fn transition(t: &Transition, clips: &mut [Map<String, Json>], seconds: &dyn Fn(
     let style = t.style.clone().unwrap_or_else(|| "transition".into());
     let frames_of = |c: &Map<String, Json>, i: usize| c["resolveFrames"][i].as_i64().unwrap_or(0);
     let same: Vec<usize> = (0..clips.len())
-        .filter(|&i| clips[i]["track"].as_i64() == Some(t.track) && clips[i]["type"].as_str() == Some(&t.kind))
+        .filter(|&i| {
+            let kind = clips[i]["type"].as_str();
+            // (A title is on a video track.)
+            clips[i]["track"].as_i64() == Some(t.track)
+                && if t.kind == "audio" { kind == Some("audio") } else { kind != Some("audio") }
+        })
         .collect();
     let mut sorted = same.clone();
     sorted.sort_by_key(|&i| frames_of(&clips[i], 0));

@@ -35,6 +35,11 @@ pub const MAX_LOAD_BYTES: i64 = 384 * 1024 * 1024;
 pub const MAX_VALUE_BYTES: i32 = 32 * 1024 * 1024;
 /// Read deadline for one library.
 pub const MAX_READ_SECONDS: u64 = 120;
+/// Largest grade or Fusion composition read from a library: a clip's grade is far smaller unless it
+/// holds the masks and tracks Splice does not show.
+pub const MAX_WORK_BYTES: i64 = 16 * 1024 * 1024;
+/// Largest total of them. What is past either limit is named as not read; the project opens.
+pub const MAX_ALL_WORK_BYTES: i64 = 128 * 1024 * 1024;
 /// SQLite's header.
 pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\x00";
 
@@ -606,6 +611,80 @@ pub struct Layout<'c> {
     /// What the expanded tree may still hold: a row that many rows refer to is copied into the tree
     /// once for each of them.
     tree_left: i64,
+    work: Option<Work>,
+    /// What grades and compositions may still hold.
+    work_left: i64,
+}
+
+/// The grades and Fusion compositions of a library's clips and timelines, by the id of their table.
+#[derive(Default)]
+struct Work {
+    /// A version table's version in use, and whether it corrects anything, with its body (`None`:
+    /// over [`MAX_WORK_BYTES`]).
+    grades: HashMap<String, (String, bool, Option<Vec<u8>>)>,
+    /// A composition table's compositions and the one in use.
+    compositions: HashMap<String, (i64, Option<Vec<u8>>)>,
+}
+
+impl Work {
+    /// Reads them. A table that cannot be read has none: its clips say so, and the project opens.
+    fn read(rows: &Rows) -> Work {
+        let mut out = Work::default();
+        if rows.tables.contains("ListMgt::LmVersionTable") && rows.tables.contains("ListMgt::LmVersion") {
+            let _ = out.read_grades(rows.conn);
+        }
+        if rows.tables.contains("Sm2TiCompositionTable") {
+            let _ = out.read_compositions(rows.conn);
+        }
+        out
+    }
+
+    fn read_grades(&mut self, conn: &Connection) -> rusqlite::Result<()> {
+        // (The length of a value is read without the value.)
+        let mut stmt = conn.prepare(
+            "SELECT t.\"ListMgt::LmVersionTable_id\", t.\"pActive\", v.\"HasCorrection\", \
+             CASE WHEN v.\"HasCorrection\" AND length(v.\"Body\") <= ?1 THEN v.\"Body\" END \
+             FROM \"ListMgt::LmVersionTable\" t JOIN \"ListMgt::LmVersion\" v \
+             ON v.\"ListMgt::LmVersion_id\" = t.\"pActive\" LIMIT ?2",
+        )?;
+        let mut rows = stmt.query([MAX_WORK_BYTES, MAX_ROWS])?;
+        let mut left = MAX_ALL_WORK_BYTES;
+        while let Some(r) = rows.next()? {
+            let (Some(table), Some(version)) = (text_at(r, 0), text_at(r, 1)) else { continue };
+            let corrects = matches!(r.get_ref(2)?, ValueRef::Integer(n) if n != 0);
+            let body = blob_at(r, 3, &mut left);
+            self.grades.insert(table, (version, corrects, body));
+        }
+        Ok(())
+    }
+
+    fn read_compositions(&mut self, conn: &Connection) -> rusqlite::Result<()> {
+        let mut stmt = conn.prepare(
+            "SELECT \"Sm2TiCompositionTable_id\", \"ActiveCompositionIdx\", \
+             CASE WHEN coalesce(length(\"CompositionBA\"), 0) <= ?1 THEN coalesce(\"CompositionBA\", x'') END \
+             FROM \"Sm2TiCompositionTable\" LIMIT ?2",
+        )?;
+        let mut rows = stmt.query([MAX_WORK_BYTES, MAX_ROWS])?;
+        let mut left = MAX_ALL_WORK_BYTES;
+        while let Some(r) = rows.next()? {
+            let Some(table) = text_at(r, 0) else { continue };
+            let active = if let ValueRef::Integer(n) = r.get_ref(1)? { n } else { 0 };
+            let data = blob_at(r, 2, &mut left);
+            self.compositions.insert(table, (active, data));
+        }
+        Ok(())
+    }
+}
+
+fn text_at(r: &rusqlite::Row, i: usize) -> Option<String> {
+    let t = r.get_ref(i).ok()?.as_str().ok()?.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+fn blob_at(r: &rusqlite::Row, i: usize, left: &mut i64) -> Option<Vec<u8>> {
+    let b = r.get_ref(i).ok()?.as_blob().ok()?;
+    *left -= b.len() as i64;
+    (*left >= 0).then(|| b.to_vec())
 }
 
 impl<'c> Layout<'c> {
@@ -618,6 +697,49 @@ impl<'c> Layout<'c> {
             placed: HashSet::new(),
             elements: 0,
             tree_left: super::limits::get("MAX_LOAD_BYTES", MAX_LOAD_BYTES),
+            work: None,
+            work_left: MAX_ALL_WORK_BYTES,
+        }
+    }
+
+    /// Puts the grade and the Fusion composition a clip or a timeline names under it, as a `.drp`
+    /// holds them. One that cannot be had is there without its data.
+    fn hold_work(&mut self, node: &mut Element) {
+        let work = self.work.get_or_insert_with(|| Work::read(&self.rows));
+        let mut hold = |data: &Option<Vec<u8>>, tag: &str| {
+            let b = data.as_ref().filter(|b| b.len() as i64 <= self.work_left)?;
+            self.work_left -= b.len() as i64;
+            let mut e = Element::new(tag);
+            e.raw = Some(b.clone());
+            Some(e)
+        };
+        if let Some(column) = node.find_mut("pLmVerTable")
+            && let Some(id) = column.text.as_deref().map(|t| t.trim().to_string())
+            && let Some((active, corrects, body)) = work.grades.get(&id)
+        {
+            let mut version = Element::new("ListMgt__LmVersion");
+            version.set("DbId", active);
+            version.children.push(Element::leaf("HasCorrection", if *corrects { "true" } else { "false" }));
+            version.children.extend(hold(body, "Body"));
+            let mut element = Element::new("Element");
+            element.children.push(version);
+            let mut locals = Element::new("Locals");
+            locals.children.push(element);
+            let mut table = Element::new("ListMgt__LmVersionTable");
+            table.set("DbId", &id);
+            table.children.push(Element::leaf("pActive", active));
+            table.children.push(locals);
+            column.children.push(table);
+        }
+        if let Some(column) = node.find_mut("CompositionTable")
+            && let Some(id) = column.text.as_deref().map(|t| t.trim().to_string())
+            && let Some((active, data)) = work.compositions.get(&id)
+        {
+            let mut table = Element::new("Sm2TiCompositionTable");
+            table.set("DbId", &id);
+            table.children.push(Element::leaf("ActiveCompositionIdx", &active.to_string()));
+            table.children.extend(hold(data, "CompositionBA"));
+            column.children.push(table);
         }
     }
 
@@ -770,7 +892,9 @@ impl<'c> Layout<'c> {
             && self.has("Sm2Sequence", &seq_id)?
         {
             let mut holder = Element::new("Sequence");
-            holder.children.push(self.element("Sm2Sequence", &seq_id, Some("Sm2Sequence"), &[])?);
+            let mut sequence = self.element("Sm2Sequence", &seq_id, Some("Sm2Sequence"), &[])?;
+            self.hold_work(&mut sequence);
+            holder.children.push(sequence);
             parent.children.push(holder);
         }
         Ok(())
@@ -850,7 +974,9 @@ impl<'c> Layout<'c> {
                         if self.has("Sm2TiItem", &iid)? && !self.placed.contains(&("item", iid.clone())) {
                             self.placed.insert(("item", iid.clone()));
                             let mut e = Element::new("Element");
-                            e.children.push(self.element("Sm2TiItem", &iid, None, &[])?);
+                            let mut item = self.element("Sm2TiItem", &iid, None, &[])?;
+                            self.hold_work(&mut item);
+                            e.children.push(item);
                             items.children.push(e);
                         }
                     }
