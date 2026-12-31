@@ -86,9 +86,10 @@ impl Room {
                 }
             },
         };
+        let was = p.editor.project().clone();
         p.editor.absorb(&moved.change).expect("what is told fits the project that is open");
         if moved.lost.is_some() {
-            p.editor.forget_lost();
+            p.editor.forget_lost(&was);
         }
         p.told.extend(moved.lost);
         true

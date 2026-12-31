@@ -171,6 +171,33 @@ fn a_new_project_waits_for_what_others_have_done_meanwhile() {
     assert_eq!(clips(&guest, "V1").len(), 2);
 }
 
+/// The question about unsaved work was answered before a timeline of another program is looked into:
+/// that was before the others went on.
+#[test]
+fn a_project_of_another_program_waits_for_it_too() {
+    let Some((mut h, mut guest)) = shared("together-foreign") else { return };
+    let path = std::path::PathBuf::from("/none/timeline.prproj");
+    let (kind, name) = (splice_app::interchange::Kind::Premiere, "timeline".into());
+    let found = splice_app::interchange::Inspected {
+        path: path.clone(),
+        kind,
+        name,
+        sequences: vec!["One".into()],
+        warnings: vec![],
+    };
+    let a = h.state_mut();
+    (a.open_settled, a.dialog) = (Some(path), Some(Dialog::ForeignPick(Box::new(found), 0)));
+    h.step();
+    delete_the_first(&mut guest);
+    both(&mut h, &mut guest, "the other's work", |a, _| a.doc.dirty());
+    click(&mut h, "Open");
+    assert!(
+        matches!(h.state().dialog, Some(Dialog::Unsaved(Then::OpenForeign(..)))),
+        "it is not gone without a question"
+    );
+    assert_eq!(clips(h.state(), "V1").len(), 2);
+}
+
 /// The window is closed while the pointer is held down, so that nothing has come in for a moment.
 #[test]
 fn a_window_that_is_closed_asks_about_what_others_did_last() {

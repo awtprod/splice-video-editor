@@ -347,6 +347,31 @@ mod tests {
         assert!(news.tell().is_none());
     }
 
+    /// What there is one of in a sequence has the name of the tool for it, and a clip's markers their own.
+    #[test]
+    fn settings_and_the_markers_of_clips_are_news_by_name() {
+        let clip = |name: &str| {
+            json!({ "id": "a", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 5, "in": 0,
+                "markers": [{ "id": "k1", "time": 1, "name": name }, { "id": "k2", "time": 2, "name": "Two" }] })
+        };
+        let project = |width: u32, marker: &str| {
+            let v = json!({ "name": "Film", "width": width, "height": 1080, "fps": 25, "clips": [clip(marker)],
+                "media": [{ "id": "m", "name": "A", "src": "/a.mov", "type": "video", "duration": 60 }] });
+            let read = splice_model::migrate::import_reference(&v, Default::default());
+            read.and_then(|i| i.valid()).expect("valid")
+        };
+        let (a, b) = (project(1920, "One"), project(1280, "Uno"));
+        let mut news = News::default();
+        news.add(&Change::between(&a, &b), &note(1), &a, &b);
+        let about = |tool: &str, args: Value| news.concerns(tool, &args, &[], true).is_some();
+        assert!(about("set_sequence", json!({ "width": 1080 })) && !about("set_marks", json!({ "clear": true })));
+        assert!(
+            about("change_marker", json!({ "marker": "k1" })) && !about("change_marker", json!({ "marker": "k2" }))
+        );
+        // (It is still where it was, but not what it was.)
+        assert!(about("set_clip", json!({ "clip": "a" })) && !about("split", json!({ "at": [1.0] })));
+    }
+
     #[test]
     fn more_than_can_be_told_apart_is_about_everything_until_the_next_look() {
         let (a, b) = (project(&[("c1", "One")], 1.0), project(&[("c1", "Uno")], 1.0));

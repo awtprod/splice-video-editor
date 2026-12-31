@@ -638,6 +638,14 @@ mod tests {
     }
 
     #[test]
+    fn an_invitation_says_whether_it_leads_anywhere_else() {
+        let from =
+            |hosts: &[&str]| Key::new().expect("a key").invitation(hosts.iter().map(|h| h.to_string()).collect(), 9);
+        assert!(from(&[]).here().is_here() && !from(&["192.0.2.7"]).is_here());
+        assert!(!from(&["127.0.0.1", "192.0.2.7"]).is_here());
+    }
+
+    #[test]
     fn who_is_not_let_in_yet_has_so_long_however_they_go_on() {
         let (mut host, mut guest) = two(&Key::new().expect("a key"));
         let began = Instant::now();

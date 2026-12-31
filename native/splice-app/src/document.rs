@@ -117,7 +117,7 @@ pub use splice_engine::reference::ProbedColour;
 
 impl Document {
     /// Every editor that is open: those around the open sequence, and its own.
-    fn editors(&mut self) -> impl Iterator<Item = &mut Editor> {
+    pub(crate) fn editors(&mut self) -> impl Iterator<Item = &mut Editor> {
         self.nests.iter_mut().map(|f| &mut f.parent).chain([&mut self.editor])
     }
 

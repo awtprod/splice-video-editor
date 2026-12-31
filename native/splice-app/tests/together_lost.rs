@@ -180,6 +180,12 @@ fn a_copy_saved_while_the_line_is_lost_leaves_the_names_of_files_alone() {
     guest.run(Command::SaveAs(copy.clone())).expect("a copy");
     common::settle(&mut guest);
     assert_ne!(names(guest.doc.project()), before, "the copy names them from its own folder");
+    let mut other = common::app(&dir);
+    let mut elsewhere = || {
+        other.run(Command::Open(copy.clone())).expect("opened");
+        said(&other).contains("open in another window")
+    };
+    assert!(elsewhere());
     split(&mut guest, 1.0);
     wire.deaf.store(false, Ordering::Release);
     until(&mut [&mut host, &mut guest], "being back", |a| !lost(a[1]));
@@ -189,6 +195,7 @@ fn a_copy_saved_while_the_line_is_lost_leaves_the_names_of_files_alone() {
     }
     assert_eq!((guest.doc.path.clone(), guest.doc.source_path.clone()), (None, Some(film)));
     assert_eq!(guest.doc.title(), "film (shared)");
+    assert!(!elsewhere(), "no window has the copy open any more");
     // Also where undo leads; and the copy is a project of its own.
     guest.run(Command::Action(Action::Undo)).expect("undo");
     guest.run(Command::Action(Action::Undo)).expect("undo");
@@ -324,6 +331,9 @@ fn an_agent_looks_again_before_it_changes_what_others_have_changed() {
         for _ in 0..2 {
             assert!(c.call_all(&[cut(4.5), cut(5.0)]).iter().all(stopped));
         }
+        // Nor what a look shows that was asked for with it.
+        let got = c.call_all(&[("list_clips", json!({})), cut(4.5)]);
+        assert!(got[0].is_ok() && stopped(&got[1]), "{got:?}");
         // What is about something else goes on, and is told of it once.
         assert!(c.call("add_marker", json!({ "at": 0.2, "name": "A" })).is_ok());
         look(&mut c);

@@ -683,6 +683,7 @@ impl SpliceApp {
 
     /// Lays into the open sequences what the others did.
     fn take_in(&mut self, moved: Moved) {
+        let was = self.doc.levels();
         if !moved.change.is_empty()
             && let Err(clash) = self.absorb(&moved.change)
         {
@@ -694,8 +695,7 @@ impl SpliceApp {
             }
         }
         if let Some(why) = moved.lost {
-            let around = self.doc.nests.iter_mut().map(|f| &mut f.parent);
-            around.chain([&mut self.doc.editor]).for_each(|e| e.forget_lost());
+            self.doc.editors().zip(&was).for_each(|(e, was)| e.forget_lost(was));
             self.notify_failure(format!("Your last change was not kept. {why}"));
             if let Some(at) = self.together.at.as_deref_mut() {
                 at.refused = Some(why);
@@ -863,8 +863,7 @@ impl SpliceApp {
                         }
                         at.welcomed(*w);
                         self.mark_open();
-                        let levels = self.doc.nests.iter_mut().map(|f| &mut f.parent).chain([&mut self.doc.editor]);
-                        levels.for_each(|e| e.ids = ids.clone());
+                        self.doc.editors().for_each(|e| e.ids = ids.clone());
                         self.notify("You are back in the shared project.");
                         self.take_in(moved);
                     }

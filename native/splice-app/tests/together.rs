@@ -14,6 +14,7 @@ use splice_app::commands::Command;
 use splice_app::keymap::Action;
 use splice_app::together::{Do, find};
 use splice_model::Time;
+use splice_model::edit::project_ops::ClipLook;
 use splice_together::line::Invitation;
 
 #[test]
@@ -175,6 +176,26 @@ fn others_work_in_and_around_a_nest_that_is_open() {
     assert_eq!(guest.doc.editor.undo_depth(), depth);
     host.exit_nest().expect("out of it");
     same(&mut [&mut host, &mut guest]);
+
+    // The host was first with the same number of the same clip, while the guest is on the way into it:
+    // the guest's step around it is none, so what the host does with that later is not undone by it.
+    let around: splice_model::ClipId = clips(&host, "V1")[0].as_str().into();
+    let opacity = |v: f64| {
+        let look = ClipLook { opacity: Some(v), ..Default::default() };
+        Command::SetLook(around.clone(), look)
+    };
+    let (was, before) = (root(&host).clip(&around).unwrap().opacity, guest.doc.editor.undo_depth());
+    host.run(opacity(50.0)).expect("the host's");
+    guest.run(opacity(20.0)).expect("the guest's");
+    guest.enter_nest(&nest).expect("into it");
+    assert_eq!(guest.doc.nests[0].parent.undo_depth(), before + 1);
+    same(&mut [&mut host, &mut guest]);
+    assert!(said(&guest).contains("was not kept"), "{}", said(&guest));
+    assert_eq!(guest.doc.nests[0].parent.undo_depth(), before);
+    guest.exit_nest().expect("out of it");
+    host.run(Command::Action(Action::Undo)).expect("undo");
+    same(&mut [&mut host, &mut guest]);
+    assert_eq!(guest.doc.project().clip(&around).unwrap().opacity, was);
 
     // It is deleted while the guest is in it, with something done there a moment ago.
     guest.enter_nest(&nest).expect("into it");
