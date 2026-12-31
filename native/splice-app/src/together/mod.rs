@@ -313,8 +313,7 @@ impl SpliceApp {
         let mut posted = find::Posted::new(&self.config_dir, self.shared_title(), file.clone(), agents);
         posted.write(&sharing.invitation().here());
         let mut at = Shared::new(way, seat);
-        at.members =
-            vec![Member { id: HOST, name: self.together_name(), agent: false, place: Place::default() }];
+        at.members = vec![Member { id: HOST, name: self.together_name(), agent: false, place: Place::default() }];
         at.host = Some(Host { sharing, posted, file });
         self.together.at = Some(Box::new(at));
         self.notify("This project is shared now: others on this computer can join it.");
@@ -550,15 +549,13 @@ impl SpliceApp {
                     }
                 }
             }
-            Tell::Welcome(w) => {
-                match at.seat.again(w.you, w.project.clone(), &root) {
-                    Ok(moved) => {
-                        at.welcomed(*w);
-                        self.take_in(moved);
-                    }
-                    Err(e) => self.over(format!("What the others have cannot be opened here: {}", e.message)),
+            Tell::Welcome(w) => match at.seat.again(w.you, w.project.clone(), &root) {
+                Ok(moved) => {
+                    at.welcomed(*w);
+                    self.take_in(moved);
                 }
-            }
+                Err(e) => self.over(format!("What the others have cannot be opened here: {}", e.message)),
+            },
             Tell::Members(now) => self.members_are(now),
             Tell::Place(who, place) => {
                 if let Some(m) = at.members.iter_mut().find(|m| m.id == who) {
@@ -710,7 +707,9 @@ impl SpliceApp {
         at.lost = Some(Lost { since: now, next: now, trying: None });
         // (Until it is back, nobody else has what is done here.)
         self.keep_a_copy();
-        self.notify_failure("The connection to the shared project is lost. Splice is trying to get back in: you can go on working.");
+        self.notify_failure(
+            "The connection to the shared project is lost. Splice is trying to get back in: you can go on working.",
+        );
     }
 
     /// Gets back into the project after the line was lost.

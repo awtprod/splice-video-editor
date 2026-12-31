@@ -261,7 +261,8 @@ impl Server {
                 return Reaction::Say(e);
             }
         };
-        let client = [&m["params"]["clientInfo"], &m["params"]["_meta"][CLIENT_KEY]].into_iter().find(|c| c.is_object());
+        let client =
+            [&m["params"]["clientInfo"], &m["params"]["_meta"][CLIENT_KEY]].into_iter().find(|c| c.is_object());
         if let (Some(named), Some(c)) = (&self.joined, client)
             && let Some(name) = c["title"].as_str().or(c["name"].as_str())
         {

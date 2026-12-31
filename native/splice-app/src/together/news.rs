@@ -77,7 +77,8 @@ impl About {
             Value::Object(fields) => {
                 // (From one time to another is everything in between.)
                 let times = fields.iter().filter(|(k, _)| TIMES.contains(&k.as_str())).filter_map(|(_, v)| v.as_f64());
-                let ends = times.fold(None, |s: Option<(f64, f64)>, t| Some(s.map_or((t, t), |(a, b)| (a.min(t), b.max(t)))));
+                let ends =
+                    times.fold(None, |s: Option<(f64, f64)>, t| Some(s.map_or((t, t), |(a, b)| (a.min(t), b.max(t)))));
                 self.spans.extend(ends);
                 fields.iter().for_each(|(k, v)| self.read(v, k));
             }

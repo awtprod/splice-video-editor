@@ -246,7 +246,9 @@ fn chosen(want: &Want, all: Vec<find::Found>) -> Result<Invitation, String> {
     let which = name.map(|n| format!(" called “{n}”")).unwrap_or_default();
     match (open.as_slice(), shut.as_slice()) {
         ([one], _) => Ok(one.invitation.clone()),
-        ([], []) => Err(format!("No project{which} is shared on this computer. Ask the user to share the one they have open. {how}")),
+        ([], []) => Err(format!(
+            "No project{which} is shared on this computer. Ask the user to share the one they have open. {how}"
+        )),
         ([], [f, ..]) => {
             Err(format!("“{}” is shared, but AI agents are not let in. The user can allow it. {how}", f.name))
         }
@@ -352,12 +354,15 @@ impl SpliceApp {
             a.doing.clear();
             if self.together.at.is_none() {
                 let why = a.over.take().unwrap_or_else(|| NOT_IN.into());
-                return got.and(Err(format!("{why} What this call did may not have reached the others. {JOINS_AGAIN}")));
+                return got
+                    .and(Err(format!("{why} What this call did may not have reached the others. {JOINS_AGAIN}")));
             }
         }
         let Some(at) = self.together.at.as_deref_mut() else { return got };
         let got = match at.refused.take() {
-            Some(why) => Err(format!("This was not kept, and nothing of it is in the project. {why} Read the project again before you go on.")),
+            Some(why) => Err(format!(
+                "This was not kept, and nothing of it is in the project. {why} Read the project again before you go on."
+            )),
             None => got,
         };
         let Some(news) = at.news.tell() else { return got };
@@ -367,4 +372,3 @@ impl SpliceApp {
         }
     }
 }
-

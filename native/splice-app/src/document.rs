@@ -253,11 +253,18 @@ impl Document {
         {
             return root.clone();
         }
-        let mut child = self.project().to_project();
+        // (A nest in which nothing was done is as it stands in the sequence around it, as when it is
+        // left: written back all the same, its length would be worked out anew.)
+        let mut root = Ok(self.project().clone());
         for f in self.nests.iter().rev() {
-            child = splice_model::edit::nest::with_nest(&f.parent.project().to_project(), &f.media, &child);
+            let Ok(child) = &root else { break };
+            root = if ValidProject::ptr_eq(child, &f.entered) || *child == f.entered {
+                Ok(f.parent.project().clone())
+            } else {
+                ValidProject::check(splice_model::edit::nest::with_nest(f.parent.project(), &f.media, child))
+            };
         }
-        let root = ValidProject::check(child).map_err(|e| {
+        let root = root.map_err(|e| {
             log::warn!("the open nests do not write back: {}", e.message);
             format!("The open nested sequences cannot be written back into the project: {}.", e.message)
         });
@@ -279,7 +286,9 @@ impl Document {
     /// The window title's name.
     pub fn title(&self) -> String {
         let name = match &self.path {
-            None if self.shared => format!("{} (shared)", self.suggested_name().trim_end_matches(&format!(".{EXTENSION}"))),
+            None if self.shared => {
+                format!("{} (shared)", self.suggested_name().trim_end_matches(&format!(".{EXTENSION}")))
+            }
             Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             None if !self.project().name.is_empty() => self.project().name.clone(),
             None => "Untitled".into(),
@@ -307,7 +316,11 @@ impl Document {
         if let Some(source) = &self.source_path
             && same_file(source, &path)
         {
-            let what = if self.origin == Origin::New { "project this is a copy of" } else { "reference project this was opened from" };
+            let what = if self.origin == Origin::New {
+                "project this is a copy of"
+            } else {
+                "reference project this was opened from"
+            };
             return Err(format!(
                 "{} is the {what}; Splice does not write over it. Choose another name.",
                 path.display()

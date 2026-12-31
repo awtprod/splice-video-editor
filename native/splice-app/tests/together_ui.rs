@@ -18,7 +18,12 @@ use splice_app::together::tools::{AsAgent, Want};
 use splice_app::together::{Do, find};
 use splice_model::Time;
 
-fn both(h: &mut Harness<'_, SpliceApp>, guest: &mut SpliceApp, what: &str, done: impl Fn(&SpliceApp, &SpliceApp) -> bool) {
+fn both(
+    h: &mut Harness<'_, SpliceApp>,
+    guest: &mut SpliceApp,
+    what: &str,
+    done: impl Fn(&SpliceApp, &SpliceApp) -> bool,
+) {
     let late = Instant::now() + Duration::from_secs(60);
     while !done(h.state(), guest) {
         assert!(Instant::now() < late, "{what} did not happen");
@@ -78,7 +83,9 @@ fn a_project_is_shared_with_a_click_and_everybody_is_seen() {
     });
     let calls = std::thread::spawn(move || {
         let clip = ids[2].clone();
-        agent.call("claim_work", json!({ "what": "tighten the last scene", "clips": [clip], "from": 4.0, "to": 6.0 })).expect("taken on");
+        agent
+            .call("claim_work", json!({ "what": "tighten the last scene", "clips": [clip], "from": 4.0, "to": 6.0 }))
+            .expect("taken on");
         agent.call("split", json!({ "at": [5.0], "clips": [clip] })).expect("cut");
         agent
     });
@@ -94,7 +101,9 @@ fn a_project_is_shared_with_a_click_and_everybody_is_seen() {
         let at = |t: Time| a.together.at.as_ref().unwrap().members.iter().any(|m| m.place.time == t);
         at(there) && at(last)
     };
-    both(&mut h, &mut guest, "their being seen", |a, g| sees(a) && a.doc.project().clips.len() == g.doc.project().clips.len());
+    both(&mut h, &mut guest, "their being seen", |a, g| {
+        sees(a) && a.doc.project().clips.len() == g.doc.project().clips.len()
+    });
     h.step();
     shoot(&mut h, "together-3-others");
     h.get_by_label("Copy the command for Claude Code");

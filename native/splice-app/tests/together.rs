@@ -96,7 +96,8 @@ fn two_windows_edit_one_project_and_each_undoes_its_own() {
     let mut host = sharing(&dir);
     assert_eq!(find::here(&host.config_dir)[0].name, "Untitled");
     let mut guest = joined(&dir, &mut host);
-    let names = |a: &SpliceApp| a.together.at.as_ref().unwrap().members.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+    let names =
+        |a: &SpliceApp| a.together.at.as_ref().unwrap().members.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
     until(&mut [&mut host, &mut guest], "knowing one another", |a| names(a[0]) == ["Host", "Guest"]);
     assert_eq!(names(&guest), ["Host", "Guest"]);
     let v1 = clips(&host, "V1");
@@ -230,7 +231,8 @@ fn others_work_in_and_around_a_nest_that_is_open() {
     assert_eq!(guest.doc.editor.undo_depth(), 1);
     guest.run(Command::Action(Action::Undo)).expect("undo");
     same(&mut [&mut host, &mut guest]);
-    let nested = |a: &SpliceApp| a.doc.project().media_by_id(&nest).unwrap().nested_project.as_ref().unwrap().clips.len();
+    let nested =
+        |a: &SpliceApp| a.doc.project().media_by_id(&nest).unwrap().nested_project.as_ref().unwrap().clips.len();
     host.enter_nest(&nest).expect("into it");
     host.exit_nest().expect("out of it");
     let was = nested(&host);
@@ -252,7 +254,8 @@ fn others_work_in_and_around_a_nest_that_is_open() {
     guest.enter_nest(&nest).expect("into it");
     split(&mut guest, 0.4);
     same(&mut [&mut host, &mut guest]);
-    let all: Vec<splice_model::ClipId> = clips(&host, "V1").iter().chain(&clips(&host, "A1")).map(|c| c.as_str().into()).collect();
+    let all: Vec<splice_model::ClipId> =
+        clips(&host, "V1").iter().chain(&clips(&host, "A1")).map(|c| c.as_str().into()).collect();
     host.selection = all.into_iter().collect();
     host.run(Command::Action(Action::Delete)).expect("deleted");
     host.run(Command::RemoveMedia(vec![nest.clone()])).expect("its item too");
@@ -427,7 +430,8 @@ fn whatever_three_do_they_end_with_the_same_project() {
         for app in &mut all {
             let was = root(app);
             app.exit_to_depth(0).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-            assert!(splice_model::edit::same_project(&was, &root(app)), "seed {seed}: leaving a nest changed something");
+            let left = splice_model::change::Change::between(&was, &root(app));
+            assert!(left.is_empty(), "seed {seed}: leaving a nest changed {left:?}\n{log:#?}");
         }
     }
 }
@@ -476,7 +480,10 @@ fn agents_and_people_work_in_one_project() {
     let (mut one, mut two) = meanwhile(&mut [&mut host, &mut guest], move || {
         let names = one.ask("tools/list", json!({}))["result"]["tools"].clone();
         let has = |n: &str| names.as_array().unwrap().iter().filter(|t| t["name"] == n).count();
-        assert_eq!((has("work_together"), has("claim_work"), has("save_project"), has("wait_for_exports")), (1, 1, 1, 1));
+        assert_eq!(
+            (has("work_together"), has("claim_work"), has("save_project"), has("wait_for_exports")),
+            (1, 1, 1, 1)
+        );
         assert_eq!((has("open_project"), has("save_to_premiere"), has("show")), (0, 0, 0));
         let about = one.ask("initialize", json!({ "protocolVersion": "2025-06-18", "clientInfo": { "name": "x" } }));
         assert!(about["result"]["instructions"].as_str().unwrap().contains("work_together first"));
@@ -486,7 +493,9 @@ fn agents_and_people_work_in_one_project() {
         assert!(["Host", "Guest", "Titler"].iter().all(|n| there.contains(n)), "{v}");
 
         // One takes something on; the other is kept off it, and told by whom.
-        let (v, _) = parts(one.call("claim_work", json!({ "what": "tighten the start", "clips": [ids[0]], "from": 0, "to": 1.5 })));
+        let (v, _) = parts(
+            one.call("claim_work", json!({ "what": "tighten the start", "clips": [ids[0]], "from": 0, "to": 1.5 })),
+        );
         let claim = v["claim"].as_u64().expect("a number");
         let e = two.call("claim_work", json!({ "what": "titles", "from": 1.0, "to": 3.0 })).unwrap_err();
         assert!(e.contains("Cutter") && e.contains("tighten the start"), "{e}");
@@ -517,7 +526,9 @@ fn agents_and_people_work_in_one_project() {
     let before = root(&host);
     let id = last.clone();
     let (mut one, mut two) = meanwhile(&mut [&mut host, &mut guest], move || {
-        let e = one.call("remove_ranges", json!({ "ranges": [{ "from": was + 0.2, "to": was + 0.4 }], "ripple": true })).unwrap_err();
+        let e = one
+            .call("remove_ranges", json!({ "ranges": [{ "from": was + 0.2, "to": was + 0.4 }], "ripple": true }))
+            .unwrap_err();
         assert!(e.contains("Nothing was done") && e.contains("Guest: removed"), "{e}");
         assert!(e.contains("Since your last call"), "{e}");
         // Where nothing has changed it goes on, and is told all the same.
