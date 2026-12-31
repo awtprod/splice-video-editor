@@ -4520,6 +4520,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "splice-together"
+version = "0.2.0-alpha.3"
+dependencies = [
+ "log",
+ "proptest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "splice-model",
+]
+
+[[package]]
 name = "sqlite-wasm-rs"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

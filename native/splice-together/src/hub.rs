@@ -1,0 +1,276 @@
+//! The state that counts, and who works on it. It does nothing by itself: it takes what a member
+//! says and gives back what is to be said to whom ([`crate::session`] sees to that).
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use splice_model::change::{Change, Does, Thing};
+use splice_model::{Time, ValidProject};
+
+use crate::words::{self, Ask, Claim, Did, HOST, Member, Place, Tell, Welcome, Who};
+
+/// The most members at once.
+pub const MEMBERS: usize = 32;
+/// The most claims a member has.
+const CLAIMS: usize = 20;
+/// How much of what was done is told to who joins later.
+const TOLD: usize = 60;
+/// A claim ends when nothing has been heard of who has it for this long.
+const CLAIM_ENDS: Duration = Duration::from_secs(600);
+
+/// Who is to hear something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum To {
+    One(Who),
+    /// Everybody but them.
+    Others(Who),
+    All,
+    /// Them, as the last thing they hear.
+    Last(Who),
+}
+
+/// What is to be said, in order.
+pub type Say = Vec<(To, Tell)>;
+
+pub struct Hub {
+    state: ValidProject,
+    revision: u64,
+    /// What ids made in this session begin with, before the member's number.
+    tag: String,
+    members: Vec<(Member, Instant)>,
+    next: Who,
+    did: VecDeque<Did>,
+    claims: Vec<Claim>,
+    next_claim: u32,
+    /// Agents are let in.
+    pub agents: bool,
+    file: Option<String>,
+}
+
+impl Hub {
+    /// A hub for the project `state`, which `host` shares. `tag`: a few letters no other session has.
+    pub fn new(state: ValidProject, host: &str, tag: &str, file: Option<String>, now: Instant) -> Hub {
+        let host = Member { id: HOST, name: words::name(host), agent: false, place: Place::default() };
+        Hub {
+            state,
+            revision: 0,
+            tag: tag.into(),
+            members: vec![(host, now)],
+            next: HOST + 1,
+            did: VecDeque::new(),
+            claims: Vec::new(),
+            next_claim: 1,
+            agents: false,
+            file,
+        }
+    }
+
+    pub fn state(&self) -> &ValidProject {
+        &self.state
+    }
+
+    pub fn members(&self) -> impl Iterator<Item = &Member> {
+        self.members.iter().map(|(m, _)| m)
+    }
+
+    fn member(&self, who: Who) -> Option<&Member> {
+        self.members().find(|m| m.id == who)
+    }
+
+    fn everybody(&self) -> Tell {
+        Tell::Members(self.members().cloned().collect())
+    }
+
+    /// Lets somebody in. `here`: they are on this computer.
+    pub fn come(&mut self, name: &str, agent: bool, here: bool, now: Instant) -> Result<(Who, Say), String> {
+        if agent && !self.agents {
+            return Err("AI agents are not let into this project. The person who shares it can allow it in Splice: \
+                        Window, Work together."
+                .into());
+        }
+        if self.members.len() >= MEMBERS {
+            return Err(format!("There are {MEMBERS} in this project already: no more can join."));
+        }
+        let (id, wanted) = (self.next, words::name(name));
+        self.next += 1;
+        // (Two of one name could not be told apart.)
+        let taken = |n: &str| self.members().any(|m| m.name == n);
+        let name = (2..).map(|n| format!("{wanted} {n}")).find(|n| !taken(n)).filter(|_| taken(&wanted));
+        let member = Member { id, name: name.unwrap_or(wanted), agent, place: Place::default() };
+        self.members.push((member, now));
+        let hello = Tell::Welcome(self.welcome(id, here));
+        Ok((id, vec![(To::One(id), hello), (To::Others(id), self.everybody())]))
+    }
+
+    fn welcome(&self, who: Who, here: bool) -> Box<Welcome> {
+        Box::new(Welcome {
+            you: who,
+            ids: if who == HOST { "id-".into() } else { format!("{}-{who}-", self.tag) },
+            revision: self.revision,
+            project: self.state.to_project(),
+            members: self.members().cloned().collect(),
+            claims: self.claims.clone(),
+            did: self.did.iter().cloned().collect(),
+            file: self.file.clone().filter(|_| here),
+        })
+    }
+
+    /// Somebody is gone, by themselves or not.
+    pub fn leave(&mut self, who: Who) -> Say {
+        let there = self.members.len();
+        self.members.retain(|(m, _)| m.id != who);
+        if self.members.len() == there {
+            return Vec::new();
+        }
+        let mut say = self.release(|c| c.who == who);
+        say.push((To::All, self.everybody()));
+        say
+    }
+
+    /// Ends the claims that `ends` picks out.
+    fn release(&mut self, ends: impl Fn(&Claim) -> bool) -> Say {
+        let had = self.claims.len();
+        self.claims.retain(|c| !ends(c));
+        if self.claims.len() == had { Vec::new() } else { vec![(To::All, Tell::Claims(self.claims.clone()))] }
+    }
+
+    /// Takes what `who` says. `here`: they are on this computer.
+    pub fn take(&mut self, who: Who, ask: Ask, here: bool, now: Instant) -> Say {
+        let Some((_, heard)) = self.members.iter_mut().find(|(m, _)| m.id == who) else { return Vec::new() };
+        *heard = now;
+        let quiet = |w: Who| self.members.iter().any(|(m, at)| m.id == w && now.duration_since(*at) > CLAIM_ENDS);
+        let quiet: Vec<Who> = self.claims.iter().map(|c| c.who).filter(|w| quiet(*w)).collect();
+        let mut say = self.release(|c| quiet.contains(&c.who));
+        say.extend(match ask.tidied() {
+            Ask::Change { n, change, said } => self.change(who, n, change, said),
+            Ask::Place(place) => {
+                if let Some((m, _)) = self.members.iter_mut().find(|(m, _)| m.id == who) {
+                    m.place = place.clone();
+                }
+                vec![(To::Others(who), Tell::Place(who, place))]
+            }
+            Ask::Again => vec![(To::One(who), Tell::Welcome(self.welcome(who, here)))],
+            Ask::Save => vec![(To::One(HOST), Tell::Save(who))],
+            Ask::Claim(c) => self.claim(who, c),
+            Ask::Release(which) => self.release(|c| c.who == who && which.is_none_or(|id| id == c.id)),
+            Ask::Bye => self.leave(who),
+            // What only the host says.
+            Ask::Saved(how) if who == HOST => vec![(To::All, Tell::Saved(how))],
+            Ask::File(file) if who == HOST => {
+                self.file = file;
+                Vec::new()
+            }
+            Ask::Remove(other) if who == HOST && other != HOST && self.member(other).is_some() => {
+                let bye = Tell::Over("You were asked to leave the project.".into());
+                let mut say = vec![(To::Last(other), bye)];
+                say.extend(self.leave(other));
+                say
+            }
+            Ask::Saved(_) | Ask::File(_) | Ask::Remove(_) => Vec::new(),
+        });
+        say
+    }
+
+    fn change(&mut self, who: Who, n: u64, change: Box<Change>, said: String) -> Say {
+        let refuse = |why: String| vec![(To::One(who), Tell::Refused { n, why })];
+        let Some(Member { name, agent, .. }) = self.member(who).cloned() else { return Vec::new() };
+        let next = match change.on(&self.state) {
+            Ok(next) => next,
+            Err(clash) => return refuse(crate::seat::in_the_way(&clash, &self.state)),
+        };
+        if agent && let Some(why) = self.claimed(who, &change, &next) {
+            return refuse(why);
+        }
+        let what = if said.is_empty() { words::told(&change, &self.state, &next) } else { said };
+        self.state = next;
+        self.revision += 1;
+        let did = Did { who, name, agent, what };
+        self.did.push_back(did.clone());
+        if self.did.len() > TOLD {
+            self.did.pop_front();
+        }
+        let revision = self.revision;
+        // (Who did it first: they wait for the word.)
+        vec![
+            (To::One(who), Tell::Taken { n, revision, did: did.clone() }),
+            (To::Others(who), Tell::Changed { revision, change, did }),
+        ]
+    }
+
+    /// Why somebody's change is not theirs to make, `next` being the project with it: another has
+    /// taken on what it touches.
+    fn claimed(&self, who: Who, change: &Change, next: &ValidProject) -> Option<String> {
+        let others: Vec<&Claim> = self.claims.iter().filter(|c| c.who != who).collect();
+        if others.is_empty() {
+            return None;
+        }
+        let mut found = None;
+        change.each(&mut |nests, thing, does| {
+            let Thing::Clip(id) = thing else { return };
+            let of = |c: &&&Claim| {
+                let within = |p: &ValidProject| {
+                    let clip = words::inside(p, nests)?.clips.find(id)?;
+                    Some(c.span.is_some_and(|(from, to)| clip.start < to && clip.end() > from))
+                };
+                // (Where it was, and where it comes to.)
+                let spans = c.nests.iter().map(String::as_str).eq(nests.iter().copied())
+                    && [&self.state, next].into_iter().any(|p| within(p) == Some(true));
+                spans || c.clips.iter().any(|k| k == id)
+            };
+            if found.is_none() {
+                found = others.iter().find(of).map(|c| (*c, id.to_string(), does == Does::Made));
+            }
+        });
+        let (claim, id, made) = found?;
+        let whose = self.member(claim.who).map_or("somebody", |m| &m.name);
+        let thing = if made { "The place of a new clip".into() } else { format!("Clip {id}") };
+        Some(format!(
+            "Nothing was done. {thing} belongs to work that {whose} has taken on: {}. Work elsewhere, or \
+             try again when they have released it (work_together says what is taken).",
+            claim.what
+        ))
+    }
+
+    fn claim(&mut self, who: Who, mut c: Claim) -> Say {
+        let answer = |a: Result<u32, String>| vec![(To::One(who), Tell::Claimed(a))];
+        let whole = c.span.is_none_or(|(from, to)| from < to && from >= Time::ZERO);
+        if !whole || c.clips.is_empty() && c.span.is_none() {
+            return answer(Err("Name clips, or a stretch of the timeline that ends after it begins.".into()));
+        }
+        let Some(p) = words::inside(&self.state, &c.nests) else {
+            return answer(Err("The nested sequence is not there any more.".into()));
+        };
+        if let Some(id) = c.clips.iter().find(|id| p.clips.find(id).is_none()) {
+            return answer(Err(format!("There is no clip {id}.")));
+        }
+        if self.claims.iter().filter(|o| o.who == who).count() >= CLAIMS {
+            return answer(Err(format!("You have {CLAIMS} already: release what you are done with.")));
+        }
+        let meets = |o: &&Claim| {
+            let both = |a: Option<(Time, Time)>, b: Option<(Time, Time)>| match (a, b) {
+                (Some(a), Some(b)) => a.0 < b.1 && b.0 < a.1,
+                _ => false,
+            };
+            let on = |span: Option<(Time, Time)>, clips: &[String]| {
+                let of = |id: &String| p.clips.find(id).map(|c| (c.start, c.end()));
+                clips.iter().any(|id| both(span, of(id)))
+            };
+            o.nests == c.nests
+                && (o.clips.iter().any(|id| c.clips.contains(id))
+                    || both(o.span, c.span)
+                    || on(o.span, &c.clips)
+                    || on(c.span, &o.clips))
+        };
+        if let Some(o) = self.claims.iter().filter(|o| o.who != who).find(meets) {
+            let whose = self.member(o.who).map_or("Somebody", |m| &m.name);
+            return answer(Err(format!("{whose} has taken that on already: {}.", o.what)));
+        }
+        (c.id, c.who) = (self.next_claim, who);
+        self.next_claim += 1;
+        let id = c.id;
+        self.claims.push(c);
+        let mut say = answer(Ok(id));
+        say.push((To::All, Tell::Claims(self.claims.clone())));
+        say
+    }
+}

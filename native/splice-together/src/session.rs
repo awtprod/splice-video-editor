@@ -1,0 +1,364 @@
+//! A project being shared: the hub on a thread of its own, the door that others come in by, and
+//! the lines to them. And joining one.
+
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use splice_model::ValidProject;
+
+use crate::hub::{Hub, Say, To};
+use crate::line::{self, FIRST, FROM_HUB, FROM_MEMBER, Greeting, Invitation, Key, Line, framed};
+use crate::seat::Seat;
+use crate::words::{Ask, FORM, HOST, Hello, Tell, Welcome, Who};
+
+/// The port, unless another program has it.
+const PORT: u16 = 24874;
+/// The most who are greeted at once.
+const GREETED: usize = 16;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Called when there is something to hear.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// What reaches the hub's thread.
+enum Event {
+    /// Somebody who has the secret.
+    Come(Box<Greeting>, Hello),
+    Said(Who, Box<Ask>),
+    Gone(Who),
+    Agents(bool),
+    /// The host shares it no more.
+    Stop(String),
+}
+
+/// How a member speaks with the hub, and hears of it.
+pub struct Way {
+    says: Says,
+    hears: Receiver<Tell>,
+}
+
+enum Says {
+    /// In the window that shares the project.
+    Hub(Sender<Event>),
+    Line(Line),
+}
+
+/// Nothing more will be heard.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ended;
+
+impl Way {
+    /// False when the way has ended.
+    pub fn say(&self, ask: Ask) -> bool {
+        match &self.says {
+            Says::Hub(tx) => tx.send(Event::Said(HOST, Box::new(ask))).is_ok(),
+            Says::Line(line) => line.say(&ask),
+        }
+    }
+
+    /// What was said to this member and not yet heard.
+    pub fn next(&self) -> Result<Option<Tell>, Ended> {
+        match self.hears.try_recv() {
+            Ok(t) => Ok(Some(t)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(Ended),
+        }
+    }
+}
+
+/// How the hub reaches a member.
+enum Out {
+    Here(Sender<Tell>, Wake),
+    /// `true`: they are on this computer.
+    Line(Line, bool),
+}
+
+struct Work {
+    hub: Hub,
+    outs: BTreeMap<Who, Out>,
+    /// To this very thread.
+    tx: Sender<Event>,
+}
+
+impl Work {
+    fn run(mut self, rx: Receiver<Event>) {
+        for e in rx {
+            let now = Instant::now();
+            let say = match e {
+                Event::Come(greeting, hello) => self.come(*greeting, &hello, now),
+                Event::Said(who, ask) => {
+                    let here = matches!(self.outs.get(&who), Some(Out::Here(..) | Out::Line(_, true)));
+                    self.hub.take(who, *ask, here, now)
+                }
+                Event::Gone(who) => {
+                    self.outs.remove(&who);
+                    self.hub.leave(who)
+                }
+                Event::Agents(on) => {
+                    self.hub.agents = on;
+                    let agents = self.hub.members().filter(|m| m.agent && !on).map(|m| m.id);
+                    let why = "The person who shares the project does not let AI agents work in it any more.";
+                    let mut say: Say = agents.map(|who| (To::Last(who), Tell::Over(why.into()))).collect();
+                    let gone: Vec<Who> =
+                        say.iter().filter_map(|(to, _)| if let To::Last(w) = to { Some(*w) } else { None }).collect();
+                    gone.into_iter().for_each(|who| say.extend(self.hub.leave(who)));
+                    say
+                }
+                Event::Stop(why) => {
+                    self.outs.remove(&HOST);
+                    self.deliver(vec![(To::All, Tell::Over(why))]);
+                    // (The lines end once that is sent.)
+                    return;
+                }
+            };
+            self.deliver(say);
+        }
+    }
+
+    fn come(&mut self, greeting: Greeting, hello: &Hello, now: Instant) -> Say {
+        let here = greeting.is_here();
+        let come = self.hub.come(&hello.name, hello.agent, here, now);
+        let who = come.as_ref().map_or(Who::MAX, |(who, _)| *who);
+        let tx = self.tx.clone();
+        let hears = move |ask: Option<Ask>| match ask {
+            Some(ask) => who != Who::MAX && tx.send(Event::Said(who, Box::new(ask))).is_ok(),
+            None => {
+                let _ = tx.send(Event::Gone(who));
+                false
+            }
+        };
+        match (greeting.talk(FROM_MEMBER, hears), come) {
+            (Ok(line), Ok((who, say))) => {
+                self.outs.insert(who, Out::Line(line, here));
+                say
+            }
+            (Ok(line), Err(why)) => {
+                line.say(&Tell::Over(why));
+                Say::new()
+            }
+            (Err(_), Ok((who, _))) => self.hub.leave(who),
+            (Err(_), Err(_)) => Say::new(),
+        }
+    }
+
+    fn deliver(&mut self, say: Say) {
+        let mut all = std::collections::VecDeque::from(say);
+        while let Some((to, tell)) = all.pop_front() {
+            let bytes = OnceLock::new();
+            let mut dead = Vec::new();
+            for (who, out) in &self.outs {
+                let meant = match to {
+                    To::One(w) | To::Last(w) => w == *who,
+                    To::Others(w) => w != *who,
+                    To::All => true,
+                };
+                let heard = !meant
+                    || match out {
+                        Out::Here(tx, wake) => {
+                            let sent = tx.send(tell.clone()).is_ok();
+                            wake();
+                            sent
+                        }
+                        Out::Line(line, _) => line.send(bytes.get_or_init(|| framed(&tell)).clone()),
+                    };
+                if !heard {
+                    dead.push(*who);
+                }
+            }
+            if let To::Last(who) = to {
+                dead.push(who);
+            }
+            for who in dead {
+                // (The line ends when nobody speaks into it any more.)
+                self.outs.remove(&who);
+                all.extend(self.hub.leave(who));
+            }
+        }
+    }
+}
+
+/// The door: open until it is dropped.
+struct Door {
+    port: u16,
+    shut: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Door {
+    fn drop(&mut self) {
+        self.shut.store(true, Ordering::Release);
+        // (Wakes the thread that waits for the next one, which then lets the port go.)
+        let here = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
+        if TcpStream::connect_timeout(&here, Duration::from_millis(500)).is_ok()
+            && let Some(t) = self.thread.take()
+        {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Door {
+    fn open(port: u16, others: bool, key: &Arc<Key>, tx: &Sender<Event>) -> std::io::Result<Door> {
+        let on = if others { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
+        let door = TcpListener::bind((on, port))?;
+        let port = door.local_addr()?.port();
+        let (shut, greeted) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let (closed, key, tx) = (shut.clone(), key.clone(), tx.clone());
+        let thread = std::thread::Builder::new().name("splice-together".into()).spawn(move || {
+            for s in door.incoming() {
+                if closed.load(Ordering::Acquire) {
+                    return;
+                }
+                let Ok(s) = s else {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                };
+                if greeted.fetch_add(1, Ordering::AcqRel) >= GREETED {
+                    greeted.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
+                let (key, tx, count) = (key.clone(), tx.clone(), greeted.clone());
+                let work = move || {
+                    if let Some((greeting, hello)) = greet(s, &key) {
+                        let _ = tx.send(Event::Come(Box::new(greeting), hello));
+                    }
+                    count.fetch_sub(1, Ordering::AcqRel);
+                };
+                if std::thread::Builder::new().name("splice-together-greets".into()).spawn(work).is_err() {
+                    greeted.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        })?;
+        Ok(Door { port, shut, thread: Some(thread) })
+    }
+}
+
+/// Hears who wants to come in, and whether they may.
+fn greet(s: TcpStream, key: &Key) -> Option<(Greeting, Hello)> {
+    let mut greeting = Greeting::answer(s, key).ok()?;
+    let why = match greeting.hear::<Hello>(FIRST) {
+        Ok(h) if !key.lets_in(&h.secret) => "This invitation does not hold any more: ask for a new one.".to_string(),
+        Ok(h) if h.form != FORM || h.version != VERSION => format!(
+            "Both have to use the same version of Splice: this project is shared from {VERSION}, and you have {}.",
+            crate::words::name(&h.version)
+        ),
+        Ok(h) => return Some((greeting, h)),
+        Err(_) => return None,
+    };
+    let _ = greeting.say(&Tell::Over(why));
+    greeting.end();
+    None
+}
+
+/// A project this window shares. Dropped, it is shared no more.
+pub struct Sharing {
+    tx: Sender<Event>,
+    key: Arc<Key>,
+    door: Option<Door>,
+    /// Others than on this computer can reach it.
+    others: bool,
+}
+
+impl Drop for Sharing {
+    fn drop(&mut self) {
+        self.door = None;
+        let _ = self.tx.send(Event::Stop("The project is not shared any more.".into()));
+    }
+}
+
+/// Shares `project` as `name`, for others on this computer to begin with. The way is the host's own.
+pub fn share(
+    project: &ValidProject,
+    name: &str,
+    file: Option<String>,
+    wake: Wake,
+) -> Result<(Sharing, Way, Seat), String> {
+    let (tx, rx) = channel();
+    let (tell, hears) = channel();
+    let tag = line::hex(&line::random::<3>()?);
+    let hub = Hub::new(project.clone(), name, &tag, file, Instant::now());
+    let key = Arc::new(Key::new()?);
+    let outs = BTreeMap::from([(HOST, Out::Here(tell, wake))]);
+    let work = Work { hub, outs, tx: tx.clone() };
+    let hub = std::thread::Builder::new().name("splice-together-hub".into()).spawn(move || work.run(rx));
+    hub.map_err(|e| format!("The project cannot be shared: {e}."))?;
+    let mut sharing = Sharing { tx: tx.clone(), key, door: None, others: false };
+    sharing.open(false)?;
+    Ok((sharing, Way { says: Says::Hub(tx), hears }, Seat::new(HOST, project.clone())))
+}
+
+impl Sharing {
+    /// Opens the door to this computer alone, or to `others` as well. Who is in stays in.
+    pub fn open(&mut self, others: bool) -> Result<(), String> {
+        let before = self.door.take().map(|d| d.port);
+        let opened = [before.unwrap_or(PORT), 0].into_iter().map(|p| Door::open(p, others, &self.key, &self.tx));
+        let mut why = String::new();
+        for door in opened {
+            match door {
+                Ok(d) => {
+                    (self.door, self.others) = (Some(d), others);
+                    return Ok(());
+                }
+                Err(e) => why = format!("Splice cannot listen for others: {e}."),
+            }
+        }
+        Err(why)
+    }
+
+    pub fn to_others(&self) -> bool {
+        self.others
+    }
+
+    /// Lets AI agents in, or has them leave.
+    pub fn agents(&self, on: bool) {
+        let _ = self.tx.send(Event::Agents(on));
+    }
+
+    /// Has somebody leave. The invitation is another one from now on: they have the old one.
+    pub fn remove(&self, who: Who) -> Result<(), String> {
+        self.key.renew()?;
+        let _ = self.tx.send(Event::Said(HOST, Box::new(Ask::Remove(who))));
+        Ok(())
+    }
+
+    /// What somebody needs to join: from another computer, if they can reach this one.
+    pub fn invitation(&self) -> Invitation {
+        let port = self.door.as_ref().map_or(0, |d| d.port);
+        let hosts = if self.others { line::addresses() } else { Vec::new() };
+        let i = self.key.invitation(hosts, port);
+        if i.hosts.is_empty() { i.here() } else { i }
+    }
+}
+
+/// Joins a shared project as `name`. (It takes as long as reaching the other computer does.)
+pub fn join(to: &Invitation, name: &str, agent: bool, wake: Wake) -> Result<(Way, Box<Welcome>), String> {
+    let mut greeting = Greeting::reach(to)?;
+    let hello = Hello { form: FORM, version: VERSION.into(), secret: to.secret(), name: name.into(), agent };
+    greeting.say(&hello)?;
+    let welcome = match greeting.hear::<Tell>(FROM_HUB)? {
+        Tell::Welcome(w) => w,
+        Tell::Over(why) => return Err(why),
+        _ => return Err("The other side says something else than was expected.".into()),
+    };
+    let (tx, hears) = channel();
+    let mut tx = Some(tx);
+    let told = move |tell: Option<Tell>| {
+        let goes_on = match (tell, &tx) {
+            (Some(t), Some(tx)) => tx.send(t).is_ok(),
+            _ => {
+                tx = None;
+                false
+            }
+        };
+        wake();
+        goes_on
+    };
+    let line = greeting.talk(FROM_HUB, told).map_err(|e| format!("The connection was lost: {e}."))?;
+    Ok((Way { says: Says::Line(line), hears }, welcome))
+}

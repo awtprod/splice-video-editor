@@ -1,0 +1,195 @@
+//! A member's side: what the hub has, what of their own is on its way there, and how the project
+//! they have open keeps up with both.
+//!
+//! The project that is open is always what the hub has with one's own latest steps laid on top.
+//! Each step is sent by itself, without waiting for the word on the last: if one is in somebody's
+//! way, only that one goes.
+
+use std::collections::VecDeque;
+
+use splice_model::change::{Change, Clash, Why};
+use splice_model::schema::Project;
+use splice_model::{Code, ModelError, ValidProject};
+
+use crate::words::{Ask, Tell, Who};
+
+/// The most steps on their way at once. What is done beyond that goes as one with the next.
+const ON_THEIR_WAY: usize = 32;
+
+/// A step on its way.
+struct Sent {
+    n: u64,
+    change: Box<Change>,
+    /// Something came in that is in its way: it is not in the open project any more, and the user
+    /// has been told. (The hub is about to say the same.)
+    out: bool,
+}
+
+pub struct Seat {
+    pub me: Who,
+    /// What the hub has, as far as it is known here.
+    settled: ValidProject,
+    sent: VecDeque<Sent>,
+    /// The hub's project with what is on its way.
+    seen: ValidProject,
+    /// How many have been sent.
+    n: u64,
+    /// The whole project has been asked for: what comes before it is about nothing.
+    astray: bool,
+}
+
+/// What the open project has to take in.
+#[derive(Debug, Default, PartialEq)]
+pub struct Moved {
+    pub change: Change,
+    /// Why one's own latest work could not stay, if so.
+    pub lost: Option<String>,
+}
+
+/// It cannot be followed any more: [`Ask::Again`] is to be sent.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Astray;
+
+/// In plain words what of `p` stands in a change's way.
+pub fn in_the_way(clash: &Clash, p: &Project) -> String {
+    let name = clash.clip().and_then(|id| p.clip(id)).and_then(|c| {
+        let title = c.title.clone().filter(|t| !t.trim().is_empty());
+        title.or_else(|| p.media_of(c).map(|m| m.name.clone()))
+    });
+    let clip = |id: &str| match &name {
+        Some(n) => format!("“{}” (clip {id})", crate::words::name(n)),
+        None => format!("clip {id}"),
+    };
+    let what = match (clash.clip(), clash.media()) {
+        (Some(id), _) => clip(id),
+        (_, Some(id)) => format!("media item {id}"),
+        _ => "the same thing".into(),
+    };
+    match clash.why {
+        Why::Changed => format!("Somebody else changed {what} at the same moment."),
+        Why::Gone => format!("Somebody else has just removed {what}."),
+        Why::There => format!("Somebody else has just made {what}."),
+        Why::Impossible => {
+            let e = clash.error.as_ref().map(|e| format!(" ({})", e.message)).unwrap_or_default();
+            format!("It does not go together with what somebody else has just done{e}.")
+        }
+    }
+}
+
+impl Seat {
+    /// `project`: as the hub has it, and as it is open here.
+    pub fn new(me: Who, project: ValidProject) -> Seat {
+        Seat { me, seen: project.clone(), settled: project, sent: VecDeque::new(), n: 0, astray: false }
+    }
+
+    /// What the hub has, as far as it is known here.
+    pub fn settled(&self) -> &ValidProject {
+        &self.settled
+    }
+
+    /// Whether the hub has all of `root`, the project that is open, and has said so.
+    pub fn level(&self, root: &ValidProject) -> bool {
+        self.sent.is_empty() && !self.astray && ValidProject::ptr_eq(&self.settled, root)
+    }
+
+    /// What is to be sent of `root`, the project that is open. `said`: what it is, if that is known
+    /// better than by looking at it.
+    pub fn send(&mut self, root: &ValidProject, said: &str) -> Option<Ask> {
+        if self.astray || self.sent.len() >= ON_THEIR_WAY {
+            return None;
+        }
+        if !ValidProject::ptr_eq(&self.seen, root) {
+            let change = Box::new(Change::between(&self.seen, root));
+            // (The same with other things in it is this one from now on, and not looked at again.)
+            self.seen = root.clone();
+            if !change.is_empty() {
+                self.n += 1;
+                self.sent.push_back(Sent { n: self.n, change: change.clone(), out: false });
+                return Some(Ask::Change { n: self.n, change, said: said.into() });
+            }
+        }
+        if self.sent.is_empty() {
+            self.settled = root.clone();
+        }
+        None
+    }
+
+    /// Lays what is on its way onto what the hub has. Says why a step does not go on it, of the
+    /// first that did until now.
+    fn see(&mut self) -> Option<String> {
+        let (mut lost, mut seen) = (None, self.settled.clone());
+        for s in &mut self.sent {
+            match s.change.on(&seen) {
+                Ok(next) => (seen, s.out) = (next, false),
+                Err(clash) => {
+                    if !s.out && lost.is_none() {
+                        lost = Some(in_the_way(&clash, &seen));
+                    }
+                    s.out = true;
+                }
+            }
+        }
+        self.seen = seen;
+        lost
+    }
+
+    /// Takes what the hub says of the project, `root` being the one that is open.
+    pub fn take(&mut self, tell: &Tell, root: &ValidProject) -> Result<Moved, Astray> {
+        if self.astray {
+            return Ok(Moved::default());
+        }
+        let mut first = |n: &u64| match self.sent.front() {
+            Some(s) if s.n == *n => self.sent.pop_front(),
+            _ => None,
+        };
+        let refused = match tell {
+            Tell::Changed { change, .. } => {
+                self.settled = change.on(&self.settled).map_err(|c| self.lose(&c))?;
+                None
+            }
+            Tell::Taken { n, .. } => {
+                let Some(s) = first(n) else { return Err(self.lose(&"its number")) };
+                self.settled = s.change.on(&self.settled).map_err(|c| self.lose(&c))?;
+                None
+            }
+            Tell::Refused { n, why } => {
+                let Some(s) = first(n) else { return Err(self.lose(&"its number")) };
+                (!s.out).then(|| why.clone())
+            }
+            _ => return Ok(Moved::default()),
+        };
+        let before = self.seen.clone();
+        let lost = refused.or(self.see());
+        // What was done since it was last sent, if anything, goes on top. (Not a part of it: half a
+        // gesture is nobody's.)
+        let since = Change::between(&before, root);
+        let (next, why) = match since.on(&self.seen) {
+            Ok(next) => (next, None),
+            Err(clash) => (self.seen.clone(), Some(in_the_way(&clash, &self.seen))),
+        };
+        Ok(Moved { change: Change::between(root, &next), lost: lost.or(why) })
+    }
+
+    fn lose(&mut self, why: &dyn std::fmt::Display) -> Astray {
+        log::warn!("the shared project cannot be followed ({why}): it is asked for again");
+        self.astray = true;
+        Astray
+    }
+
+    /// The whole project as the hub has it now ([`Tell::Welcome`]), also after the line was lost.
+    /// Of one's own work that it did not get, what goes on it stays.
+    pub fn again(&mut self, me: Who, project: Project, root: &ValidProject) -> Result<Moved, ModelError> {
+        let now = ValidProject::check(project)?;
+        let mine = Change::between(&self.settled, root);
+        let (next, clashes) = mine.as_far_as_free(&now);
+        *self = Seat { n: self.n, ..Seat::new(me, now) };
+        let lost = clashes.first().map(|c| {
+            let more = if clashes.len() > 1 { format!(" ({} more like it)", clashes.len() - 1) } else { String::new() };
+            format!("{}{more}", in_the_way(c, &next))
+        });
+        let change = Change::between(root, &next);
+        // (Or the open project could not take it in.)
+        change.on(root).map_err(|c| ModelError::new(Code::Refused, c.to_string()))?;
+        Ok(Moved { change, lost })
+    }
+}

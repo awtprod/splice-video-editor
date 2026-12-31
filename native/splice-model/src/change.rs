@@ -79,6 +79,28 @@ struct MediaDiff {
     nested: Option<Box<Change>>,
 }
 
+/// One of the things a change is about ([`Change::each`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Thing<'a> {
+    /// A clip, by its id.
+    Clip(&'a str),
+    /// A media item, by its id.
+    Media(&'a str),
+    /// One of the sequence's own fields.
+    Field(&'a str),
+}
+
+/// What a change does to a [`Thing`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Does<'a> {
+    /// It is new.
+    Made,
+    /// It is taken away.
+    Gone,
+    /// These fields of it are different.
+    Changed(Vec<&'a str>),
+}
+
 /// How what others did stands in a change's way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
@@ -619,6 +641,42 @@ impl Change {
             self.media.changed.remove(i);
         }
         *nested
+    }
+
+    /// Everything this is about, each with the media items of the nested sequences it is in, from
+    /// the outside in. (What is written into an item for its nest is told with the nest.)
+    pub fn each<'a>(&'a self, tell: &mut dyn FnMut(&[&'a str], Thing<'a>, Does<'a>)) {
+        self.each_in(&mut Vec::new(), tell);
+    }
+
+    fn each_in<'a>(&'a self, nests: &mut Vec<&'a str>, tell: &mut dyn FnMut(&[&'a str], Thing<'a>, Does<'a>)) {
+        for name in self.fields.keys() {
+            tell(nests, Thing::Field(name), Does::Changed(Vec::new()));
+        }
+        let id = |v: &'a Value| v["id"].as_str().unwrap_or_default();
+        self.media.gone.iter().for_each(|(m, _)| tell(nests, Thing::Media(m), Does::Gone));
+        self.media.added.iter().for_each(|(_, v)| tell(nests, Thing::Media(id(v)), Does::Made));
+        for (m, d) in &self.media.changed {
+            let own = |name: &&str| d.nested.is_none() || !OF_THE_NEST.contains(name);
+            let fields: Vec<&str> = d.fields.keys().map(String::as_str).filter(own).collect();
+            if !fields.is_empty() {
+                tell(nests, Thing::Media(m), Does::Changed(fields));
+            }
+            if let Some(n) = &d.nested {
+                nests.push(m);
+                n.each_in(nests, tell);
+                nests.pop();
+            }
+        }
+        self.clips.gone.iter().for_each(|(c, _)| tell(nests, Thing::Clip(c), Does::Gone));
+        self.clips.added.iter().for_each(|(_, v)| tell(nests, Thing::Clip(id(v)), Does::Made));
+        for (c, d) in &self.clips.changed {
+            let fields = match d {
+                Diff::Fields(f) => f.keys().map(String::as_str).collect(),
+                _ => Vec::new(),
+            };
+            tell(nests, Thing::Clip(c), Does::Changed(fields));
+        }
     }
 
     /// Whether this takes media item `id` away.
