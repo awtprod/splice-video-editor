@@ -1488,3 +1488,415 @@ fn a_disabled_shot_with_its_own_opacity_saves_without_an_opacity_change() {
     let report = fx.save(&fx.payload(&project, "Disabled again", true), Hooks::default()).unwrap();
     assert!(line(&report, "Opacity changes").is_none(), "{report}");
 }
+
+// --------------------------------------------------------------------------- grades, Fusion and the mixer
+
+mod work {
+    use super::*;
+    use splice_nleprojects::resolve::blobs::{Kd, Pb};
+    use splice_nleprojects::resolve::codec::{KD_BYTES, PbField, kd_encode, kd_entry, pb_encode, pbb, pbi};
+    use splice_nleprojects::resolve::importer::for_native;
+    use std::io::Write;
+
+    fn message(fields: &[PbField]) -> Vec<u8> {
+        pb_encode(fields).unwrap()
+    }
+
+    /// The body of a grade: each node a list of numbered values of its primaries, the last one with
+    /// a LUT.
+    fn grade(nodes: &[&[(u64, f32)]], lut: Option<&str>) -> Vec<u8> {
+        let mut graph = Vec::new();
+        for (i, values) in nodes.iter().enumerate() {
+            let mut params: Vec<PbField> = values
+                .iter()
+                .map(|(id, v)| {
+                    let v = message(&[(1, 5, Pb::Bytes(v.to_le_bytes().to_vec()))]);
+                    pbb(3, message(&[pbi(1, *id), pbb(2, v)]))
+                })
+                .collect();
+            if let Some(lut) = lut.filter(|_| i + 1 == nodes.len()) {
+                params.push(pbb(3, message(&[pbi(1, 0x8600_00a1), pbb(2, message(&[pbb(5, lut.into())]))])));
+            }
+            let state = message(&[pbb(2, message(&params))]);
+            let corrector = message(&[pbi(1, 1), pbi(3, 1), pbb(6, state)]);
+            graph.push(pbb(7, message(&[pbi(1, i as u64 + 1), pbi(7, 1), pbb(9, message(&[pbb(1, corrector)]))])));
+            if i > 0 {
+                graph.push(pbb(8, message(&[pbi(1, i as u64), pbi(3, i as u64 + 1)])));
+            }
+        }
+        [vec![0x80], message(&[pbb(1, message(&graph))])].concat()
+    }
+
+    fn compressed(data: &[u8], size: [u8; 4]) -> Vec<u8> {
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(data).unwrap();
+        [size.to_vec(), z.finish().unwrap()].concat()
+    }
+
+    fn dict(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let entries: Vec<_> = entries.iter().map(|(k, v)| kd_entry(k, KD_BYTES, Kd::Bytes(Some(v.clone())))).collect();
+        kd_encode(&entries).unwrap()
+    }
+
+    fn composition(tools: &str) -> Vec<u8> {
+        let size = (tools.len() as u32).to_le_bytes();
+        let entry = [b"Composition { }\0".to_vec(), compressed(tools.as_bytes(), size)].concat();
+        let held = dict(&[("0_data", entry)]);
+        compressed(&held, (held.len() as u32).to_be_bytes())
+    }
+
+    /// The mixer of two mono tracks: the first at -6 dB, on solo in the mixer, with a compressor.
+    fn mixer() -> Vec<u8> {
+        let record = |item: u32, v: [i32; 2]| -> Vec<u8> {
+            let head = [1, item, 2].into_iter().flat_map(u32::to_le_bytes);
+            head.chain(v.into_iter().flat_map(i32::to_le_bytes)).collect()
+        };
+        let mut out = vec![0; 16];
+        out.extend(record(0x1, [-60, 0]));
+        (2..17).for_each(|item| out.extend(record(item, [0, 0])));
+        out.extend(record(0x11, [1, 0]));
+        out.extend([0xff; 32]);
+        out.extend(
+            [1u32, 0xbc, 2, 1, u32::from(b'A'), 1, u32::from(b'B')]
+                .into_iter()
+                .enumerate()
+                .flat_map(|(i, v)| v.to_le_bytes()[..if i == 4 || i == 6 { 1 } else { 4 }].to_vec()),
+        );
+        for (item, v) in
+            [(0x458, [1, 2]), (0xdf, [0, 0]), (0x400, [1, 1]), (0x10c, [1, 0]), (0x10d, [30, 0]), (0x10e, [-200, 0])]
+        {
+            out.extend(record(item, v));
+        }
+        out.extend([0xff; 16]);
+        compressed(&out, (out.len() as u32).to_be_bytes())
+    }
+
+    const TITLE: &str = r#"{ Text1 = TextPlus { Inputs = { StyledText = Input { Value = "Ann Example", }, Font = Input { Value = "Open Sans", }, Size = Input { Value = 0.05, }, Center = Input { Value = { 0.5, 0.2 }, }, } }, Glow1 = SoftGlow { }, }"#;
+
+    fn work_id(n: u32) -> String {
+        format!("aa{n:06x}-5eed-4000-8000-{n:012x}")
+    }
+
+    /// The seed as Resolve lays grades and compositions out: the first picture is graded and has a
+    /// composition, the second is a Fusion title, the third has a version that corrects nothing.
+    fn worked(tag: &str) -> Option<Fx> {
+        let fx = fixture(tag, false)?;
+        let pictures = fx.pictures();
+        fx.change_seed(|c| {
+            c.execute_batch(
+                r#"DROP TABLE "ListMgt::LmVersionTable";
+                CREATE TABLE "ListMgt::LmVersionTable" ("ListMgt::LmVersionTable_id" uuid PRIMARY KEY, DbType text,
+                    VerType text, pRemoteTable uuid, pActive uuid, Sm2TiItem_id uuid, Sm2MpMedia_id uuid, FieldsBlob BLOB);
+                CREATE TABLE "ListMgt::LmVersion" ("ListMgt::LmVersion_id" uuid PRIMARY KEY, DbType text, Name text,
+                    "Gallery::GyStill_id" uuid, HasCorrection boolean, Body BLOB, "ListMgt::LmVersionTable_id" uuid);
+                CREATE TABLE "ListMgt::LmVersion_ListMgt::LmVersionTable" (DbOwner uuid, DbAssociate uuid,
+                    DbPropertyName text, DbIndex integer, PRIMARY KEY (DbOwner, DbPropertyName, DbIndex));
+                CREATE TABLE Sm2TiCompositionTable (Sm2TiCompositionTable_id uuid PRIMARY KEY, DbType text,
+                    FieldsBlob BLOB, CompositionBA BLOB, ActiveCompositionIdx integer, Sm2TiItem_id uuid);"#,
+            )
+            .unwrap();
+            // Two versions, of which the second is in use.
+            let plain: &[(u64, f32)] = &[(0x0600_0005, 0.5)];
+            let graded: &[&[(u64, f32)]] = &[&[(0x0600_0005, 1.2)], &[(0x0600_001d, 1.5), (0x8600_00c1, 1.3)]];
+            for (n, (item, versions)) in
+                [
+                    (0, vec![(1, grade(&[plain], None)), (1, grade(graded, Some("Looks\\Warm.cube")))]),
+                    (2, vec![(0, grade(&[plain], None))]),
+                ]
+                .into_iter()
+                .enumerate()
+            {
+                let table = work_id(100 * (n as u32 + 1));
+                let active = work_id(100 * (n as u32 + 1) + versions.len() as u32);
+                c.execute(
+                    r#"INSERT INTO "ListMgt::LmVersionTable" VALUES (?, 'ListMgt::LmVersionTable', '0', NULL, ?, ?, NULL, x'01')"#,
+                    [&table, &active, &pictures[item]],
+                )
+                .unwrap();
+                c.execute("UPDATE Sm2TiItem SET pLmVerTable = ? WHERE Sm2TiItem_id = ?", [&table, &pictures[item]]).unwrap();
+                for (v, (corrects, body)) in versions.into_iter().enumerate() {
+                    let version = work_id(100 * (n as u32 + 1) + v as u32 + 1);
+                    c.execute(
+                        r#"INSERT INTO "ListMgt::LmVersion" VALUES (?, 'ListMgt::LmVersion', 'Version', NULL, ?, ?, ?)"#,
+                        rusqlite::params![version, corrects, body, table],
+                    )
+                    .unwrap();
+                    c.execute(
+                        r#"INSERT INTO "ListMgt::LmVersion_ListMgt::LmVersionTable" VALUES (?, ?, 'Locals', ?)"#,
+                        rusqlite::params![table, version, v as i64],
+                    )
+                    .unwrap();
+                }
+            }
+            for (n, tools) in ["{ MediaIn1 = MediaIn { }, Blur1 = Blur { }, }", TITLE].into_iter().enumerate() {
+                let table = work_id(500 + n as u32);
+                c.execute(
+                    "INSERT INTO Sm2TiCompositionTable VALUES (?, 'Sm2TiCompositionTable', x'01', ?, 0, ?)",
+                    rusqlite::params![table, composition(tools), pictures[n]],
+                )
+                .unwrap();
+                c.execute("UPDATE Sm2TiItem SET CompositionTable = ? WHERE Sm2TiItem_id = ?", [&table, &pictures[n]]).unwrap();
+            }
+            c.execute(
+                "UPDATE Sm2TiItem SET PrettyType = 'Fusion Title', Name = 'Text+', MediaRef = NULL, MediaFilePath = NULL
+                 WHERE Sm2TiItem_id = ?",
+                [&pictures[1]],
+            )
+            .unwrap();
+            let fields: Vec<u8> = c.query_row("SELECT FieldsBlob FROM Sm2Sequence", [], |r| r.get(0)).unwrap();
+            let mut fields = splice_nleprojects::resolve::codec::kd_decode(&fields, "the sequence").unwrap();
+            fields.push(kd_entry("FLStudioModelBA", KD_BYTES, Kd::Bytes(Some(mixer()))));
+            c.execute("UPDATE Sm2Sequence SET FieldsBlob = ?", [kd_encode(&fields).unwrap()]).unwrap();
+        });
+        Some(fx)
+    }
+
+    /// Opened as the editor opens it, and as it hands it back to a save.
+    fn edited(fx: &Fx) -> (Json, Json) {
+        let read = for_native(|| fx.project());
+        let taken = splice_model::migrate::import_reference(&read, Default::default()).unwrap().valid().unwrap();
+        let mut project = splice_model::migrate::export_reference(&taken);
+        project["resolveSource"] = read["resolveSource"].clone();
+        (read, project)
+    }
+
+    fn not_written(report: &Json) -> Vec<String> {
+        let lines = report["lines"].as_array().unwrap().iter();
+        lines.filter(|l| l["status"] == writer::NOT_WRITTEN).map(|l| l["what"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn one<T: rusqlite::types::FromSql>(c: &Connection, sql: &str, id: &str) -> T {
+        c.query_row(sql, [id], |r| r.get(0)).unwrap_or_else(|e| panic!("{sql} {id}: {e}"))
+    }
+
+    #[test]
+    fn they_open_in_the_editor_and_are_untouched_by_a_save() {
+        let Some(fx) = worked("work-open") else { return };
+        let (read, project) = edited(&fx);
+        let pictures: Vec<&Json> = read["clips"].as_array().unwrap().iter().filter(|c| c["type"] != "audio").collect();
+        let color = &pictures[0]["color"];
+        assert_eq!(color["saturation"], 120.0);
+        assert_eq!(color["secondaries"][0]["correction"]["contrast"], 130.0);
+        assert_eq!(pictures[0]["resolveLut"], "Looks\\Warm.cube");
+        assert_eq!((&pictures[1]["type"], &pictures[1]["title"]), (&json!("title"), &json!("Ann Example")));
+        assert_eq!(pictures[1]["titleStyle"]["y"], 80.0);
+        assert_eq!(pictures[2]["color"], json!({}));
+        assert_eq!(read["trackMix"]["-1"]["gain"], 50.119);
+        assert_eq!(read["trackMix"]["-1"]["solo"], true);
+        assert_eq!(read["trackMix"]["-1"]["fx"]["comp"]["threshold"], -26.0);
+        let said = read["compatibilityWarnings"].to_string();
+        for words in [
+            "Fusion composition is not shown (Blur)",
+            "opens as a Splice title",
+            "grade opens as Splice’s own",
+            "has automation",
+        ] {
+            assert!(said.contains(words), "{words}: {said}");
+        }
+        assert!(!said.contains("could not be read") && !said.contains("track flags"), "{said}");
+
+        // The reference reads the same project as it always did.
+        let plain = fx.project();
+        let said = plain["compatibilityWarnings"].to_string();
+        assert!(
+            said.contains("grade (nodes and versions) is not imported") && said.contains("Fairlight mixer settings")
+        );
+        assert!(plain.get("trackMix").is_none() && plain["clips"][0]["color"] == json!({}));
+
+        let report = fx.save(&fx.payload(&project, "Same", true), Hooks::default()).unwrap();
+        assert_eq!(not_written(&report), Vec::<String>::new(), "{report}");
+        assert_eq!(item_ids(&path_of(&report)), item_ids(&fx.db));
+    }
+
+    #[test]
+    fn a_cut_clip_keeps_its_grade_and_composition_on_both_sides() {
+        let Some(fx) = worked("work-cut") else { return };
+        let (_, mut project) = edited(&fx);
+        let first = fx.pictures()[0].clone();
+        let fps = project["fps"].as_f64().unwrap();
+        let clips = project["clips"].as_array_mut().unwrap();
+        let at = clips.iter().position(|c| c["resolveItemId"] == json!(first)).unwrap();
+        let mut second = clips[at].clone();
+        clips[at]["duration"] = json!(4.0 / fps);
+        for (key, by) in [("start", 4.0), ("in", 4.0)] {
+            second[key] = json!(second[key].as_f64().unwrap() + by / fps);
+        }
+        second["duration"] = json!(6.0 / fps);
+        second["id"] = json!("piece");
+        clips.push(second);
+        let report = fx.save(&fx.payload(&project, "Cut", true), Hooks::default()).unwrap();
+        assert!(line(&report, "Color page grades of cut and copied clips (each").is_some(), "{report}");
+        assert!(line(&report, "Fusion compositions of cut and copied clips (each").is_some(), "{report}");
+        assert!(!not_written(&report).iter().any(|w| w.contains("color") || w.contains("corrections")), "{report}");
+
+        let db = path_of(&report);
+        let before = item_ids(&fx.db);
+        let new: Vec<String> = item_ids(&db).into_iter().filter(|i| !before.contains(i)).collect();
+        let [new] = &new[..] else { panic!("{new:?}") };
+        let c = Connection::open(&db).unwrap();
+        let versions = r#"SELECT group_concat(hex(Body) || HasCorrection || Name, ',') FROM (SELECT v.* FROM "ListMgt::LmVersion" v
+            JOIN "ListMgt::LmVersion_ListMgt::LmVersionTable" l ON l.DbAssociate = v."ListMgt::LmVersion_id"
+            JOIN Sm2TiItem i ON i.pLmVerTable = l.DbOwner AND i.pLmVerTable = v."ListMgt::LmVersionTable_id"
+            WHERE i.Sm2TiItem_id = ? ORDER BY l.DbIndex)"#;
+        assert_eq!(one::<String>(&c, versions, new), one::<String>(&c, versions, &first));
+        let active = r#"SELECT hex(v.Body) FROM Sm2TiItem i JOIN "ListMgt::LmVersionTable" t ON t."ListMgt::LmVersionTable_id" = i.pLmVerTable
+            AND t.Sm2TiItem_id = i.Sm2TiItem_id JOIN "ListMgt::LmVersion" v ON v."ListMgt::LmVersion_id" = t.pActive WHERE i.Sm2TiItem_id = ?"#;
+        assert_eq!(one::<String>(&c, active, new), one::<String>(&c, active, &first));
+        let composition = "SELECT hex(t.CompositionBA) FROM Sm2TiItem i JOIN Sm2TiCompositionTable t
+            ON t.Sm2TiCompositionTable_id = i.CompositionTable AND t.Sm2TiItem_id = i.Sm2TiItem_id WHERE i.Sm2TiItem_id = ?";
+        assert_eq!(one::<String>(&c, composition, new), one::<String>(&c, composition, &first));
+        // Rows of its own, so that a change of one in Resolve is not a change of the other.
+        assert_eq!(one::<i64>(&c, r#"SELECT count(*) FROM "ListMgt::LmVersion" WHERE ? <> ''"#, "x"), 5);
+        assert_ne!(
+            one::<String>(&c, "SELECT pLmVerTable FROM Sm2TiItem WHERE Sm2TiItem_id = ?", new),
+            one::<String>(&c, "SELECT pLmVerTable FROM Sm2TiItem WHERE Sm2TiItem_id = ?", &first)
+        );
+    }
+
+    /// A grade that names something else of the project (a still, a shared version) is not copied.
+    #[test]
+    fn a_grade_that_is_shared_is_named_and_not_copied() {
+        let Some(fx) = worked("work-shared") else { return };
+        let still = work_id(900);
+        fx.change_seed(|c| {
+            c.execute(r#"UPDATE "ListMgt::LmVersion" SET "Gallery::GyStill_id" = ?"#, [&still]).unwrap();
+        });
+        let (_, mut project) = edited(&fx);
+        let first = fx.pictures()[0].clone();
+        let clips = project["clips"].as_array_mut().unwrap();
+        let mut copy = clips.iter().find(|c| c["resolveItemId"] == json!(first)).unwrap().clone();
+        copy["id"] = json!("copy");
+        copy["track"] = json!(2);
+        clips.push(copy);
+        let report = fx.save(&fx.payload(&project, "Shared", true), Hooks::default()).unwrap();
+        assert!(line(&report, "Color page grades of cut and copied clips that other parts").is_some(), "{report}");
+        assert!(line(&report, "Splice color adjustments").is_some(), "{report}");
+        assert!(line(&report, "Fusion compositions of cut and copied clips (each").is_some(), "{report}");
+    }
+
+    #[test]
+    fn what_is_changed_in_splice_is_named_and_a_moved_title_is_moved() {
+        let Some(fx) = worked("work-changed") else { return };
+        let (_, mut project) = edited(&fx);
+        let pictures = fx.pictures();
+        let fps = project["fps"].as_f64().unwrap();
+        for c in project["clips"].as_array_mut().unwrap() {
+            if c["resolveItemId"] == json!(pictures[0]) {
+                // The whole grade taken off.
+                c["color"] = json!({});
+            }
+            if c["resolveItemId"] == json!(pictures[1]) {
+                c["title"] = json!("Ann B. Example");
+                c["duration"] = json!(6.0 / fps);
+            }
+        }
+        project["trackMix"]["-1"]["gain"] = json!(80);
+        let report = fx.save(&fx.payload(&project, "Changed", true), Hooks::default()).unwrap();
+        for words in [
+            "Splice color adjustments",
+            "Splice secondary corrections",
+            "The text, look and place of Fusion titles changed in Splice",
+            "Track mixer gain",
+        ] {
+            assert!(line(&report, words).is_some(), "{words}: {report}");
+        }
+        assert!(line(&report, "Titles and other Splice-only clips").is_none(), "{report}");
+        let c = Connection::open(path_of(&report)).unwrap();
+        assert_eq!(one::<String>(&c, "SELECT Duration FROM Sm2TiItem WHERE Sm2TiItem_id = ?", &pictures[1]), "6");
+    }
+
+    /// The LUT a grade ends in, as the editor opens it, is not a change; its strength is, and so is
+    /// taking it off. So is moving a title.
+    #[test]
+    fn a_lut_and_a_titles_place_are_named_once_they_change() {
+        let Some(fx) = worked("work-lut") else { return };
+        let (_, project) = edited(&fx);
+        let pictures = fx.pictures();
+        let saved = |name: &str, change: &dyn Fn(&mut Json, &mut Json)| {
+            let mut project = project.clone();
+            let clips = project["clips"].as_array_mut().unwrap();
+            let at = |id: &str| clips.iter().position(|c| c["resolveItemId"] == json!(id)).unwrap();
+            let (first, title) = (at(&pictures[0]), at(&pictures[1]));
+            let mut graded = clips[first].clone();
+            graded["color"]["lut"] = json!({"title": "Warm"});
+            graded["resolveLutLoaded"] = json!("Warm");
+            change(&mut graded, &mut clips[title]);
+            clips[first] = graded;
+            fx.save(&fx.payload(&project, name, true), Hooks::default()).unwrap()
+        };
+        let report = saved("Loaded", &|_, _| {});
+        assert_eq!(not_written(&report), Vec::<String>::new(), "{report}");
+        for (name, change) in [
+            ("Dimmed", (|c, _| c["color"]["lutIntensity"] = json!(40)) as fn(&mut Json, &mut Json)),
+            ("Off", |c, _| c["color"]["lut"] = Json::Null),
+            ("Other", |c, _| c["color"]["lut"]["title"] = json!("Cold")),
+        ] {
+            assert_eq!(not_written(&saved(name, &change)), ["Splice LUTs (Resolve grades are not written)"], "{name}");
+        }
+        // (The file has another name than the grade gives it: a link.)
+        let report = saved("Linked", &|c, _| {
+            c["color"]["lut"]["title"] = json!("warm-v2");
+            c["resolveLutLoaded"] = json!("warm-v2");
+        });
+        assert_eq!(not_written(&report), Vec::<String>::new(), "{report}");
+        let report = saved("Moved", &|_, title| title["transform"]["x"] = json!(20));
+        assert!(not_written(&report)[0].starts_with("The text, look and place of Fusion titles changed"), "{report}");
+    }
+
+    /// A project from before grades, the mixer and Fusion titles opened in Splice is still saved as
+    /// it was: what it does not have was not taken off, and its placeholder is the title.
+    #[test]
+    fn a_project_from_before_is_saved_as_it_was() {
+        let Some(fx) = worked("work-before") else { return };
+        let mut project = fx.project();
+        assert!(project["resolveSource"].get("work").is_none());
+        let title = fx.pictures()[1].clone();
+        let fps = project["fps"].as_f64().unwrap();
+        let report = fx.save(&fx.payload(&project, "Same", true), Hooks::default()).unwrap();
+        assert_eq!(not_written(&report), Vec::<String>::new(), "{report}");
+        assert_eq!(item_ids(&path_of(&report)), item_ids(&fx.db));
+        for c in project["clips"].as_array_mut().unwrap() {
+            if c["resolveItemId"] == json!(title) {
+                c["duration"] = json!(5.0 / fps);
+            }
+        }
+        let report = fx.save(&fx.payload(&project, "Trimmed", true), Hooks::default()).unwrap();
+        assert_eq!(not_written(&report), Vec::<String>::new(), "{report}");
+        let c = Connection::open(path_of(&report)).unwrap();
+        assert_eq!(one::<String>(&c, "SELECT Duration FROM Sm2TiItem WHERE Sm2TiItem_id = ?", &title), "5");
+    }
+
+    /// A row that is not the copy that was meant fails the save's own check.
+    #[test]
+    fn a_copy_that_is_not_the_grade_fails_the_self_check() {
+        let Some(fx) = worked("work-check") else { return };
+        let (_, mut project) = edited(&fx);
+        let first = fx.pictures()[0].clone();
+        let clips = project["clips"].as_array_mut().unwrap();
+        let mut copy = clips.iter().find(|c| c["resolveItemId"] == json!(first)).unwrap().clone();
+        copy["id"] = json!("copy");
+        copy["track"] = json!(2);
+        clips.push(copy);
+        let payload = fx.payload(&project, "Checked", true);
+        for sql in [
+            r#"UPDATE "ListMgt::LmVersion" SET Body = x'80' WHERE rowid = (SELECT max(rowid) FROM "ListMgt::LmVersion")"#,
+            r#"UPDATE "ListMgt::LmVersion" SET Body = x'80' WHERE rowid = 1"#,
+            r#"UPDATE Sm2TiCompositionTable SET CompositionBA = NULL WHERE rowid = 1"#,
+            r#"UPDATE Sm2TiItem SET pLmVerTable = NULL WHERE rowid = (SELECT max(rowid) FROM Sm2TiItem)"#,
+            r#"UPDATE Sm2TiItem SET CompositionTable = 'aa0001f4-5eed-4000-8000-0000000001f4'
+                WHERE rowid = (SELECT max(rowid) FROM Sm2TiItem)"#,
+            r#"INSERT INTO "ListMgt::LmVersion_ListMgt::LmVersionTable" SELECT DbOwner, 'another', 'Locals', 99
+                FROM "ListMgt::LmVersion_ListMgt::LmVersionTable" ORDER BY rowid DESC LIMIT 1"#,
+        ] {
+            let at = |step: Step, _: &Path, conn: Option<&Connection>| {
+                if let (Step::AfterApply, Some(c)) = (step, conn) {
+                    assert_eq!(c.execute(sql, []).unwrap(), 1);
+                }
+                Ok(())
+            };
+            let Err(e) = fx.save(&payload, Hooks { at: Some(&at), ..Hooks::default() }) else { panic!("saved: {sql}") };
+            assert!(e.message.contains("Self-check failed"), "{sql}: {}", e.message);
+        }
+        assert!(fx.save(&payload, Hooks::default()).is_ok());
+    }
+}
