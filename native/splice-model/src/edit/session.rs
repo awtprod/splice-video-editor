@@ -430,12 +430,18 @@ impl Editor {
     /// What others did to the same project, from here on in this session too. It is no step: undo
     /// and redo leave it alone.
     pub fn absorb(&mut self, change: &Change) -> std::result::Result<(), Clash> {
-        let next = change.on(&self.project)?;
+        self.absorb_all(&[change])
+    }
+    /// [`Editor::absorb`] of several at once, each laid onto what the one before it made. (Taken in one
+    /// after the other, only the last would be known to [`Editor::forget_lost`].)
+    pub fn absorb_all(&mut self, all: &[&Change]) -> std::result::Result<(), Clash> {
+        let on = |p: &ValidProject| all.iter().try_fold(p.clone(), |p, change| change.on(&p));
+        let next = on(&self.project)?;
         if ValidProject::ptr_eq(&next, &self.project) {
             return Ok(());
         }
         // (What is made here from now on is called something else than what they made.)
-        change.names(&mut |id| self.ids.reserve(id));
+        all.iter().for_each(|change| change.names(&mut |id| self.ids.reserve(id)));
         let was = std::mem::replace(&mut self.project, next);
         let is_now = |p: &ValidProject| ValidProject::ptr_eq(p, &was);
         let joined = self.joined.as_ref().is_some_and(is_now);
@@ -444,7 +450,7 @@ impl Editor {
         // it is still the same that it does there. (They took away what it had made, say: then it ends.)
         let open = (joined || typed.is_some()) && self.history.last().is_some_and(|s| s.from.is_none());
         let begun = self.history.last().filter(|_| open).and_then(|s| {
-            let begun = change.on(&s.to).ok()?;
+            let begun = on(&s.to).ok()?;
             (Change::between(&begun, &self.project) == Change::between(&s.to, &was)).then_some(begun)
         });
         if let Some(begun) = begun {

@@ -630,6 +630,33 @@ fn a_step_that_somebody_forestalled_is_forgotten() {
     assert_eq!((anna.undo_depth(), anna.redo_depth()), (0, 0), "it was not undone, and cannot be done again");
 }
 
+/// The same where what the hub has made of it comes in two parts, as it does around a nest that is open,
+/// and a step is still being added to.
+#[test]
+fn what_is_lost_is_forgotten_when_it_comes_in_two_parts() {
+    let p = base();
+    let (mut anna, mut ben) = (session(&p, "x"), session(&p, "y"));
+    let both = [id("a"), id("b")];
+    assert!(anna.apply(|p, ctx, ids| ops::delete_clips(p, &both, false, ctx, ids)).unwrap());
+    anna.typing(Some("volume".into()));
+    change(&mut anna, "over", volume(0.5));
+    anna.typing(None);
+    delete(&mut ben, "a", false);
+    change(&mut ben, "b", volume(0.7));
+    let one = ben.project().clone();
+    change(&mut ben, "c", volume(0.3));
+
+    let was = anna.project().clone();
+    let on = |theirs: &ValidProject| Change::between(&p, &was).as_far_as_free(theirs).0;
+    let (first, then) = (on(&one), on(ben.project()));
+    let without = Change::between(ben.project(), &then).as_far_as_free(&p).0;
+    anna.absorb_all(&[&Change::between(&was, &first), &Change::between(&first, &then)]).unwrap();
+    anna.forget_lost(&Change::between(&was, &without));
+    assert_eq!((anna.undo_depth(), anna.project()), (1, &then));
+    assert!(anna.try_undo().unwrap());
+    assert!(Change::between(anna.project(), ben.project()).is_empty());
+}
+
 /// What others took back may come to stand again: that is not lost with something else.
 #[test]
 fn a_step_that_others_took_back_is_not_forgotten_with_another() {
