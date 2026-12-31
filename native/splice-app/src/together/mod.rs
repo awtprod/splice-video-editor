@@ -733,7 +733,9 @@ impl SpliceApp {
             clips: self.selection.iter().take(CLIPS).map(|c| c.to_string()).collect(),
             doing: String::new(),
         });
-        now.doing = self.together.agent.as_ref().map(|a| a.doing.clone()).unwrap_or_default();
+        // (A call that was given up has ended without a word.)
+        let at_it = self.together.agent.as_ref().filter(|_| self.agent.outside.busy());
+        now.doing = at_it.map(|a| a.doing.clone()).unwrap_or_default();
         if now == at.place {
             return;
         }

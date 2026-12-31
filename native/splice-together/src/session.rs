@@ -57,7 +57,7 @@ enum Says {
 pub struct Ended;
 
 impl Way {
-    /// False when the way has ended.
+    /// False when nothing more is taken in.
     pub fn say(&self, ask: Ask) -> bool {
         match &self.says {
             Says::Hub(tx) => tx.send(Event::Said(HOST, Box::new(ask))).is_ok(),

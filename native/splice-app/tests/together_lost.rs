@@ -618,6 +618,18 @@ fn an_agent_whose_line_was_lost_goes_on_with_what_it_has_taken_on() {
         a.together.at.as_ref().unwrap().claims.iter().map(|c| c.what.clone()).collect::<Vec<_>>().join(", ")
     };
     assert_eq!(said(&host), "the first, the third");
+    // Nor do the others go on seeing it at that.
+    let doing = |a: &SpliceApp| a.together.at.as_ref().unwrap().members.iter().any(|m| !m.place.doing.is_empty());
+    wire.deaf.store(true, Ordering::Release);
+    let mut one = one;
+    let args = json!({ "what": "the second", "clips": [v1[1]] });
+    let params = json!({ "name": "claim_work", "arguments": args });
+    one.say(&json!({ "jsonrpc": "2.0", "id": 1001, "method": "tools/call", "params": params }));
+    until(&mut [&mut host], "it being seen at it", |a| doing(a[0]));
+    one.say(&json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 1001 } }));
+    until(&mut [&mut host], "it not being seen at it any more", |a| !doing(a[0]));
+    wire.deaf.store(false, Ordering::Release);
+    until(&mut [&mut host], "that being free as well", |a| said(a[0]) == "the first, the third");
     drop(one);
     meanwhile(&mut [&mut host], move || ta.join().unwrap()).expect("a clean end");
     until(&mut [&mut host], "all being free", |a| claims(a[0]) == 0);

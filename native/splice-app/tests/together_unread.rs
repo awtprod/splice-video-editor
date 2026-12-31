@@ -126,7 +126,8 @@ fn an_agent_does_not_do_again_what_would_take_away_what_was_just_done() {
     let before = root(&host);
     let c = meanwhile(&mut [&mut host], move || {
         let e = c.call("undo", undo("redo").1).expect_err("it is stopped");
-        assert!(e.contains("Nothing was done") && e.contains("ANNA"), "{e}");
+        assert!(e.contains("Nothing was done") && e.contains("ANNA") && e.contains("cannot be redone any more"), "{e}");
+        c.call("undo", undo("redo").1).expect_err("it has gone");
         c
     });
     assert!(root(&host) == before);

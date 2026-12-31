@@ -8,12 +8,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{alike, editor, film, title, volume};
-use splice_model::ValidProject;
 use splice_model::edit::session::Editor;
+use splice_model::{Time, ValidProject};
 use splice_together::line::{FROM_MEMBER, Invitation};
 use splice_together::seat::Seat;
 use splice_together::session::{Ended, Sharing, Wake, Way, join, share};
-use splice_together::words::{Ask, HOST, Tell};
+use splice_together::words::{Ask, Claim, HOST, Place, Tell};
 
 const SOON: Duration = Duration::from_secs(20);
 
@@ -29,6 +29,8 @@ struct Person {
     editor: Editor,
     ended: Option<String>,
     lost: Vec<String>,
+    /// How much is taken on.
+    claims: usize,
 }
 
 impl Person {
@@ -37,6 +39,7 @@ impl Person {
             match &t {
                 Tell::Over(why) => self.ended = Some(why.clone()),
                 Tell::Removed => self.ended = Some("removed".into()),
+                Tell::Claims(all) => self.claims = all.len(),
                 _ => {}
             }
             let moved = self.seat.take(&t, &self.editor.project().clone()).expect("it can be followed");
@@ -51,7 +54,7 @@ impl Person {
 
 fn host(p: &ValidProject) -> (Sharing, Person) {
     let (s, way, seat) = share(p, "Host", None, quiet()).expect("shared");
-    (s, Person { way, pass: String::new(), seat, editor: editor(p, "id-"), ended: None, lost: Vec::new() })
+    (s, Person { way, pass: String::new(), seat, editor: editor(p, "id-"), ended: None, lost: Vec::new(), claims: 0 })
 }
 
 fn guest(to: &Invitation, name: &str, agent: bool) -> Result<Person, String> {
@@ -62,7 +65,7 @@ fn come(to: &Invitation, pass: Option<&str>, name: &str, agent: bool) -> Result<
     let (way, w) = join(to, pass, name, agent, quiet())?;
     let p = w.project.clone().open().expect("valid");
     let seat = Seat::new(w.you, p.clone());
-    Ok(Person { way, pass: w.pass.clone(), seat, editor: editor(&p, &w.ids), ended: None, lost: Vec::new() })
+    Ok(Person { way, pass: w.pass.clone(), seat, editor: editor(&p, &w.ids), ended: None, lost: Vec::new(), claims: 0 })
 }
 
 fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -205,6 +208,38 @@ fn who_is_asked_to_leave_stays_out() {
         assert!(come(&sharing.invitation(), Some(pass), who, false).is_err(), "{who} got in");
     }
     assert!(come(&old, Some(&format!("{HOST}-{}", &pass[2..])), "Eve", false).is_err());
+}
+
+/// Who leaves while the others are busy has said goodbye all the same, and what they did last counts.
+#[test]
+fn what_is_said_last_is_heard_however_much_goes_on() {
+    let (sharing, mut a) = host(&film(8));
+    sharing.agents(true);
+    let to = sharing.invitation();
+    for i in 0..8 {
+        let mut claude = guest(&to, "Claude", true).expect("in");
+        let clip = format!("c{i}");
+        let claim =
+            Claim { id: 0, who: 0, nests: Vec::new(), clips: vec![clip.clone()], span: None, what: "it".into() };
+        claude.way.say(Ask::Claim(claim));
+        until("the claim", || {
+            claude.frame();
+            a.frame();
+            a.claims == 1
+        });
+        for k in 0..200 {
+            a.way.say(Ask::Place(Place { time: Time::from_secs(1000 * i + k), ..Default::default() }));
+        }
+        volume(&mut claude.editor, &clip, 0.25);
+        claude.frame();
+        claude.way.say(Ask::Bye);
+        drop(claude);
+        until("nothing being taken on any more", || {
+            a.frame();
+            a.claims == 0
+        });
+        assert_eq!(a.editor.project().clip(&clip).and_then(|c| c.volume), Some(0.25));
+    }
 }
 
 #[test]

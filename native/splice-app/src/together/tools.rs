@@ -33,13 +33,15 @@ fn needs_no_reading(job: &Job) -> bool {
     NOT_READ.contains(&job.tool.name) && job.args["what"] != "redo"
 }
 
-/// The answer to a call that is not done, as something `it` is about was changed: `what`, and `how` that is
-/// read again.
-fn unread(it: &str, (what, how): (String, String)) -> String {
+/// The answer to a call that is not done, as something `it` is about was changed: `what`, `how` that is read
+/// again, and what comes `then`.
+fn unread(it: &str, (what, how): (String, String), then: &str) -> String {
     format!(
-        "Nothing was done, because {it} has changed since you last read it. {what}. Read it again with {how}, then call this once more for how it is now."
+        "Nothing was done, because {it} has changed since you last read it. {what}. Read it again with {how}, then {then}."
     )
 }
+
+const ONCE_MORE: &str = "call this once more for how it is now";
 
 /// Which project an agent joins.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -399,7 +401,7 @@ impl SpliceApp {
             && !needs_no_reading(job)
             && let Some(what) = at.news.concerns(tool.name, &job.args, &nests, changes)
         {
-            return Some(unread("what this call is about", what));
+            return Some(unread("what this call is about", what, ONCE_MORE));
         }
         a.doing.clone_from(&job.says);
         a.knew = self.doc.root_project().ok().map(|p| (p, at.news.all()));
@@ -428,7 +430,10 @@ impl SpliceApp {
         self.take_in(Moved { change: back.clone(), lost: Some(Lost { why: what.0.clone(), back }) });
         self.begins_together();
         let more = " Nor is what you did in the nested sequence before that and that had not reached the others.";
-        Some(unread("something that it would change or take away", what) + if knew.is_none() { more } else { "" })
+        let again = "do it by the tools that you did it with at first, for it cannot be redone any more";
+        let then = if job.tool.name == "undo" { again } else { ONCE_MORE };
+        let why = unread("something that it would change or take away", what, then);
+        Some(why + if knew.is_none() { more } else { "" })
     }
 
     /// What an agent's call came to, once what it did has reached the project that all work in:

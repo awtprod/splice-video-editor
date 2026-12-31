@@ -439,9 +439,10 @@ impl Greeting {
             let _ = writes.set_read_timeout(Some(PATIENCE));
         })?;
         std::thread::Builder::new().name("splice-together-in".into()).spawn(move || {
-            let mut buffer = vec![0u8; 64 << 10];
+            // (While somebody hears it, who may leave before the other end of the line is let go of.)
+            let (mut buffer, mut goes_on) = (vec![0u8; 64 << 10], true);
             loop {
-                if ended.load(Ordering::Acquire) {
+                if !goes_on || ended.load(Ordering::Acquire) {
                     // (Nobody hears it. Read it is all the same for a moment: what was said last
                     // would be lost with it.)
                     let until = Instant::now() + PATIENCE;
@@ -450,10 +451,8 @@ impl Greeting {
                 }
                 match next(&mut heard, most).and_then(|m| m.map(|m| read::<T>(&m)).transpose()) {
                     Ok(Some(m)) => {
-                        if hears(Some(m)) {
-                            continue;
-                        }
-                        break;
+                        goes_on = hears(Some(m));
+                        continue;
                     }
                     Ok(None) => {}
                     Err(_) => break,
@@ -583,15 +582,16 @@ impl Drop for Line {
 }
 
 impl Line {
-    /// Sends it. False when the line has ended, or the other side takes in nothing any more.
+    /// Sends it. False when the other side takes in nothing any more. (That the line has ended is heard: after
+    /// what was said on it until then.)
     pub(crate) fn send(&self, m: Arc<[u8]>) -> bool {
         // (One message is always taken, however long.)
         if self.waiting.fetch_add(m.len(), Ordering::AcqRel) > WAITING_BYTES {
             return false;
         }
         match self.out.try_send(m) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
+            Ok(()) | Err(TrySendError::Disconnected(_)) => true,
+            Err(TrySendError::Full(_)) => false,
         }
     }
 
@@ -688,6 +688,25 @@ mod tests {
             assert!(began.elapsed() < PATIENCE * 10, "the line is still there");
         }
         assert!(heard.load(Ordering::Acquire) <= before + 1, "it was listened to");
+    }
+
+    /// Who hears nothing more has not said everything yet.
+    #[test]
+    fn what_is_said_last_goes_out_when_nobody_hears_the_other_side_any_more() {
+        let (host, mut guest) = two(&Key::new().expect("a key"));
+        let (tx, hears) = std::sync::mpsc::channel();
+        let line = host
+            .talk::<String>(FROM_MEMBER, move |m| {
+                let _ = tx.send(m);
+                false
+            })
+            .expect("a line");
+        guest.say(&"One more thing.").expect("said");
+        assert_eq!(hears.recv_timeout(PATIENCE * 10).expect("it is heard").as_deref(), Some("One more thing."));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(line.say(&"That was all."));
+        drop(line);
+        assert_eq!(guest.hear::<String>(FIRST).as_deref(), Ok("That was all."));
     }
 
     #[test]
