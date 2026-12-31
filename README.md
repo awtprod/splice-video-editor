@@ -2,28 +2,28 @@
 
 Splice is a video editor for Windows and Linux. It cuts, grades, mixes and delivers on your own machine, plays most camera originals directly, without building proxies first, and exchanges work with Premiere Pro, DaVinci Resolve and other editors.
 
-This is the **native editor**: one Rust program that decodes with FFmpeg's libraries and draws on the graphics card. Its newest public version is **[0.2.0-alpha.3](https://github.com/awtprod/splice-video-editor/releases/tag/v0.2.0-alpha.3)**. The older Electron and Python application it is being built from is still in this repository, as [the reference application](#the-reference-application).
+This is the **native editor**: one Rust program that decodes with FFmpeg's libraries and draws on the graphics card. Its newest public version is **[0.2.0-alpha.4](https://github.com/awtprod/splice-video-editor/releases/tag/v0.2.0-alpha.4)**. The older Electron and Python application it is being built from is still in this repository, as [the reference application](#the-reference-application).
 
 > **Status: alpha.** It is for testers. Work on copies of Premiere and Resolve projects, keep copies of what matters, and read [what it lacks](#what-it-lacks) before relying on it for paid work.
 
 ## Contents
 
-- [Install 0.2.0-alpha.3](#install-020-alpha3) · [What it does](#what-it-does) · [What it lacks](#what-it-lacks)
+- [Install 0.2.0-alpha.4](#install-020-alpha4) · [What it does](#what-it-does) · [What it lacks](#what-it-lacks)
 - [H.264 and HEVC](#h264-and-hevc)
 - [Can it replace commercial software?](#can-it-replace-commercial-software)
 - [The reference application](#the-reference-application)
 - [License](#license) · [Included materials](#included-materials)
 - [Documentation](#documentation) · [Contributing and tests](#contributing-and-tests)
 
-## Install 0.2.0-alpha.3
+## Install 0.2.0-alpha.4
 
-Download from the [release page](https://github.com/awtprod/splice-video-editor/releases/tag/v0.2.0-alpha.3). FFmpeg's libraries come with every package. A graphics card with a Vulkan or DirectX 12 driver is expected.
+Download from the [release page](https://github.com/awtprod/splice-video-editor/releases/tag/v0.2.0-alpha.4). FFmpeg's libraries come with every package. A graphics card with a Vulkan or DirectX 12 driver is expected.
 
 | System | File | How |
 |---|---|---|
-| Windows 10 (1809 or later) and 11, x64 | `Splice-0.2.0-alpha.3-windows-x64-setup.exe` | Run it. It installs for you alone, without administrator rights, unless you choose all users |
-| Ubuntu 24.04+, Debian 12+ (amd64) | `splice-video-editor_0.2.0-alpha.3_amd64.deb` | Open it in your software installer, or `sudo apt install ./splice-video-editor_0.2.0-alpha.3_amd64.deb` |
-| Other Linux, x64 (glibc 2.36+) | `splice-video-editor-0.2.0-alpha.3-linux-x64.tar.xz` | Unpack it and run `./splice-app`; `./desktop-integration.sh install` adds it to your menu |
+| Windows 10 (1809 or later) and 11, x64 | `Splice-0.2.0-alpha.4-windows-x64-setup.exe` | Run it. It installs for you alone, without administrator rights, unless you choose all users |
+| Ubuntu 24.04+, Debian 12+ (amd64) | `splice-video-editor_0.2.0-alpha.4_amd64.deb` | Open it in your software installer, or `sudo apt install ./splice-video-editor_0.2.0-alpha.4_amd64.deb` |
+| Other Linux, x64 (glibc 2.36+) | `splice-video-editor-0.2.0-alpha.4-linux-x64.tar.xz` | Unpack it and run `./splice-app`; `./desktop-integration.sh install` adds it to your menu |
 
 - **The Windows installer is not code-signed**, so SmartScreen says "Windows protected your PC": choose **More info**, check the file name, then **Run anyway**. `SHA256SUMS` on the release page lets you check what you downloaded.
 - There is no macOS build.
@@ -33,7 +33,7 @@ To build it from source (Rust 1.100.1 and FFmpeg development libraries): [native
 
 ## What it does
 
-This describes 0.2.0-alpha.3. What changed since 0.2.0-alpha.2 is in the [release notes](native/packaging/release-notes/0.2.0-alpha.3.md).
+This describes 0.2.0-alpha.4. What changed since 0.2.0-alpha.3 is in the [release notes](native/packaging/release-notes/0.2.0-alpha.4.md).
 
 | Area | What you get |
 |---|---|
