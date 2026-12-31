@@ -1154,13 +1154,17 @@ impl SpliceApp {
     /// Saves over what another window or program left in the project's file: the user has read that
     /// it would be lost. (Only over that: a version saved there meanwhile is asked about again.)
     pub fn replace_changed(&mut self, changed: crate::writer::ChangedFile) -> Result<(), String> {
+        if !self.doc.path.as_deref().is_some_and(|own| crate::document::same_file(own, &changed.path)) {
+            return Err(format!("{} is not this project's file any more.", changed.path.display()));
+        }
         self.doc.disk = Some(changed.found);
         self.start_save(None, changed.then)
     }
 
     /// Marks the open project's file as open here, and says whether another window has it open.
     pub fn mark_open(&mut self) -> bool {
-        if self.open_mark.as_ref().map(|m| &m.0) == self.doc.path.as_ref() {
+        // (Without a mark of its own it asks again: the window that had it may be gone.)
+        if self.open_mark.as_ref().is_some_and(|(p, mark)| mark.is_some() && Some(p) == self.doc.path.as_ref()) {
             return false;
         }
         // (The old mark goes first: it may be the same file by another name.)
@@ -1226,6 +1230,11 @@ impl SpliceApp {
                     Ok(disk) => {
                         self.doc.saved_as(&path, project, generation, disk);
                         self.mark_open();
+                        // (Saved otherwise, under another name perhaps: the question is answered.)
+                        self.changed_file = None;
+                        if matches!(self.dialog, Some(Dialog::Changed(_))) {
+                            self.dialog = None;
+                        }
                         self.prefs.add_recent(&path);
                         self.save_prefs();
                         self.notify(format!("Saved {}", path.display()));
@@ -1268,9 +1277,12 @@ impl SpliceApp {
                     self.doc.save_failed();
                     let why = changed.why();
                     self.notify_failure(format!("Could not save the project: {why}"));
-                    if let Some(then) = &changed.then {
-                        self.save_kept_it(then, &why);
+                    if let Some(then) = changed.then.take() {
+                        // (What was called off while the save was on its way does not follow a later one.)
+                        let off = self.agent.called_off.take().is_some_and(|c| c == then);
+                        self.save_kept_it(&then, &why);
                         self.end_blocking_save();
+                        changed.then = (!off).then_some(then);
                     }
                     // (Asked once for all: what an earlier save was to go on with still follows.)
                     changed.then = changed.then.or(self.changed_file.take().and_then(|c| c.then));

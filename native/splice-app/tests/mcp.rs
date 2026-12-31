@@ -902,6 +902,9 @@ fn without_a_window_a_newer_save_is_not_replaced() {
     window.editor.apply(splice_model::edit::ops::add_marker).expect("a second marker");
     window.save(None).expect("its own file");
     let theirs = std::fs::read(&project).unwrap();
+    // (Also with nothing of its own to save.)
+    let why = c.call("save_project", json!({})).expect_err("it holds another version");
+    assert!(why.contains("changed by another window"), "{why}");
     c.call("add_marker", marker("Two")).expect("made");
     for _ in 0..2 {
         let why = c.call("save_project", json!({})).expect_err("it would be lost");

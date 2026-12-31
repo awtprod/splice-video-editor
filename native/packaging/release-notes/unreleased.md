@@ -1,6 +1,6 @@
 ## New since Splice 0.2.0-alpha.3
 
-- **A save no longer replaces what another window has saved.** When the project's file was changed by another Splice window, or another program, since you opened it, Splice asks: save under another name, replace it, or cancel. Opening a project that is open in another window says so. Recovered work asks too.
+- **A save no longer replaces what another window has saved.** When the project's file was changed by another Splice window, or another program, since you opened it, Splice asks: save under another name, replace it, or cancel. Opening a project that another window has open mostly says so. Recovered work asks too.
 - **A title can be dragged to begin earlier**, by its left edge or by the cut before it, as a still can.
 - **A typed number is one step to undo**, not one for each digit.
 - **Escape closes the small window in front** (Models, Proxies, sound, speech, the voice-over recorder) and keeps your selection. It never stops a recording.

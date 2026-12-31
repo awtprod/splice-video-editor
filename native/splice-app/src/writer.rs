@@ -241,13 +241,14 @@ fn run(jobs: Receiver<Envelope>) {
             }
             let bytes = save_native(&job.project);
             let digest = sha256_hex(bytes.as_bytes());
-            let known = |found: &str| match &job.kind {
-                JobKind::Save { over: Some(seen), .. } => {
-                    found == seen || found == digest || left.get(&key).is_some_and(|l| l == found)
-                }
-                _ => true,
+            let over = match &job.kind {
+                JobKind::Save { over, .. } => over.as_deref(),
+                JobKind::Autosave { .. } => None,
             };
-            let result = write_over(&job.path, bytes.as_bytes(), job.generation, hook.as_ref(), &known);
+            let last_left = left.get(&key);
+            let known = |found: &str| over == Some(found) || found == digest || last_left.is_some_and(|l| l == found);
+            let known = over.is_some().then_some(&known as &dyn Fn(&str) -> bool);
+            let result = write_over(&job.path, bytes.as_bytes(), job.generation, hook.as_ref(), known);
             match job.kind {
                 JobKind::Save { then, recovery, adopted, record, over: _ } => {
                     let then = then.or_else(|| carried.remove(&key));
@@ -353,7 +354,7 @@ fn remove_recovery_if_not_newer(file: &Path, saved: u64) {
 /// into place (and the folder synced on Unix). A file already there keeps its permissions
 /// ([`splice_media::place`]).
 pub fn write_file(path: &Path, bytes: &[u8], generation: u64, hook: Option<&WriteHook>) -> Result<(), String> {
-    write_over(path, bytes, generation, hook, &|_| true).map_err(String::from)
+    write_over(path, bytes, generation, hook, None).map_err(String::from)
 }
 
 /// Why a file was not written.
@@ -373,13 +374,14 @@ impl From<Unwritten> for String {
 }
 
 /// [`write_file`], unless the file there holds something that is not `known` (by the SHA-256 of its
-/// bytes): looked at last, when the new one only has to take its place.
+/// bytes): looked at last, when the new one only has to take its place. A file that is there and cannot
+/// be read is not replaced either.
 fn write_over(
     path: &Path,
     bytes: &[u8],
     generation: u64,
     hook: Option<&WriteHook>,
-    known: &dyn Fn(&str) -> bool,
+    known: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<(), Unwritten> {
     use std::io::Write;
     let err = |e: std::io::Error| Unwritten::Failed(e.to_string());
@@ -404,10 +406,16 @@ fn write_over(
         if let Some(h) = hook {
             h(WriteStage::Rename, path);
         }
-        match std::fs::read(path).map(|b| sha256_hex(&b)) {
-            Ok(found) if !known(&found) => return Err(Unwritten::Changed(found)),
-            // (What cannot be read here is for the system to refuse.)
-            _ => {}
+        if let Some(known) = known {
+            match std::fs::read(path).map(|b| sha256_hex(&b)) {
+                Ok(found) if !known(&found) => return Err(Unwritten::Changed(found)),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    let why = format!("what the file holds now cannot be read, so it was not replaced ({e})");
+                    return Err(Unwritten::Failed(why));
+                }
+            }
         }
         splice_media::place::replace(&tmp, path).map_err(err)?;
         #[cfg(unix)]

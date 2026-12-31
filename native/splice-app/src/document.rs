@@ -994,7 +994,7 @@ pub(crate) fn is_live(dir: &Path, session: &str) -> bool {
 
 /// Marks the project at `path` as open here for as long as the file returned is kept, and says
 /// whether another window has it open. (The mark is the first one's: a window that comes second has
-/// none, and is not seen by a third once the first is gone. It is for a notice; saving looks at the
+/// none until it saves, and is not seen by a third once the first is gone. It is for a notice; saving looks at the
 /// file itself.)
 pub(crate) fn hold_open(dir: &Path, path: &Path) -> (Option<std::fs::File>, bool) {
     use std::hash::{Hash, Hasher};
