@@ -75,9 +75,9 @@ pub struct Lost {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Astray;
 
-/// In plain words what of `p` stands in a change's way.
-pub fn in_the_way(clash: &Clash, p: &Project) -> String {
-    let name = clash.clip().and_then(|id| p.clip(id)).and_then(|c| {
+/// In plain words what stands in a change's way. A clip's name is that in the first of `all` that has it.
+pub fn in_the_way(clash: &Clash, all: &[&Project]) -> String {
+    let name = clash.clip().and_then(|id| all.iter().find_map(|p| Some((p, p.clip(id)?)))).and_then(|(p, c)| {
         let title = c.title.clone().filter(|t| !t.trim().is_empty());
         title.or_else(|| p.media_of(c).map(|m| m.name.clone()))
     });
@@ -182,7 +182,7 @@ impl Seat {
                 }
                 Err(clash) => {
                     if !std::mem::replace(&mut s.out, true) {
-                        lost.push((in_the_way(&clash, &self.seen), s.back()));
+                        lost.push((in_the_way(&clash, &[&self.seen, root]), s.back()));
                     }
                     // (The hub need not hear of it then.)
                     if s.n.is_none() {
@@ -194,7 +194,7 @@ impl Seat {
         }
         // What was done since then goes on top. (Not a part of it: half a gesture is nobody's.)
         let next = since.on(&self.seen).unwrap_or_else(|clash| {
-            lost.push((in_the_way(&clash, &self.seen), Some(Change::between(root, &was))));
+            lost.push((in_the_way(&clash, &[&self.seen, root]), Some(Change::between(root, &was))));
             self.seen.clone()
         });
         let more = if lost.len() > 1 { format!(" ({} more like it)", lost.len() - 1) } else { String::new() };

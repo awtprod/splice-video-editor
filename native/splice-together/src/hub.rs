@@ -318,7 +318,7 @@ impl Hub {
         let Some(Member { name, agent, .. }) = self.member(who).cloned() else { return Vec::new() };
         let next = match change.on(&self.state) {
             Ok(next) => next,
-            Err(clash) => return refuse(crate::seat::in_the_way(&clash, &self.state)),
+            Err(clash) => return refuse(crate::seat::in_the_way(&clash, &[&self.state])),
         };
         if agent && let Some(why) = self.claimed(who, &change, &next) {
             return refuse(why);

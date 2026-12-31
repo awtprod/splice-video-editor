@@ -718,6 +718,25 @@ fn what_was_taken_back_is_not_told_as_lost() {
     assert!(r.people[1].told.is_empty(), "{:?}", r.people[1].told);
 }
 
+/// Who changed a clip that somebody else has removed is told its name, which only they still have. On a line
+/// that is slow and without one.
+#[test]
+fn a_clip_that_is_not_there_any_more_is_told_by_its_name() {
+    for away in [false, true] {
+        let mut r = two();
+        r.does(1, |e| volume(e, "c2", 0.4));
+        assert!(delete(&mut r.people[0].editor, "c2", false));
+        r.sends(0);
+        r.hub_hears(0);
+        if away {
+            r.cut(1, true, false);
+        }
+        r.settle();
+        r.all_alike();
+        assert_eq!(r.people[1].told, ["Somebody else has just removed “Interview” (clip c2)."], "{away}");
+    }
+}
+
 /// Of two steps that build on each other neither stays, and neither is left to undo.
 #[test]
 fn a_lost_step_goes_with_what_was_done_on_top_of_it() {
