@@ -1,7 +1,7 @@
 //! What the tests share: a small film, somebody who edits it, and numbers that look random.
 #![allow(dead_code)]
 
-use serde_json::json;
+use serde_json::{Value, json};
 use splice_model::change::Change;
 use splice_model::edit::ops::{self, ClipPatch, Move};
 use splice_model::edit::project_ops::{self, ClipLook};
@@ -12,10 +12,30 @@ use splice_model::{ClipId, Time, ValidProject};
 
 /// `n` clips of ten seconds one after another on V1.
 pub fn film(n: i64) -> ValidProject {
-    let clip = |i: i64| json!({"id": format!("c{i}"), "mediaId": "m", "type": "video", "track": 1, "start": i * 10, "duration": 10, "in": 5});
+    of_clips((0..n).map(picture).collect())
+}
+
+/// The same, each clip linked with its sound on A1.
+pub fn with_sound(n: i64) -> ValidProject {
+    let both = |i: i64| {
+        let mut sound = picture(i);
+        (sound["id"], sound["type"], sound["track"]) = (json!(format!("s{i}")), json!("audio"), json!(-1));
+        [picture(i), sound].map(|mut c| {
+            c["linkGroup"] = json!(format!("l{i}"));
+            c
+        })
+    };
+    of_clips((0..n).flat_map(both).collect())
+}
+
+fn picture(i: i64) -> Value {
+    json!({"id": format!("c{i}"), "mediaId": "m", "type": "video", "track": 1, "start": i * 10, "duration": 10, "in": 5})
+}
+
+fn of_clips(clips: Vec<Value>) -> ValidProject {
     let v = json!({"name": "Film", "width": 1920, "height": 1080, "fps": 25,
         "media": [{"id": "m", "name": "Interview", "src": "/a.mov", "type": "video", "duration": 60}],
-        "clips": (0..n).map(clip).collect::<Vec<_>>()});
+        "clips": clips});
     import_reference(&v, ImportOptions::default()).and_then(|i| i.valid()).expect("valid")
 }
 

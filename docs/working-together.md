@@ -19,7 +19,7 @@ The others then join:
 
 Who is there shows at the right end of the menu bar: a round mark is a person, a square one an AI agent. In the timeline each of them has a colour, for the playhead with their name, for the clips they have selected and for what they have taken on. **Go to** in the window takes you to where somebody is working, also in a nested sequence.
 
-You can work on alone after **Stop sharing**; the others keep a copy of the project as it was then. **Remove** sends one member away. An invitation holds until you stop sharing or remove somebody; then copy a new one for whoever is still to come.
+You can work on alone after **Stop sharing**; the others keep a copy of the project as it was then. Closing that window, or opening another project in it, ends the sharing too. **Remove** sends one member away. An invitation holds until you stop sharing or remove somebody; then copy a new one for whoever is still to come.
 
 ## When two do things at once
 

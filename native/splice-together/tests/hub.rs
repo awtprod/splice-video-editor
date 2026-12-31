@@ -4,7 +4,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{delete, editor, film, put, title, volume};
+use common::{delete, editor, film, put, title, volume, with_sound};
 use splice_model::Time;
 use splice_model::change::Change;
 use splice_model::edit::session::Editor;
@@ -100,6 +100,16 @@ fn what_was_done_is_told_in_plain_words() {
     assert_eq!(what(&said), "removed “Interview”; moved “Interview” and 3 others");
     let said = change(&mut h, a, |e| title(e, 400));
     assert!(what(&said).starts_with("added “"), "{}", what(&said));
+
+    // A picture and its sound are one thing.
+    let mut h = Hub::new(with_sound(2), "Host", "t", None, Instant::now());
+    let a = come(&mut h, "Ann", false);
+    let said = change(&mut h, a, |e| {
+        delete(e, "c0", false);
+        delete(e, "s0", false);
+        true
+    });
+    assert_eq!(what(&said), "removed “Interview”");
 }
 
 #[test]

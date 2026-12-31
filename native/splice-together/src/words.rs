@@ -1,11 +1,11 @@
 //! What a hub and its members say to each other, and what a change did in plain words.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use splice_model::change::{Change, Does, Thing};
 use splice_model::schema::{Clip, Project};
-use splice_model::{Time, ValidProject};
+use splice_model::{LinkGroupId, Time, ValidProject};
 
 /// Which form these words have. Members with another one are not let in.
 pub const FORM: u32 = 1;
@@ -227,12 +227,14 @@ pub fn inside<'a>(p: &'a Project, nests: &[impl AsRef<str>]) -> Option<&'a Proje
     })
 }
 
-/// What a clip is called.
-fn clip_name(p: &Project, c: &Clip) -> String {
+/// What a clip is called, and what it is linked with.
+type Called = (String, Option<LinkGroupId>);
+
+fn called(p: &Project, c: &Clip) -> Called {
     let title = c.title.clone().filter(|t| !t.trim().is_empty());
     let name = title.or_else(|| p.media_of(c).map(|m| m.name.clone())).unwrap_or_default();
     let name = tidy(&name, NAME);
-    if name.is_empty() { "a clip".into() } else { format!("“{name}”") }
+    (if name.is_empty() { "a clip".into() } else { format!("“{name}”") }, c.link_group.clone())
 }
 
 /// What a field of a clip is to somebody who edits, as "changed … of".
@@ -272,11 +274,13 @@ fn of_the_sequence(field: &str) -> &'static str {
     }
 }
 
-/// `names` in a few words: one of them, and how many more.
-fn few(names: &[String]) -> String {
-    match names {
+/// `clips` in a few words: one of them, and how many more. A picture and its sound are one.
+fn few(clips: &[Called]) -> String {
+    let mut linked = BTreeSet::new();
+    let names = clips.iter().filter(|(_, link)| link.as_ref().is_none_or(|l| linked.insert(l)));
+    match names.map(|(name, _)| name).collect::<Vec<_>>().as_slice() {
         [] => String::new(),
-        [one] => one.clone(),
+        [one] => one.to_string(),
         [one, two] => format!("{one} and {two}"),
         [one, more @ ..] => format!("{one} and {} others", more.len()),
     }
@@ -285,14 +289,14 @@ fn few(names: &[String]) -> String {
 /// What `change` did, in plain words, `was` being the project before it and `now` with it.
 pub fn told(change: &Change, was: &ValidProject, now: &ValidProject) -> String {
     let (mut made, mut gone, mut items) = (Vec::new(), Vec::new(), [0usize; 3]);
-    let mut changed: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut changed: BTreeMap<&str, Vec<Called>> = BTreeMap::new();
     let mut fields: Vec<&str> = Vec::new();
     change.each(&mut |nests, thing, does| {
         let clip = |p: &Project, id: &str| {
             let p = inside(p, nests)?;
-            Some(clip_name(p, p.clips.find(id)?))
+            Some(called(p, p.clips.find(id)?))
         };
-        let called = |p: &Project, id: &str| clip(p, id).unwrap_or_else(|| "a clip".into());
+        let called = |p: &Project, id: &str| clip(p, id).unwrap_or_else(|| ("a clip".into(), None));
         match (thing, does) {
             (Thing::Clip(id), Does::Made) => made.push(called(now, id)),
             (Thing::Clip(id), Does::Gone) => gone.push(called(was, id)),
@@ -315,7 +319,7 @@ pub fn told(change: &Change, was: &ValidProject, now: &ValidProject) -> String {
         }
     });
     let mut said = Vec::new();
-    let mut say = |verb: &str, names: &[String]| {
+    let mut say = |verb: &str, names: &[Called]| {
         if !names.is_empty() {
             said.push(format!("{verb} {}", few(names)));
         }
