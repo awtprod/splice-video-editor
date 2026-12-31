@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -35,6 +35,62 @@ pub fn until(apps: &mut [&mut SpliceApp], what: &str, mut done: impl FnMut(&mut 
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// A window that is minimised, as the system runs it: it is not drawn, and does what goes on unseen only
+/// when it has asked to be called again.
+pub struct Minimised {
+    ctx: egui::Context,
+    due: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Minimised {
+    pub fn new() -> Minimised {
+        let (ctx, due) = (egui::Context::default(), Arc::new(Mutex::new(None)));
+        splice_app::theme::apply(&ctx);
+        let next: Arc<Mutex<Option<Instant>>> = due.clone();
+        ctx.set_request_repaint_callback(move |asked| {
+            let at = Instant::now() + asked.delay.min(SOON * 10);
+            let mut next = next.lock().unwrap();
+            *next = Some(next.map_or(at, |n| n.min(at)));
+        });
+        Minimised { ctx, due }
+    }
+
+    /// It is drawn once more, and then not.
+    pub fn hide(&mut self, app: &mut SpliceApp) {
+        let size = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(size), ..self.input(false) };
+            let mut out = self.ctx.run_ui(input, |ui| {
+                app.logic(&ui.ctx().clone());
+                app.frame(ui);
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    fn input(&mut self, minimised: bool) -> egui::RawInput {
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(minimised);
+        input
+    }
+
+    /// Calls it if it is time to.
+    pub fn turn(&mut self, app: &mut SpliceApp) {
+        if self.due.lock().unwrap().take_if(|at| *at <= Instant::now()).is_some() {
+            let input = self.input(true);
+            let _ = self.ctx.run_logic(&input, |ctx| app.logic(ctx));
+        }
+    }
+}
+
+/// A timeline that is no good, which is known only once much of it has been read.
+pub fn broken_timeline(dir: &Path) -> PathBuf {
+    let path = dir.join("cut.fcpxml");
+    let much = "<format id=\"r1\" name=\"a\"/>".repeat(400_000);
+    std::fs::write(&path, format!("<fcpxml><resources>{much}")).unwrap();
+    path
 }
 
 /// The whole project as `app` has it.

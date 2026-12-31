@@ -1,7 +1,7 @@
 //! The state that counts, and who works on it. It does nothing by itself: it takes what a member
 //! says and gives back what is to be said to whom ([`crate::session`] sees to that).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use splice_model::change::{Change, Does, Thing, Whole};
@@ -393,21 +393,20 @@ impl Hub {
         let mut ends = false;
         for (depth, nest) in nests.iter().enumerate() {
             let around = &nests[..depth];
+            let shows: HashSet<&str> = words::inside(&self.state, around)
+                .map(|p| words::showing(p, nest).into_iter().map(|c| &*c.id).collect())
+                .unwrap_or_default();
             change.each(&mut |at, thing, does| {
                 if !around.iter().map(String::as_str).eq(at.iter().copied()) {
                     return;
                 }
-                let shows = |id: &str| {
-                    let clip = words::inside(&self.state, around).and_then(|p| p.clips.find(id));
-                    clip.and_then(|c| c.media_id.as_ref()).is_some_and(|m| *m == **nest)
-                };
                 ends |= match thing {
                     Thing::Media(id) if id == nest => match &does {
                         Does::Changed(fields) => fields.contains(&"nestedProject"),
                         does => *does == Does::Gone,
                     },
                     Thing::Media(_) => false,
-                    Thing::Clip(id) => does == Does::Gone && shows(id),
+                    Thing::Clip(id) => does == Does::Gone && shows.contains(id),
                     Thing::Field(_) => false,
                 };
             });

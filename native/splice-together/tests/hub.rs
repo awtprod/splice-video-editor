@@ -8,10 +8,12 @@ use common::{delete, editor, film, nested, put, title, volume, with_sound};
 use splice_model::Time;
 use splice_model::change::Change;
 use splice_model::edit::project_ops;
+use splice_model::edit::replace::replace_clip;
 use splice_model::edit::session::Editor;
+use splice_model::edit::subclips::{Subclip, add_subclip};
 use splice_together::hub::{Hub, MEMBERS, Say, To};
 use splice_together::seat::ON_THEIR_WAY;
-use splice_together::words::{Ask, Claim, HOST, Place, Tell, Who};
+use splice_together::words::{Ask, Claim, HOST, Place, Tell, Who, showing};
 
 fn hub(clips: i64) -> Hub {
     let mut h = Hub::new(film(clips), "Host", "t", Some("/films/a.splice".into()), Instant::now());
@@ -151,6 +153,27 @@ fn what_an_agent_has_taken_on_other_agents_leave_alone_and_people_do_not() {
     // It ends with who has it, too.
     h.leave(b);
     assert!(matches!(change(&mut h, a, |e| volume(e, "c2", 0.1)), Tell::Taken { .. }));
+}
+
+/// The same with a clip of a part of it: a subclip of the nested sequence.
+#[test]
+fn a_part_of_what_is_taken_on_in_a_nest_is_not_taken_away_either() {
+    let mut h = hub(4);
+    let (a, b, ann) = (come(&mut h, "Claude", true), come(&mut h, "Codex", true), come(&mut h, "Ann", false));
+    assert!(matches!(change(&mut h, ann, |e| nested(e, "c1")), Tell::Taken { .. }));
+    let nest = h.state().media.iter().find(|m| m.nested_project.is_some()).expect("a nest").clone();
+    let around = showing(h.state(), &nest.id)[0].id.to_string();
+    let part = |e: &mut Editor| {
+        let range = (Time::ZERO, nest.duration);
+        let whole = Subclip { of: nest.id.clone(), range, name: None, bin: None, restricted: true };
+        let made = e.apply(|p, ctx, _| add_subclip(p, "part".into(), &whole, ctx)).unwrap_or(false);
+        made && e.apply(|p, ctx, _| replace_clip(p, &around, &"part".into(), ctx, &mut false)).unwrap_or(false)
+    };
+    assert!(matches!(change(&mut h, ann, part), Tell::Taken { .. }));
+    let clip = nest.nested_project.as_ref().unwrap().clips.iter().next().expect("a clip").id.to_string();
+    claim_in(&mut h, a, &[&nest.id], &[&clip], None).expect("free");
+    let said = change(&mut h, b, |e| delete(e, &around, false));
+    assert!(what_of(&said).contains("Claude"), "{}", what_of(&said));
 }
 
 #[test]

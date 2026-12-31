@@ -8,6 +8,7 @@
 //! save by anybody else is done there.
 
 pub mod find;
+mod hidden;
 pub mod marks;
 pub mod nests;
 pub mod news;

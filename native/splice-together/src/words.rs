@@ -1,6 +1,6 @@
 //! What a hub and its members say to each other, and what a change did in plain words.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use splice_model::change::{Change, Does, Thing, Whole};
@@ -243,6 +243,23 @@ pub fn inside<'a>(p: &'a Project, nests: &[impl AsRef<str>]) -> Option<&'a Proje
         let item = p.media.iter().find(|m| m.id == *id.as_ref())?;
         item.nested_project.as_deref()
     })
+}
+
+/// The clips of `p` that show the sequence nested in its item `nest`: clips of it, of subclips of it, and
+/// of multicam clips with it as an angle.
+pub fn showing<'a>(p: &'a Project, nest: &str) -> Vec<&'a Clip> {
+    let mut made_of: HashMap<&str, Vec<&str>> = HashMap::new();
+    for m in &p.media {
+        let angles = m.multicam.iter().flat_map(|mc| &mc.angles).map(|a| &a.media_id);
+        m.parent_media_id.iter().chain(angles).for_each(|of| made_of.entry(of).or_default().push(&m.id));
+    }
+    let (mut items, mut next) = (HashSet::new(), vec![nest]);
+    while let Some(id) = next.pop() {
+        if items.insert(id) {
+            next.extend(made_of.get(id).into_iter().flatten());
+        }
+    }
+    p.clips.iter().map(|c| &**c).filter(|c| c.media_id.as_ref().is_some_and(|m| items.contains(&**m))).collect()
 }
 
 /// What a clip is called, and what it is linked with.

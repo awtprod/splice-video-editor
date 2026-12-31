@@ -14,7 +14,7 @@ use splice_together::line::Invitation;
 use splice_together::seat::{Lost, Moved};
 use splice_together::words::{Ask, Claim, HOST};
 
-use super::{find, who};
+use super::{find, news, who};
 use crate::agent::eyes::Seen;
 use crate::agent::schema::{list, object, seconds, text, whole};
 use crate::agent::tools::{Did, Kind, Tool, secs};
@@ -163,15 +163,7 @@ const JOINS_AGAIN: &str = "Your next call tries to join again: read the project 
 fn look(app: &mut SpliceApp) -> Result<Did, String> {
     let at = app.together.at.as_deref().ok_or(NOT_IN)?;
     let p = app.doc.root_project()?;
-    let sequence = |nests: &[String]| {
-        let names: Option<Vec<String>> = (1..=nests.len())
-            .map(|n| {
-                let around = splice_together::words::inside(&p, &nests[..n - 1])?;
-                Some(around.media_by_id(&nests[n - 1])?.name.clone())
-            })
-            .collect();
-        names.filter(|n| !n.is_empty()).map_or("the main sequence".into(), |n| n.join(" › "))
-    };
+    let sequence = |nests: &[String]| news::sequence(&p, nests).unwrap_or_else(|| "the main sequence".into());
     let member = |m: &splice_together::words::Member| {
         let mut v = json!({
             "name": m.name,
@@ -413,6 +405,7 @@ impl SpliceApp {
     /// one that the call did not name.) What others did while it was at it, as when it listened to a clip
     /// for long, is only in its way where the two do not go together.
     pub(crate) fn unread_together(&mut self, job: &Job) -> Option<String> {
+        let here: Vec<String> = self.doc.nests.iter().map(|f| f.media.to_string()).collect();
         let a = self.together.agent.as_mut()?;
         let at = self.together.at.as_deref().filter(|_| !NOT_READ.contains(&job.tool.name))?;
         // (What does not write back goes nowhere yet.)
@@ -423,13 +416,13 @@ impl SpliceApp {
         }
         let change = Change::between(was, &now);
         let upto = knew.as_ref().filter(|(p, _)| change.on(p).is_ok()).map_or(u64::MAX, |(_, n)| *n);
-        let what = at.news.met_by(&change, was, &now, upto)?;
+        let what = at.news.met_by(&change, was, &now, &here, upto)?;
         let back = Change::between(&now, was);
         // (As if the others had not let it in: nothing of it stays, nor can it be done again.)
         self.take_in(Moved { change: back.clone(), lost: Some(Lost { why: what.0.clone(), back }) });
         self.begins_together();
         let more = " Nor is what you did in the nested sequence before that and that had not reached the others.";
-        Some(unread("something that it would change", what) + if knew.is_none() { more } else { "" })
+        Some(unread("something that it would change or take away", what) + if knew.is_none() { more } else { "" })
     }
 
     /// What an agent's call came to, once what it did has reached the project that all work in:

@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use common::pipe::Client;
 use common::room::{
-    agent, agent_by_wire, count, get_stuck, joined, joined_by_wire, lost, meanwhile, open_what_can_get_stuck, parts,
-    root, said, same, sharing, split, together, unheard, until,
+    Minimised, agent, agent_by_wire, broken_timeline, count, get_stuck, joined, joined_by_wire, lost, meanwhile,
+    open_what_can_get_stuck, parts, root, said, same, sharing, split, together, unheard, until,
 };
 use common::stand::{Form, Says, Stand, call, clips, talk_to, told, with_clips};
 use serde_json::{Value, json};
@@ -163,7 +163,7 @@ fn a_project_that_stays_after_all_goes_on_being_shared() {
     same(&mut [&mut host, &mut guest]);
 }
 
-/// The host's window may be minimised, or behind others, when it is clear that the project stays.
+/// The host's window may be minimised when it is clear that the project stays.
 #[test]
 fn others_go_on_when_the_project_stays_in_a_window_nobody_sees() {
     let dir = common::scratch("together-unseen");
@@ -172,17 +172,19 @@ fn others_go_on_when_the_project_stays_in_a_window_nobody_sees() {
     common::settle(&mut host);
     together(&mut host, Do::Share);
     let mut guest = joined(&dir, &mut host);
-    let goes_on = |host: &mut SpliceApp, guest: &mut SpliceApp, at: f64| {
+    let mut window = Minimised::new();
+    let mut goes_on = |host: &mut SpliceApp, guest: &mut SpliceApp, at: f64, still: bool| {
         assert!(host.doc.editor.edit_block.is_some());
+        window.hide(host);
+        assert!(!still || host.doc.editor.edit_block.is_some(), "it was over before the window was minimised");
         let before = count(guest);
         split(guest, at);
-        let (ctx, late) = (egui::Context::default(), Instant::now() + Duration::from_secs(20));
+        let late = Instant::now() + Duration::from_secs(20);
         // (It counts, as they know, and is there.)
         while count(guest) == before || clips(host, "V1").len() < clips(guest, "V1").len() {
             assert!(Instant::now() < late, "they are still held up at {at}: {:?}", host.doc.editor.edit_block);
-            // (All that runs there while it is not drawn.)
-            host.unseen_frame(&ctx, false);
-            guest.unseen_frame(&ctx, false);
+            window.turn(host);
+            guest.unseen_frame(&egui::Context::default(), false);
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(host.together.at.is_some() && host.doc.editor.edit_block.is_none());
@@ -191,15 +193,14 @@ fn others_go_on_when_the_project_stays_in_a_window_nobody_sees() {
     split(&mut host, 0.5);
     same(&mut [&mut host, &mut guest]);
     host.start_save(None, Some(Then::Open(dir.join("nowhere.splice")))).expect("begun");
-    goes_on(&mut host, &mut guest, 1.0);
+    goes_on(&mut host, &mut guest, 1.0, false);
     // A timeline that cannot be read.
-    let broken = dir.join("cut.fcpxml");
-    std::fs::write(&broken, "<fcpxml").unwrap();
+    let broken = broken_timeline(&dir);
     host.run(Command::Save).expect("saved");
     common::settle(&mut host);
     host.leave_for(Then::ImportTimeline(broken));
     host.run_pending();
-    goes_on(&mut host, &mut guest, 1.5);
+    goes_on(&mut host, &mut guest, 1.5, true);
 }
 
 /// The same where it is the assistant that opens the other project.
@@ -211,8 +212,7 @@ fn others_go_on_when_what_the_assistant_opens_cannot_be_read_and_nobody_sees_the
     common::settle(&mut host);
     together(&mut host, Do::Share);
     let mut guest = joined(&dir, &mut host);
-    let broken = dir.join("cut.fcpxml");
-    std::fs::write(&broken, "<fcpxml").unwrap();
+    let broken = broken_timeline(&dir);
     let opens = Says::Answer("", vec![("open_project", json!({ "path": broken }))]);
     let service = Stand::start(Form::Claude, vec![opens, Says::Answer("No.", vec![])]);
     talk_to(&mut host, &service, Form::Claude);
@@ -229,9 +229,15 @@ fn others_go_on_when_what_the_assistant_opens_cannot_be_read_and_nobody_sees_the
         host.take_assistant(None, false);
         std::thread::sleep(Duration::from_millis(1));
     }
+    let mut window = Minimised::new();
+    window.hide(&mut host);
+    assert!(host.doc.editor.edit_block.is_some(), "it was over before the window was minimised");
     let before = count(&guest);
     split(&mut guest, 1.0);
-    until(&mut [&mut host, &mut guest], "their going on", |a| count(a[1]) > before);
+    until(&mut [&mut guest], "their going on", |a| {
+        window.turn(&mut host);
+        count(a[0]) > before
+    });
     same(&mut [&mut host, &mut guest]);
     assert!(host.doc.editor.edit_block.is_none());
 }
@@ -635,6 +641,8 @@ fn an_agent_looks_again_before_it_changes_what_others_have_changed() {
         { "text": "First", "start": 0.0, "end": 1.0 }, { "text": "Second", "start": 2.0, "end": 3.0 }] }),
     );
     call(&mut host, "add_marker", json!({ "at": 1.0, "name": "Here" }));
+    // (Before the agent is there: else it would be news to it.)
+    until(&mut [&mut host], "the host's work", |a| count(a[0]) > 0);
     let v1 = clips(&host, "V1");
     let p = root(&host);
     let caption = |i: usize| p.captions.as_ref().unwrap()[i].id.clone().unwrap();

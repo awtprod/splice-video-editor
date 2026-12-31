@@ -578,7 +578,9 @@ impl SpliceApp {
             }
             // (An export waits for the noise of its clips to be measured.)
             self.denoise_housekeeping(ctx);
-            if self.agent.outside.busy() || self.writer.pending > 0 || self.queue.unfinished() > 0 {
+            let waited_for = self.agent.outside.busy() || self.writer.pending > 0 || self.queue.unfinished() > 0;
+            // (No worker wakes a window that is not drawn when it is done.)
+            if waited_for || self.holds_others() {
                 ctx.request_repaint_after(UNSEEN);
             }
         }
