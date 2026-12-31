@@ -4,12 +4,14 @@
 mod common;
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Instant;
 
-use common::{Dice, alike, anything, delete, editor, film, film_and_camera, opacity, put, title, volume};
+use common::{Dice, alike, anything, delete, editor, film, film_and_camera, nested, opacity, put, title, volume};
 use serde_json::json;
 use splice_model::edit::captions::{self, CaptionPatch};
 use splice_model::edit::session::Editor;
+use splice_model::schema::Project;
 use splice_model::{Time, ValidProject};
 use splice_together::hub::{Hub, Say, To};
 use splice_together::seat::Seat;
@@ -734,6 +736,61 @@ fn a_clip_that_is_not_there_any_more_is_told_by_its_name() {
         r.settle();
         r.all_alike();
         assert_eq!(r.people[1].told, ["Somebody else has just removed “Interview” (clip c2)."], "{away}");
+    }
+}
+
+/// Also in a nested sequence, and where a clip outside of it has the same id. Something in a clip that is
+/// taken away does not take the clip away.
+#[test]
+fn what_is_told_is_what_somebody_else_did() {
+    type Edit<'e> = &'e dyn Fn(&mut Project);
+    let edit = |e: &mut Editor, what: Edit| {
+        let mut next = e.project().to_project();
+        what(&mut next);
+        let next = ValidProject::check(next).unwrap();
+        e.apply(|_, _, _| Ok(Some(next))).unwrap()
+    };
+    fn of(p: &mut Project, id: &str) -> usize {
+        p.clips.iter().position(|c| c.id == *id).unwrap()
+    }
+    fn inner(p: &mut Project) -> &mut Project {
+        let nest = p.media.iter().position(|m| m.nested_project.is_some()).unwrap();
+        Arc::make_mut(&mut p.media[nest]).nested_project.as_mut().unwrap()
+    }
+    let colour = |p: &mut Project, v| {
+        let i = of(p, "c1");
+        p.clips.make_mut(i).color = serde_json::from_value(v).unwrap();
+    };
+    let mut made = editor(&film(6), "id-");
+    assert!(edit(&mut made, &|p| colour(p, json!({"brightness": 100.0}))));
+    assert!(nested(&mut made, "c2"));
+    // (The nested clip is another one of the film's, by name and id.)
+    assert!(edit(&mut made, &|p| {
+        let inner = inner(p);
+        let mut c = (**inner.clips.iter().next().unwrap()).clone();
+        (c.id, c.title) = ("c3".into(), Some("Night".into()));
+        inner.clips = [Arc::new(c)].into_iter().collect();
+    }));
+    let cases: [(Edit, Edit, &str); 2] = [
+        (
+            &|p| colour(p, json!({"brightness": 120.0})),
+            &|p| colour(p, json!(null)),
+            "Somebody else changed “Interview” (clip c1) at the same moment.",
+        ),
+        (
+            &|p| inner(p).clips.make_mut(0).volume = Some(0.4),
+            &|p| inner(p).clips = Default::default(),
+            "Somebody else has just removed “Night” (clip c3).",
+        ),
+    ];
+    for (mine, theirs, told) in cases {
+        let mut r = Room::new(made.project(), 1);
+        r.does(1, |e| edit(e, mine));
+        assert!(edit(&mut r.people[0].editor, theirs));
+        r.sends(0);
+        r.settle();
+        r.all_alike();
+        assert_eq!(r.people[1].told, [told]);
     }
 }
 

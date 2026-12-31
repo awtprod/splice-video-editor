@@ -75,9 +75,22 @@ pub struct Lost {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Astray;
 
+/// The sequence of `p` that a clash is in: `p`, or one nested in it.
+fn sequence<'p>(clash: &Clash, p: &'p Project) -> Option<&'p Project> {
+    let (mut p, mut at) = (p, &clash.at[..]);
+    while let [list, id, field, within @ ..] = at
+        && list == "media"
+        && field == "nestedProject"
+    {
+        (p, at) = (p.media_by_id(id)?.nested_project.as_deref()?, within);
+    }
+    Some(p)
+}
+
 /// In plain words what stands in a change's way. A clip's name is that in the first of `all` that has it.
 pub fn in_the_way(clash: &Clash, all: &[&Project]) -> String {
-    let name = clash.clip().and_then(|id| all.iter().find_map(|p| Some((p, p.clip(id)?)))).and_then(|(p, c)| {
+    let there = |id| all.iter().find_map(|p| sequence(clash, p).and_then(|p| Some((p, p.clip(id)?))));
+    let name = clash.clip().and_then(there).and_then(|(p, c)| {
         let title = c.title.clone().filter(|t| !t.trim().is_empty());
         title.or_else(|| p.media_of(c).map(|m| m.name.clone()))
     });
@@ -90,14 +103,16 @@ pub fn in_the_way(clash: &Clash, all: &[&Project]) -> String {
         (_, Some(id)) => format!("media item {id}"),
         _ => "the same thing".into(),
     };
+    // (Something in a clip that is gone, or new, is a change of the clip.)
+    let part = clash.clip().or(clash.media()).and(clash.field()).is_some();
     match clash.why {
-        Why::Changed => format!("Somebody else changed {what} at the same moment."),
-        Why::Gone => format!("Somebody else has just removed {what}."),
-        Why::There => format!("Somebody else has just made {what}."),
         Why::Impossible => {
             let e = clash.error.as_ref().map(|e| format!(" ({})", e.message)).unwrap_or_default();
             format!("It does not go together with what somebody else has just done{e}.")
         }
+        Why::Gone if !part => format!("Somebody else has just removed {what}."),
+        Why::There if !part => format!("Somebody else has just made {what}."),
+        _ => format!("Somebody else changed {what} at the same moment."),
     }
 }
 

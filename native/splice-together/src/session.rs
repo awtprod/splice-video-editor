@@ -236,8 +236,8 @@ impl Drop for Door {
 
 impl Door {
     fn open(port: u16, others: bool, key: &Arc<Key>, tx: &Sender<Event>) -> std::io::Result<Door> {
-        // (Windows gives a port to two when one of them listens on all addresses, and one only on this
-        // computer's own: who comes from here is then sent to the second, whoever they want.)
+        // (Windows and macOS give a port to two when one of them listens on all addresses, and one only on
+        // this computer's own: who comes from here is then sent to the second, whoever they want.)
         let here = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         if port != 0 && TcpStream::connect_timeout(&here, Duration::from_millis(100)).is_ok() {
             return Err(std::io::ErrorKind::AddrInUse.into());
@@ -250,10 +250,17 @@ impl Door {
         let (shut, greeted) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
         let (closed, key, tx) = (shut.clone(), key.clone(), tx.clone());
         let thread = std::thread::Builder::new().name("splice-together".into()).spawn(move || {
-            while !closed.load(Ordering::Acquire) {
-                // (On Windows a line is like the door that it came in by.)
+            // (Who came before it was shut is heard. No more than that: they could come without end.)
+            let mut last = GREETED;
+            while last > 0 {
+                let shut = closed.load(Ordering::Acquire);
+                last -= usize::from(shut);
+                // (On Windows and macOS a line is like the door that it came in by.)
                 let come = door.accept().and_then(|(s, _)| s.set_nonblocking(false).map(|()| s));
                 let Ok(s) = come else {
+                    if shut {
+                        return;
+                    }
                     std::thread::park_timeout(Duration::from_millis(50));
                     continue;
                 };
@@ -412,6 +419,8 @@ pub fn join(
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
+
     use super::*;
 
     fn door(port: u16, others: bool) -> std::io::Result<Door> {
@@ -426,6 +435,22 @@ mod tests {
             let theirs = TcpListener::bind((on, 0)).expect("a port");
             let port = theirs.local_addr().expect("an address").port();
             assert!(door(port, others).is_err(), "{others}");
+        }
+    }
+
+    /// Who had come before the door was shut is still greeted, and not cut off.
+    #[test]
+    fn who_was_at_the_door_when_it_was_shut_is_heard() {
+        for _ in 0..10 {
+            let door = door(0, false).expect("opened");
+            let here = (Ipv4Addr::LOCALHOST, door.port);
+            let mut lines = [(); 3].map(|()| TcpStream::connect(here).expect("reached"));
+            drop(door);
+            for line in &mut lines {
+                line.set_read_timeout(Some(Duration::from_millis(5))).expect("set");
+                let heard = std::io::Read::read(line, &mut [0]).map_err(|e| e.kind());
+                assert!(matches!(heard, Err(ErrorKind::WouldBlock | ErrorKind::TimedOut)), "{heard:?}");
+            }
         }
     }
 
