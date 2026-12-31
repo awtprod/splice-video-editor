@@ -239,68 +239,7 @@ pub fn curve_function(points: Option<&Vec<[f64; 2]>>) -> Option<impl Fn(f64) -> 
     if identity_curve(points) {
         return None;
     }
-    smooth(points?)
-}
-
-/// The curve itself, whatever it does (`None`: fewer than two points).
-fn smooth(p: &[[f64; 2]]) -> Option<impl Fn(f64) -> f64 + use<>> {
-    if p.len() < 2 {
-        return None;
-    }
-    // (Points that all but lie over each other are one: a slope between them has no end.)
-    let mut points: Vec<[f64; 2]> = Vec::with_capacity(p.len());
-    for q in p {
-        if points.last().is_none_or(|l| q[0] - l[0] > 1e-9) {
-            points.push(*q);
-        }
-    }
-    let (x, y): (Vec<f64>, Vec<f64>) = points.iter().map(|q| (q[0], q[1])).unzip();
-    let n = x.len();
-    let delta: Vec<f64> = (0..n - 1).map(|i| (y[i + 1] - y[i]) / (x[i + 1] - x[i])).collect();
-    let mut slope = vec![0.0; n];
-    if let (Some(first), Some(last)) = (delta.first(), delta.last()) {
-        slope[0] = *first;
-        slope[n - 1] = *last;
-    }
-    for i in 1..n.saturating_sub(1) {
-        slope[i] = if delta[i - 1] * delta[i] <= 0.0 { 0.0 } else { (delta[i - 1] + delta[i]) / 2.0 };
-    }
-    for i in 0..n - 1 {
-        let a = slope[i] / delta[i];
-        let b = slope[i + 1] / delta[i];
-        let h = a * a + b * b;
-        // (Level, or as good as: the slopes over it are more than a number holds.)
-        if !h.is_finite() {
-            slope[i] = 0.0;
-            slope[i + 1] = 0.0;
-            continue;
-        }
-        if h > 9.0 {
-            let t = 3.0 / h.sqrt();
-            slope[i] = t * a * delta[i];
-            slope[i + 1] = t * b * delta[i];
-        }
-    }
-    Some(move |value: f64| {
-        if value <= x[0] {
-            return y[0];
-        }
-        if value >= x[n - 1] {
-            return y[n - 1];
-        }
-        let mut i = 0;
-        while value > x[i + 1] {
-            i += 1;
-        }
-        let h = x[i + 1] - x[i];
-        let t = (value - x[i]) / h;
-        let t2 = t * t;
-        let t3 = t2 * t;
-        (2.0 * t3 - 3.0 * t2 + 1.0) * y[i]
-            + (t3 - 2.0 * t2 + t) * h * slope[i]
-            + (-2.0 * t3 + 3.0 * t2) * y[i + 1]
-            + (t3 - t2) * h * slope[i + 1]
-    })
+    splice_model::grade::smooth(points?)
 }
 
 /// Exposure and white balance gains (`color_grade.gains`).
@@ -383,7 +322,7 @@ pub fn grade_curve(c: &splice_model::grade::Curve, points: &[[f64; 2]]) -> Optio
             let v = one[1];
             Some(Box::new(move |_| v))
         }
-        _ => smooth(points).map(|f| Box::new(f) as Box<dyn Fn(f64) -> f64>),
+        _ => splice_model::grade::smooth(points).map(|f| Box::new(f) as Box<dyn Fn(f64) -> f64>),
     }
 }
 

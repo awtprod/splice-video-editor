@@ -140,15 +140,26 @@ What comes in:
 
 | Imported exactly | Imported approximately (listed per clip) | Listed, not imported |
 |---|---|---|
-| Frame rate, resolution, start timecode | Position Y | Colour page grades, Fusion, Fairlight effects and mixer |
+| Frame rate, resolution, start timecode | Position Y | Fusion compositions on clips; what of a grade or the mixer Splice has no control for (see below) |
 | Tracks with names; clips with track, start, duration, source in, name, media | Zoom (even zoom only) | Generators (as placeholders); compound, multicam and nested timelines (as placeholders; also openable as timelines) |
 | Linked picture and sound | Opacity | Clip markers, media pool markers, subtitle tracks |
 | Disabled clips, disabled/hidden video tracks, muted audio tracks, locked tracks | Speed and reverse (a speed curve comes in at its average speed) | Rotation, anchor, pitch, yaw, flips, crop; pan and other clip audio settings |
 | Clip volume (clamped above +6.02 dB) | Timeline markers (confirmed for Resolve 19 only) | Transitions other than cross dissolves, fade-ins and audio crossfades; ResolveFX/OpenFX; composite modes |
 | Position X | Drop-frame | Media pool files that no timeline uses |
-| Cross dissolves, video fade-in, audio crossfades (0 dB / +3 dB) | | Anything that failed to decode, with the reason |
+| Cross dissolves, video fade-in, audio crossfades (0 dB / +3 dB) | Color page grades, the Fairlight mixer and Fusion titles (see below; the native editor only) | Anything that failed to decode, with the reason |
 
-**File → Resolve compatibility details…** shows what an import left out, clip by clip.
+### Color page, Fairlight and Fusion
+
+The native editor opens these as its own settings, which you can change. The Resolve project keeps the originals, and a save back to a Resolve library never writes over them. The reference application lists them as not imported.
+
+- **Color page grades.** The nodes of the version in use, in their order: the first one that does something becomes the clip's color settings, those after it its secondary corrections. The primary wheels (lift, gamma, gain, offset), the luma mix, the custom curves and saturation follow Resolve's formulas. Contrast and pivot, temperature, tint, highlights, shadows, color boost, the gamma of a single channel and a curve with more bends than Splice's 16 points hold are close to Resolve, not exact. A setting past Splice's range opens at the end of it, and is listed. A LUT at the end of a grade is loaded from Resolve's LUT folder on this computer; without it, the report names the file.
+- **Left out of a grade, and listed with the number of the node:** a node that corrects a part of the picture (a key, window or magic mask: applied to the whole picture it would be wrong), one that is switched off, HDR and log wheels, the RGB mixer, a hue rotation, the hue against hue or luma curves, noise reduction, ResolveFX and OpenFX, a LUT with corrections after it, and nodes that branch or join (parallel and layer mixers, outside nodes). A grade with keyframes opens with its first values. The grade of a whole timeline is not imported.
+- **Fairlight mixer.** For each track the fader, pan, solo and mute, the EQ, and the compressor, expander or gate, and limiter; for the main bus, its EQ and dynamics on Splice's master. A bus's fader is added to the tracks that go to it. The dynamics are close to Resolve's, not exact. Plug-ins are listed by name. Splice cannot see whether the mixer has automation, and says so.
+- **Fusion titles.** A title made with Text+ opens as a Splice title with its text, font, size, place and color; its animation and other tools are not shown. Titles made without Text+ stay placeholders.
+- **Fusion compositions on clips** are listed with the names of their tools and their text. Splice shows the clip without them.
+- **Splice projects made from a Resolve project by an earlier version** stay as they are: open the Resolve project again to have its grades, mixer and titles.
+
+**File → Resolve compatibility details…** shows what an import left out, clip by clip. The native editor shows that list when it opens the project.
 
 ## Saving to a Resolve library
 
@@ -171,6 +182,7 @@ What is written:
 | New media of verified kinds: H.264 MP4 with PCM, 24-bit WAV, ProRes 422 HQ, RGBA PNG, MP3 44.1 kHz | Track lock / hide / mute, Position X, and a project converted from a `.drp` (**Allow changes not yet proven against Resolve**) | Speed changes, ramps, reverse, keyframes, Splice grades and LUTs, zoom, Y, rotation, opacity, clip fades, clip pan, effects |
 | Disabled picture clips; clip volume in dB | | Picture transitions and fades; sound crossfades outside the tested range |
 | Sound crossfades: Cross Fade 0 dB / +3 dB, centred, 2–16 frames, at 29.97 fps | | New tracks; markers; captions; resolution and frame-rate changes; In/Out marks; track gain, pan and solo; renames of clips and media |
+| For the pieces of a clip that is cut or copied in Splice: a copy of its grade and its Fusion composition | | Changes to grades, the mixer and Fusion titles made in Splice (Resolve keeps its own) |
 | Timeline and track renames; start timecode | | Deleting a clip that carries Resolve work (grade, Fusion, effects, markers): the clip is kept and reported |
 | Media paths through the path mapping | | Any field the writer does not know |
 
@@ -189,5 +201,6 @@ The report groups each kind into one line with a count and up to five places; **
 - FCP 7 XML positions for anamorphic media, and rotation sign, are untested in Premiere. The latest position/scale evidence had not been re-imported into Premiere when the interchange PR merged.
 - FCPXML from mixed-rate timelines has not been tried in Resolve. Resolve's OTIO import failed on an early file ("Operation canceled", then a crash); the `.otio` was changed afterwards and has not been rechecked in Resolve.
 - No format carries titles exactly; each receiving application makes its own generator or placeholder.
+- Resolve: grades have been compared with published measurements of Resolve's controls, not side by side with Resolve on the same picture. The copies of a grade and a Fusion composition that cut pieces get have not been opened in Resolve yet; the composition of a cut piece starts where the whole clip's does, so check the timing of one that moves.
 - Resolve: network libraries, Blackmagic Cloud and `.drp` export are not supported. Clip markers are not imported (their unit is not settled).
 - A path check on a hung network mount is abandoned when its time runs out, not interrupted.
