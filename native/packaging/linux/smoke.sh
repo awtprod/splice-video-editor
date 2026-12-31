@@ -12,6 +12,7 @@
 #
 # With the tarball, it then runs the portable package from a folder whose name has spaces,
 # &, quotes, $ and %, through the menu entry desktop-integration.sh writes.
+# (No `| grep -q`: it stops reading at the first match, and what still writes then fails, and the line with it.)
 set -euo pipefail
 deb=$(readlink -f "$1")
 out=$(mkdir -p "$2" && cd "$2" && pwd)
@@ -43,13 +44,13 @@ app_version=${app_version//\~/-}
 echo "installed $name $version"
 for p in splice-app splice splice-audio splice-aaf splice-interchange splice-nleprojects splice-player splice-braw; do
     [ -x "/usr/bin/$p" ] || fail "/usr/bin/$p missing"
-    if ldd "/usr/lib/$name/$p" | grep -q 'not found'; then
+    if ldd "/usr/lib/$name/$p" | grep 'not found' > /dev/null; then
         ldd "/usr/lib/$name/$p" | grep 'not found'
         fail "$p has unresolved libraries"
     fi
 done
 # The FFmpeg it loads is the private LGPL build, not a system one.
-ldd /usr/lib/$name/splice-app | grep -E 'avcodec' | tee /dev/stderr | grep -q "/usr/lib/$name/lib/libavcodec-splice" ||
+ldd /usr/lib/$name/splice-app | grep -E 'avcodec' | tee /dev/stderr | grep "/usr/lib/$name/lib/libavcodec-splice" > /dev/null ||
     fail "splice-app does not load the bundled FFmpeg"
 for f in licenses/SPLICE-LICENSE.txt licenses/NOTICE licenses/THIRD-PARTY-RUST.txt licenses/ffmpeg/COPYING.LGPLv2.1 \
     licenses/ffmpeg/REPLACING-FFMPEG.txt licenses/fonts/egui-OFL.txt licenses/fonts/egui-UFL.txt \
@@ -81,7 +82,7 @@ grep -q "^splice-app $app_version " "$out/version.txt" || fail "splice-app --ver
 
 # Its own Blackmagic RAW helper runs from the package, and asks for the library the user has to install.
 splice-braw --version
-splice raw decoders | grep -q 'Install Blackmagic RAW' || fail "splice raw decoders does not say what to install for Blackmagic RAW"
+splice raw decoders | grep 'Install Blackmagic RAW' > /dev/null || fail "splice raw decoders does not say what to install for Blackmagic RAW"
 if find "/usr/lib/$name" \( -iname '*standin*' -o -iname '*BlackmagicRawAPI*' \) | grep .; then
     fail "the package holds a library that must not be in it"
 fi
@@ -235,8 +236,8 @@ if [ -n "$tarball" ]; then
     mapfile -t argv < <(python3 "$here/desktop_exec.py" "$entry" "$project")
     [ "${argv[0]}" = "$top/splice-app" ] || fail "the menu entry runs '${argv[0]}'"
     [ "${argv[1]}" = "$project" ] || fail "the menu entry passes '${argv[1]}' for the file"
-    if ldd "$top/splice-app" | grep -q 'not found'; then fail "the portable splice-app has unresolved libraries"; fi
-    ldd "$top/splice-app" | grep -q "$top/lib/libavcodec-splice" || fail "the portable splice-app does not load its bundled FFmpeg"
+    if ldd "$top/splice-app" | grep 'not found' > /dev/null; then fail "the portable splice-app has unresolved libraries"; fi
+    ldd "$top/splice-app" | grep "$top/lib/libavcodec-splice" > /dev/null || fail "the portable splice-app does not load its bundled FFmpeg"
     xvfb-run -a -s '-screen 0 1280x800x24' timeout 120 "${argv[@]}" --no-recovery --config "$work/portable-config" \
         --size 1280x800 --screenshot "$out/portable.png" --screenshot-after 40 2> "$out/portable.log" || { cat "$out/portable.log"; fail "the portable editor"; }
     cat "$out/portable.log"
