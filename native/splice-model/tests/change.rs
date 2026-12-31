@@ -490,11 +490,12 @@ fn ids_stay_short() {
     assert!(anna.project().clip("x--8").is_some());
 }
 
-/// Takes in what the hub has made of it, `next`, with which something done here is lost.
-fn lose(e: &mut Editor, next: &ValidProject) {
+/// Takes in what the hub has made of it, `next`, with which something done here is lost: this would be
+/// as `without` if that had not been done.
+fn lose(e: &mut Editor, without: &ValidProject, next: &ValidProject) {
     let was = e.project().clone();
     e.absorb(&Change::between(&was, next)).unwrap();
-    e.forget_lost(&was);
+    e.forget_lost(&Change::between(&was, without));
 }
 
 /// A step that was not kept is none to undo, also when others change the same thing later on. Those
@@ -513,7 +514,7 @@ fn a_step_that_was_not_kept_is_forgotten() {
         let without = anna.project().clone();
         opacity(&mut anna, "c", 50.0);
         let next = Change::between(&without, &before).on(anna.project()).unwrap();
-        lose(&mut anna, &next);
+        lose(&mut anna, &next, &next);
         assert_eq!(anna.undo_depth(), 2);
         let mut ben = session(anna.project(), "y");
         change(&mut ben, "a", volume(0.75));
@@ -540,9 +541,10 @@ fn a_step_that_somebody_forestalled_is_forgotten() {
         let (mut anna, mut ben) = (session(&p, "x"), session(&p, "y"));
         change(&mut anna, "b", volume(0.25));
         ben.absorb(&Change::between(&p, anna.project())).unwrap();
+        let before = anna.project().clone();
         mine(&mut anna);
         change(&mut ben, "a", volume(0.75));
-        lose(&mut anna, ben.project());
+        lose(&mut anna, &before, ben.project());
         assert_eq!((anna.undo_depth(), anna.project()), (1, ben.project()));
         later(&mut ben);
         anna.absorb(&Change::between(anna.project(), ben.project())).unwrap();
@@ -556,15 +558,61 @@ fn a_step_that_somebody_forestalled_is_forgotten() {
     change(&mut anna, "a", volume(0.5));
     change(&mut anna, "a", volume(0.25));
     change(&mut ben, "a", volume(0.75));
-    lose(&mut anna, ben.project());
+    lose(&mut anna, &p, ben.project());
     assert_eq!(anna.undo_depth(), 0);
+    // Also where they came as one, after the line was lost; and one adds what the other changes.
+    let (mut anna, mut ben) = (session(&p, "x"), session(&p, "y"));
+    delete(&mut ben, "over", false);
+    let was = ben.project().clone();
+    anna.absorb(&Change::between(&p, &was)).unwrap();
+    assert!(
+        anna.apply(|p, ctx, ids| ops::add_to_timeline(p, "m", ops::Ctx { time: Time::from_secs(60), ..ctx }, ids))
+            .unwrap()
+    );
+    let new = anna.project().clips.iter().find(|c| p.clip(&c.id).is_none()).unwrap().id.to_string();
+    (0..3).for_each(|i| change(&mut anna, &new, volume(0.25 * f64::from(i))));
+    delete(&mut anna, "c", false);
+    lose(&mut anna, &was, &was);
+    assert_eq!((anna.undo_depth(), anna.project()), (0, &was));
+    // Or something is changed and then taken away: a clip, clips after one that is away already, an item,
+    // and a marker.
+    let mut anna = session(&p, "x");
+    change(&mut anna, "b", volume(0.5));
+    delete(&mut anna, "b", false);
+    lose(&mut anna, &p, &p);
+    assert_eq!((anna.undo_depth(), Change::between(anna.project(), &p)), (0, Change::default()));
+    let mut q = p.to_project();
+    let mut item = (*q.media[0]).clone();
+    (item.id, item.name) = ("spare".into(), "Spare".into());
+    q.media.push(std::sync::Arc::new(item));
+    q.extra.insert("shots".into(), json!([{"id": "k", "name": "One"}]));
+    let q = ValidProject::check(q).unwrap();
+    let mut anna = session(&q, "x");
+    delete(&mut anna, "a", false);
+    change(&mut anna, "b", volume(0.5));
+    delete(&mut anna, "b", false);
+    change(&mut anna, "over", volume(0.5));
+    delete(&mut anna, "over", false);
+    let mut raw = |f: &dyn Fn(&mut Project)| {
+        let mut next = anna.project().to_project();
+        f(&mut next);
+        let next = ValidProject::check(next).unwrap();
+        assert!(anna.apply(|_, _, _| Ok(Some(next))).unwrap());
+    };
+    raw(&|p| std::sync::Arc::make_mut(&mut p.media[1]).name = "Another".into());
+    raw(&|p| drop(p.media.remove(1)));
+    raw(&|p| drop(p.extra.insert("shots".into(), json!([{"id": "k", "name": "Two"}]))));
+    raw(&|p| drop(p.extra.insert("shots".into(), json!([]))));
+    assert_eq!(anna.undo_depth(), 9);
+    lose(&mut anna, &q, &q);
+    assert_eq!((anna.undo_depth(), Change::between(anna.project(), &q)), (0, Change::default()));
     // Or both hold, and one after them does not.
     let mut anna = session(&p, "x");
     change(&mut anna, "a", volume(0.5));
     change(&mut anna, "a", volume(0.25));
     let before = anna.project().clone();
     change(&mut anna, "c", volume(0.1));
-    lose(&mut anna, &before);
+    lose(&mut anna, &before, &before);
     assert_eq!(anna.undo_depth(), 2);
     assert!(anna.try_undo().unwrap() && anna.try_undo().unwrap());
     assert_eq!(anna.project().clip("a"), p.clip("a"));
@@ -573,12 +621,12 @@ fn a_step_that_somebody_forestalled_is_forgotten() {
     change(&mut anna, "a", volume(0.5));
     let first = anna.project().clone();
     change(&mut anna, "a", volume(0.25));
-    lose(&mut anna, &first);
+    lose(&mut anna, &first, &first);
     assert_eq!(anna.undo_depth(), 1);
     ben.absorb(&Change::between(&p, &first)).unwrap();
     assert!(anna.try_undo().unwrap());
     change(&mut ben, "a", volume(0.75));
-    lose(&mut anna, ben.project());
+    lose(&mut anna, &first, ben.project());
     assert_eq!((anna.undo_depth(), anna.redo_depth()), (0, 0), "it was not undone, and cannot be done again");
 }
 
@@ -592,9 +640,129 @@ fn a_step_that_others_took_back_is_not_forgotten_with_another() {
     anna.absorb(&Change::between(&done, &p)).unwrap();
     let before = anna.project().clone();
     change(&mut anna, "c", volume(0.1));
-    lose(&mut anna, &before);
+    lose(&mut anna, &before, &before);
     anna.absorb(&Change::between(&p, &done)).unwrap();
     assert_eq!((anna.undo_depth(), anna.project()), (1, &done));
     assert!(anna.try_undo().unwrap());
     assert!(Change::between(anna.project(), &p).is_empty());
+}
+
+/// What is done after something was lost is a step of its own, also when it would be one with that.
+#[test]
+fn what_comes_after_a_loss_is_another_step() {
+    let p = base();
+    let begun: [fn(&mut Editor); 2] = [|e| e.join(true), |e| e.typing(Some("volume".into()))];
+    for begin in begun {
+        let mut anna = session(&p, "x");
+        change(&mut anna, "a", volume(0.5));
+        let before = anna.project().clone();
+        begin(&mut anna);
+        change(&mut anna, "b", volume(0.5));
+        lose(&mut anna, &before, &before);
+        assert_eq!(anna.undo_depth(), 1);
+        change(&mut anna, "b", volume(0.75));
+        assert_eq!(anna.undo_depth(), 2);
+        assert!(anna.try_undo().unwrap());
+        assert_eq!(anna.project(), &before);
+
+        // Also when it is an earlier one that was lost.
+        let mut anna = session(&p, "x");
+        change(&mut anna, "a", volume(0.5));
+        begin(&mut anna);
+        change(&mut anna, "b", volume(0.5));
+        let mut without = anna.project().to_project();
+        without.clips.set(0, p.clips[0].clone());
+        let without = ValidProject::check(without).unwrap();
+        lose(&mut anna, &without, &without);
+        assert_eq!(anna.undo_depth(), 1);
+        change(&mut anna, "c", volume(0.5));
+        assert_eq!(anna.undo_depth(), 2);
+        assert!(anna.try_undo().unwrap());
+        assert_eq!(anna.project(), &without);
+    }
+}
+
+/// Of a step that held in part, that part is what is undone, and nothing that others have done since
+/// where the rest of it would have been.
+#[test]
+fn of_a_step_that_held_in_part_the_rest_is_forgotten() {
+    let p = base();
+    let theirs = |anna: &mut Editor, ben: &mut Editor| {
+        let was = ben.project().clone();
+        delete(ben, "a", false);
+        anna.absorb(&Change::between(&was, ben.project())).unwrap();
+    };
+    // Two edits that are one step here: the first was taken, and with the second somebody was before her.
+    let (mut anna, mut ben) = (session(&p, "x"), session(&p, "y"));
+    anna.join(true);
+    change(&mut anna, "b", volume(0.5));
+    let taken = anna.project().clone();
+    ben.absorb(&Change::between(&p, &taken)).unwrap();
+    delete(&mut anna, "a", false);
+    anna.join(false);
+    change(&mut ben, "a", volume(0.75));
+    lose(&mut anna, &taken, ben.project());
+    assert_eq!((anna.undo_depth(), anna.project()), (1, ben.project()));
+    theirs(&mut anna, &mut ben);
+    assert!(anna.try_undo().unwrap());
+    assert_eq!(names(anna.project()), ["b", "c", "over"]);
+    assert_eq!(anna.project().clip("b"), p.clip("b"));
+    assert!(!anna.try_undo().unwrap());
+
+    // One edit of which only a part went on what others had done while the line was lost.
+    let (mut anna, mut ben) = (session(&p, "x"), session(&p, "y"));
+    assert!(anna.apply(|p, ctx, ids| ops::delete_clips(p, &[id("a"), id("b")], false, ctx, ids)).unwrap());
+    change(&mut ben, "a", volume(0.75));
+    let (next, clashes) = Change::between(&p, anna.project()).as_far_as_free(ben.project());
+    assert_eq!((names(&next), clashes.len()), (vec!["a", "c", "over"], 1));
+    let held = Change::between(ben.project(), &next).on(&p).unwrap();
+    lose(&mut anna, &held, &next);
+    ben.absorb(&Change::between(ben.project(), &next)).unwrap();
+    theirs(&mut anna, &mut ben);
+    assert!(anna.try_undo().unwrap());
+    assert!(anna.project().clip("a").is_none() && anna.project().clip("b").is_some());
+    assert!(!anna.try_undo().unwrap());
+
+    // An undo that somebody was before: what was done before that to other things can still be undone.
+    let (mut anna, mut ben) = (session(&p, "x"), session(&p, "y"));
+    change(&mut anna, "a", volume(0.5));
+    opacity(&mut anna, "b", 50.0);
+    anna.join(true);
+    change(&mut anna, "a", volume(0.25));
+    change(&mut anna, "c", volume(0.25));
+    anna.join(false);
+    let done = anna.project().clone();
+    ben.absorb(&Change::between(&p, &done)).unwrap();
+    assert!(anna.try_undo().unwrap());
+    change(&mut ben, "c", volume(0.75));
+    lose(&mut anna, &done, ben.project());
+    assert_eq!((anna.undo_depth(), anna.redo_depth()), (1, 0));
+    assert!(anna.try_undo().unwrap());
+    assert_eq!(anna.project().clip("b"), p.clip("b"));
+    assert_eq!((anna.project().clip("a"), anna.project().clip("c")), (done.clip("a"), ben.project().clip("c")));
+}
+
+/// The last ids there are, which somebody has taken: there are others after them, also once the project
+/// is opened again.
+#[test]
+fn ids_do_not_come_to_an_end() {
+    let p = base();
+    for (hyphens, number) in [(0, u64::MAX), (63, u64::MAX), (64, u64::MAX - 1), (64, u64::MAX), (65, 5)] {
+        let mut theirs = p.to_project();
+        let mut c = (**p.clip("over").unwrap()).clone();
+        (c.id, c.start) = (id(&format!("x{}{number}", "-".repeat(hyphens))), Time::from_secs(500));
+        theirs.clips.push(std::sync::Arc::new(c));
+        let theirs = ValidProject::check(theirs).unwrap();
+        let (mut anna, mut again) = (session(&p, "x"), theirs.clone());
+        anna.absorb(&Change::between(&p, &theirs)).unwrap();
+        for at in 10..13 {
+            let mut opened = session(&again, "x");
+            opened.ids.reserve_project(&again);
+            for e in [&mut anna, &mut opened] {
+                e.time = Time::from_secs(at * 100);
+                assert!(e.apply(|p, ctx, ids| ops::add_to_timeline(p, "m", ctx, ids)).unwrap(), "{hyphens} {number}");
+            }
+            again = anna.project().clone();
+        }
+    }
 }

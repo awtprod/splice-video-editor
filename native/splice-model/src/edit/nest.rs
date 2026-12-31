@@ -4,12 +4,13 @@
 //! when there is sound) takes their place on the timeline. Stepping into a nest edits that
 //! sequence; stepping out writes it back into its media item.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
 use super::Ids;
+use super::checks::FastBuild;
 use super::commit;
 use super::ops::{Ctx, Outcome, ensure_unblocked};
 use super::project_ops::MAX_TRACK_COUNT;
@@ -408,24 +409,30 @@ pub fn with_nest(parent: &Project, media: &MediaId, child: &Project) -> Project 
     if let Some(before) = parent.media[i].nested_project.as_deref() {
         super::project_ops::carry_relinks(&mut next, before, child);
     }
-    put_in(Arc::make_mut(&mut next.media[i]), child, &parent.clips, rate);
+    let used = uses(&parent.clips, &[media.as_str()].into_iter().collect()).get(media.as_str()).copied();
+    put_in(Arc::make_mut(&mut next.media[i]), child, used, rate);
     next
 }
 
+/// How much of each item `of` the clips use: up to where in it.
+pub(crate) fn uses<'a>(clips: &'a Clips, of: &HashSet<&str, FastBuild>) -> HashMap<&'a str, Time, FastBuild> {
+    let mut out: HashMap<&str, Time, FastBuild> = HashMap::default();
+    for c in clips.iter() {
+        let Some(id) = c.media_id.as_deref().filter(|id| of.contains(id)) else { continue };
+        let end = c.source_in + super::scale(c.duration, c.speed());
+        out.entry(id).and_modify(|t| *t = end.max(*t)).or_insert(end);
+    }
+    out
+}
+
 /// Makes `child` the sequence nested in `item`, with what the item says of it: its length the nest's
-/// (a frame at least) or what `clips`, those around it, use; its sound as the nest has it.
-pub(crate) fn put_in(item: &mut Media, child: &Project, clips: &Clips, rate: FrameRate) {
+/// (a frame at least) or what the clips around it use ([`uses`]); its sound as the nest has it.
+pub(crate) fn put_in(item: &mut Media, child: &Project, used: Option<Time>, rate: FrameRate) {
     let mut child = child.clone();
     let length = child.timeline_end().max(rate.frames(1));
     child.duration = Some(length);
-    let used = clips
-        .iter()
-        .filter(|c| c.media_id.as_ref() == Some(&item.id))
-        .map(|c| c.source_in + super::scale(c.duration, c.speed()))
-        .max()
-        .unwrap_or(Time::ZERO);
     let has_audio = sequence_has_audio(&child);
-    item.duration = length.max(used);
+    item.duration = length.max(used.unwrap_or(Time::ZERO));
     // New sequence settings inside the nest are its item's too.
     if let Some(old) = &item.nested_project {
         if old.frame_rate != child.frame_rate {

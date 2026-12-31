@@ -7,12 +7,12 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use splice_model::change::{Change, Whole, Why};
-use splice_model::edit::ops::{self, ClipPatch};
+use splice_model::edit::ops::{self, ClipPatch, Move};
 use splice_model::edit::project_ops::{self, ClipLook};
 use splice_model::edit::session::Editor;
 use splice_model::edit::{Ids, nest};
 use splice_model::migrate::{ImportOptions, import_reference, open_native, save_native};
-use splice_model::schema::{Lut, Project, SCHEMA_VERSION, TrackRef};
+use splice_model::schema::{Clip, Lut, Media, Project, SCHEMA_VERSION, TrackRef};
 use splice_model::{ClipId, MediaId, Time, ValidProject};
 
 /// Three clips of ten seconds one after another on V1, one alone on V2, and a camera's film that has
@@ -43,6 +43,10 @@ fn between(was: &ValidProject, now: &ValidProject) -> Change {
 
 fn read(v: Value) -> Change {
     serde_json::from_value(v).expect("a change")
+}
+
+fn written_change(c: &Change) -> Value {
+    serde_json::to_value(c).unwrap()
 }
 
 fn written(p: &Project) -> Value {
@@ -133,7 +137,10 @@ fn a_field_that_is_null_is_not_there() {
             let got = sent(&c).on(&was).unwrap_or_else(|e| panic!("{a:?} to {b:?}: {e}"));
             assert!(Change::between(&got, &now).is_empty(), "{a:?} to {b:?}");
         }
-        assert!(Change::between(&with(None, in_clip), &with(Some(Value::Null), in_clip)).is_empty());
+        let nothing = [(None, Some(Value::Null)), (Some(json!([{"k": 1}])), Some(json!([{"k": 1, "n": null}])))];
+        for (a, b) in nothing {
+            assert!(Change::between(&with(a, in_clip), &with(b.clone(), in_clip)).is_empty(), "{b:?}");
+        }
     }
 }
 
@@ -295,6 +302,25 @@ fn two_people_change_the_length_of_a_nest() {
     for (first, second) in [(&short, &more), (&more, &short)] {
         let both = between(&long, second).on(first).expect("nothing is in the way");
         assert_eq!(says(&both), Time::from_secs(60));
+    }
+    // Or it is as long as what one of the clips of it uses, which is no news either.
+    let used = |p: &ValidProject| {
+        let mut q = p.to_project();
+        let clip = (**p.clips.iter().find(|c| c.media_id.as_ref() == Some(&m)).unwrap()).clone();
+        for (name, start, seconds) in [("most", 200, 90), ("less", 400, 20)] {
+            let (id, start, duration) = (name.into(), Time::from_secs(start), Time::from_secs(seconds));
+            q.clips.push(Arc::new(Clip { id, start, duration, ..clip.clone() }));
+        }
+        let i = q.media.iter().position(|x| x.id == m).unwrap();
+        Arc::make_mut(&mut q.media[i]).duration = Time::from_secs(90);
+        ValidProject::check(q).unwrap()
+    };
+    let (was, one, two) = (used(&long), used(&short), used(&more));
+    for (first, second) in [(&one, &two), (&two, &one)] {
+        let c = between(&was, second);
+        assert_eq!(written_change(&c)["media"]["changed"][0][1].get("fields"), None);
+        assert_eq!(says(&c.on(first).unwrap()), Time::from_secs(90));
+        assert_eq!(as_written_back(first), Time::from_secs(90));
     }
     // A length that does not follow from the nest is told, and stays.
     let mut own = more.to_project();
@@ -585,8 +611,10 @@ fn bulk_edits_stay_quick() {
         let away = between(&with, &p);
         Box::new(move || assert!(away.on(&with).unwrap().extra.is_empty()))
     };
+    // (Each with a clip of it on the timeline.)
     let nests = |n: usize| -> Box<dyn Fn()> {
         let (p, m) = with_a_nest();
+        let clip = (**p.clips.iter().find(|c| c.media_id.as_ref() == Some(&m)).unwrap()).clone();
         let called = |name: &str| {
             let mut q = p.to_project();
             let mut item = (**p.media_by_id(&m).unwrap()).clone();
@@ -594,10 +622,33 @@ fn bulk_edits_stay_quick() {
             for i in 0..n {
                 (item.id, item.nested_sequence) = (format!("many{i}").into(), Some(format!("sequence-{i}").into()));
                 q.media.push(Arc::new(item.clone()));
+                let (start, duration) = (Time::from_secs(i as i64 + 60), Time::from_secs(1));
+                let of = Some(item.id.clone());
+                q.clips.push(Arc::new(Clip {
+                    id: format!("of{i}").into(),
+                    media_id: of,
+                    start,
+                    duration,
+                    ..clip.clone()
+                }));
             }
             ValidProject::check(q).unwrap()
         };
         let (a, b) = (called("One"), called("Two"));
+        let c = between(&a, &b);
+        Box::new(move || assert!(between(&c.on(&a).unwrap(), &b).is_empty()))
+    };
+    // Items that are each a part of the next, one of which is renamed.
+    let parts = |n: usize| -> Box<dyn Fn()> {
+        let mut a = base().to_project();
+        for i in 0..n {
+            let of = if i + 1 == n { "m".into() } else { format!("item{}", i + 1) };
+            let id = format!("item{i}").into();
+            a.media.push(Arc::new(Media { id, parent_media_id: Some(of.into()), ..(*a.media[0]).clone() }));
+        }
+        let mut b = a.clone();
+        Arc::make_mut(&mut b.media[1]).name = "Another".into();
+        let (a, b) = (ValidProject::check(a).unwrap(), ValidProject::check(b).unwrap());
         let c = between(&a, &b);
         Box::new(move || assert!(between(&c.on(&a).unwrap(), &b).is_empty()))
     };
@@ -606,8 +657,80 @@ fn bulk_edits_stay_quick() {
         ("captions", grows(captions, 500)),
         ("first", grows(first, 1_000)),
         ("fields", grows(fields, 1_500)),
-        ("nests", grows(nests, 1_500)),
+        ("nests", grows(nests, 1_000)),
+        ("parts", grows(parts, 1_000)),
     ] {
         assert!(by < FEW, "{what}: eight times as much takes {by:.0} times as long");
     }
+}
+
+/// Many clips change as quickly if each is of another item, far down the list, or all are of one with
+/// much in it.
+#[test]
+fn what_item_clips_are_of_takes_no_time() {
+    const CLIPS: usize = 500;
+    const ITEMS: usize = 30_000;
+    const LARGE: usize = 20_000;
+    let mut p = base().to_project();
+    let item = |p: &mut Project, id: String, much: usize| {
+        let mut item = (*p.media[0]).clone();
+        item.id = id.into();
+        item.extra.insert("zz".into(), json!((0..much).collect::<Vec<_>>()));
+        p.media.push(Arc::new(item));
+    };
+    item(&mut p, "large".into(), LARGE);
+    (0..ITEMS).for_each(|i| item(&mut p, format!("item{i}"), 0));
+    let took = |of: &dyn Fn(usize) -> String| {
+        let mut a = p.clone();
+        let mut clip = (**p.clips.find("over").unwrap()).clone();
+        clip.keyframes = serde_json::from_value(json!({"opacity": [{"time": "0", "value": 10.0}]})).unwrap();
+        for i in 0..CLIPS {
+            let (id, start) = (format!("one{i}").into(), Time::from_secs(10 * (i as i64 + 6)));
+            a.clips.push(Arc::new(Clip { id, start, media_id: Some(of(i).into()), ..clip.clone() }));
+        }
+        let mut b = a.clone();
+        (0..b.clips.len()).for_each(|i| b.clips.make_mut(i).volume = Some(0.5));
+        let (a, b) = (ValidProject::check(a).unwrap(), ValidProject::check(b).unwrap());
+        let c = between(&a, &b);
+        let once = || (Instant::now(), c.on(&a).unwrap()).0.elapsed().as_secs_f64();
+        (0..3).map(|_| once()).fold(f64::MAX, f64::min)
+    };
+    let one = took(&|_| "m".into());
+    let own = took(&|i| format!("item{}", ITEMS - 1 - i));
+    let large = took(&|_| "large".into());
+    assert!(own < 4.0 * one && large < 4.0 * one, "of one {one} s, of their own {own} s, of a large one {large} s");
+}
+
+/// One thing that is lost is looked for in all steps that came after it, each of which moved every
+/// clip there is, without all of what they did being gone through each time.
+#[test]
+fn one_thing_that_is_lost_is_quickly_found() {
+    const STEPS: usize = 40;
+    let p = long(1_000);
+    let mut e = session(&p, "x");
+    volume(&mut e, "video400", 0.5);
+    let before = e.project().clone();
+    for i in 0..STEPS {
+        let second = Time::from_secs(1);
+        let on: Vec<Move> = (e.project().clips.iter())
+            .map(|c| Move { id: c.id.clone(), start: c.start + second, track: c.track.signed() })
+            .collect();
+        assert!(e.apply(|p, ctx, _| ops::move_clips(p, &on, ctx)).unwrap(), "{i}");
+    }
+    let mut without = e.project().to_project();
+    let i = without.clips.position("video400").unwrap();
+    without.clips.make_mut(i).volume = p.clip("video400").unwrap().volume;
+    let back = between(e.project(), &ValidProject::check(without).unwrap());
+    e.absorb(&back).unwrap();
+    let took = |f: &dyn Fn()| {
+        let once = || (Instant::now(), f()).0.elapsed().as_secs_f64();
+        (0..3).map(|_| once()).fold(f64::MAX, f64::min)
+    };
+    let lost = took(&|| {
+        let mut e = e.clone();
+        e.forget_lost(&back);
+        assert_eq!(e.undo_depth(), STEPS);
+    });
+    let one_step = took(&|| assert!(!Change::between(&before, e.project()).is_empty()));
+    assert!(lost < 8.0 * one_step, "{lost} s for {STEPS} steps, {one_step} s to tell what one did");
 }

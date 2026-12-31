@@ -461,29 +461,35 @@ impl Editor {
         self.clamp_time();
         Ok(())
     }
-    /// Forgets the steps, done or undone, that did not hold among what others did: something of them
-    /// stood in `was`, the project before it was taken in that they are lost ([`Editor::absorb`]), and
-    /// nothing does now. (Steps that others took back earlier stay: they may yet come to stand again.)
-    pub fn forget_lost(&mut self, was: &ValidProject) {
+    /// Forgets in the steps, done or undone, what did not hold among what others did. `back` leads from
+    /// the project as it was with that to what it would have been without, and [`Editor::absorb`] has
+    /// taken it out of the open one. A step of which nothing is left is none any more.
+    pub fn forget_lost(&mut self, back: &Change) {
         for steps in [&mut self.history, &mut self.future] {
-            // Both states are followed back step by step: a later one lies on what an earlier one did.
-            let (mut then, mut now) = (was.to_project(), self.project.to_project());
-            let mut after = self.project.clone();
-            let (mut left, mut kept) = (std::mem::take(steps), Vec::new());
-            while let Some(step) = left.pop() {
-                let back = Change::between(step.from.as_ref().unwrap_or(&after), &step.to);
-                let (stood, stands) = (back.part_on(&then), back.part_on(&now));
-                if stood.is_some() && stands.is_none() {
-                    moved_on(&mut left, &step.to);
+            // Followed from the latest state to the one before it was done.
+            let mut rest = back.clone();
+            let (mut i, mut after) = (steps.len(), self.project.clone());
+            while i > 0 && !rest.is_empty() {
+                i -= 1;
+                let Step { to, from } = steps[i].clone();
+                let from = from.unwrap_or(after);
+                after = to.clone();
+                let Some(without) = rest.part_on(&from) else { continue };
+                // What is alike on both sides of the step is nothing that it does. What had been done of
+                // it before the step is looked for in the ones before it.
+                let earlier = Change::between(&from, &without).over(&to);
+                rest = Change::between(&to, &earlier);
+                moved_on(&mut steps[..i], &to);
+                if Change::none_between(&without, &earlier) {
+                    steps.remove(i);
                 } else {
-                    now = stands.unwrap_or(now);
-                    after = step.to.clone();
-                    kept.push(step);
+                    // (Only what differs between the two is looked at: neither need be a project that can be.)
+                    steps[i] = Step {
+                        to: ValidProject::checked_edit(earlier),
+                        from: Some(ValidProject::checked_edit(without)),
+                    };
                 }
-                then = stood.unwrap_or(then);
             }
-            kept.reverse();
-            *steps = kept;
         }
         // (The next edit is a step of its own.)
         (self.joined, self.typed) = (None, None);
