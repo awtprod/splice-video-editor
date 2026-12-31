@@ -397,18 +397,25 @@ enum How {
 }
 
 /// Lays changes onto states.
-struct Laying {
+struct Laying<'a> {
     how: How,
+    /// [`How::Over`]: the state that the change leads to, and those that came before the one it is laid
+    /// onto, the latest first.
+    states: Option<(&'a Project, &'a [&'a Project])>,
     clashes: Vec<Clash>,
     at: Vec<String>,
     /// The LUTs that somebody may have from now on: the project's own, and those the change brings.
     luts: HashMap<String, Arc<Lut>>,
 }
 
-impl Laying {
+impl<'a> Laying<'a> {
     /// `p` with `change` done to it, not yet checked.
     fn lay(how: How, change: &Change, p: &Project) -> (Result<Project, Clash>, Vec<Clash>) {
-        let mut l = Laying { how, clashes: Vec::new(), at: Vec::new(), luts: HashMap::new() };
+        Laying { how, states: None, clashes: Vec::new(), at: Vec::new(), luts: HashMap::new() }.all(change, p)
+    }
+
+    fn all(mut self, change: &Change, p: &Project) -> (Result<Project, Clash>, Vec<Clash>) {
+        let l = &mut self;
         if change.brings_luts() {
             // (One that is there already is that one, and not held a second time.)
             let mut seen = HashSet::new();
@@ -419,7 +426,7 @@ impl Laying {
             });
         }
         let next = l.project(change, p);
-        (next, l.clashes)
+        (next, self.clashes)
     }
 
     /// It cannot be, whatever it is laid onto.
@@ -453,7 +460,7 @@ impl Laying {
         self.how == How::Over || now == was
     }
 
-    fn inside<T>(&mut self, name: &str, f: impl FnOnce(&mut Laying) -> Result<T, Clash>) -> Result<T, Clash> {
+    fn inside<T>(&mut self, name: &str, f: impl FnOnce(&mut Self) -> Result<T, Clash>) -> Result<T, Clash> {
         self.at.push(name.to_owned());
         let r = f(self);
         self.at.pop();
@@ -463,15 +470,12 @@ impl Laying {
     fn fields(&mut self, all: &Fields, onto: &mut Map<String, Value>) -> Result<(), Clash> {
         let mut gone = HashSet::new();
         for (name, d) in all {
-            self.inside(name, |l| {
-                let new = l.value(d, onto.get(name))?;
-                match new {
-                    None => {}
-                    Some(Some(v)) => drop(onto.insert(name.clone(), v)),
-                    Some(None) => drop(gone.insert(name)),
-                }
-                Ok(())
-            })?;
+            let mut v = onto.get_mut(name).map(Value::take);
+            self.inside(name, |l| l.value(d, &mut v))?;
+            match v {
+                Some(v) => drop(onto.insert(name.clone(), v)),
+                None => drop(gone.insert(name)),
+            }
         }
         // (At once: each by itself would move all that come after it.)
         if !gone.is_empty() {
@@ -480,33 +484,56 @@ impl Laying {
         Ok(())
     }
 
-    /// The value as it is with `d` laid onto it (`None`: as it was).
-    fn value(&mut self, d: &Diff, now: Option<&Value>) -> Result<Option<Option<Value>>, Clash> {
-        match (d, there(now)) {
-            (Diff::Set(was, new), now) => {
-                if same(new.as_ref(), now) {
-                    return Ok(None);
+    /// Lays `d` onto a value, `now`, that has been taken out for that. (All that is in it stays where it
+    /// is: a copy for each level would be many of what is far down.)
+    fn value(&mut self, d: &Diff, now: &mut Option<Value>) -> Result<(), Clash> {
+        let is_there = there(now.as_ref()).is_some();
+        match (d, &mut *now) {
+            (Diff::Set(was, new), _) => {
+                if same(new.as_ref(), now.as_ref()) {
+                    return Ok(());
                 }
-                if self.is(now.map(sum), *was) {
-                    return Ok(Some(new.clone()));
+                if self.is(there(now.as_ref()).map(sum), *was) {
+                    *now = new.clone();
+                    return Ok(());
                 }
-                self.clash(if now.is_none() { Why::Gone } else { Why::Changed })?;
             }
-            (Diff::Fields(f), Some(Value::Object(o))) => {
-                let mut o = o.clone();
-                self.fields(f, &mut o)?;
-                return Ok(Some(Some(o.into())));
+            (Diff::Fields(f), Some(Value::Object(o))) => return self.fields(f, o),
+            (Diff::Fields(_), _) if !is_there => {
+                if let Some(v) = self.put_back() {
+                    *now = Some(v);
+                    return Ok(());
+                }
             }
-            (Diff::Items(items), now) if now.is_none_or(|v| v.as_array().is_some_and(|a| ids(a).is_some())) => {
-                let all = now.and_then(Value::as_array).cloned().unwrap_or_default();
-                let list = self.items(items, all)?;
-                let gone = list.is_empty() && (items.none || now.is_none());
-                return Ok(Some((!gone).then(|| list.into())));
+            (Diff::Items(items), list) => {
+                let list = match list {
+                    Some(Value::Array(a)) if ids(a).is_some() => Some(std::mem::take(a)),
+                    _ => (!is_there).then(Vec::new),
+                };
+                if let Some(list) = list {
+                    let list = self.items(items, list)?;
+                    let gone = list.is_empty() && (items.none || !is_there);
+                    *now = (!gone).then(|| list.into());
+                    return Ok(());
+                }
             }
-            (_, None) => self.clash(Why::Gone)?,
-            _ => self.clash(Why::Changed)?,
+            _ => {}
         }
-        Ok(None)
+        self.clash(if is_there { Why::Changed } else { Why::Gone })
+    }
+
+    /// What is to be changed here is not there: it was taken away, and something else has been put there
+    /// since. If it is to be as it was before that, neither held, and it is there again. (Else only what
+    /// was done to it later did not hold, and it comes with the step that put it there.)
+    fn put_back(&mut self) -> Option<Value> {
+        let (leads_to, before) = self.states?;
+        let mut luts = Luts::new();
+        let v = value_at(leads_to, &self.at, &mut |l| bring(&mut luts, l))?;
+        let was = |p: &&Project| same(value_at(p, &self.at, &mut |_| ()).as_ref(), Some(&v));
+        before.iter().any(was).then(|| {
+            self.luts.extend(luts);
+            v
+        })
     }
 
     /// A short list with its changes. (Clips have their own, [`Laying::clips`].)
@@ -523,10 +550,10 @@ impl Laying {
         }
         for (id, d) in &items.changed {
             self.inside(id, |l| {
-                let Some(v) = list.get(id) else { return l.clash(Why::Gone) };
-                if let Some(Some(v)) = l.value(d, Some(v))? {
-                    list.set(id, v);
-                }
+                let Some(v) = list.get_mut(id) else { return l.clash(Why::Gone) };
+                let mut new = Some(v.take());
+                l.value(d, &mut new)?;
+                *v = new.ok_or_else(|| l.nonsense("one of a list is told of as a field"))?;
                 Ok(())
             })?;
         }
@@ -628,9 +655,9 @@ impl Laying {
     }
 
     /// Has `put` put LUTs in place of the names of them.
-    fn with_luts<'a>(
-        &'a self,
-        own: &dyn Fn(&str) -> Option<&'a Arc<Lut>>,
+    fn with_luts<'l>(
+        &'l self,
+        own: &dyn Fn(&str) -> Option<&'l Arc<Lut>>,
         put: &mut dyn FnMut(luts::Instead),
     ) -> Result<(), Clash> {
         let mut missing = false;
@@ -734,10 +761,11 @@ impl Laying {
         for ((id, d), place) in items.changed.iter().zip(places) {
             self.inside(id, |l| {
                 let Some(i) = place else { return l.clash(Why::Gone) };
-                if let Some(Some(v)) = l.value(d, Some(&clip_json(&all[i])))? {
-                    let new = l.clip(v, luts::of_clip(&all[i]))?;
-                    all.set(i, new);
-                }
+                let mut new = Some(clip_json(&all[i]));
+                l.value(d, &mut new)?;
+                let new = new.ok_or_else(|| l.nonsense("a clip is told of as a field"))?;
+                let new = l.clip(new, luts::of_clip(&all[i]))?;
+                all.set(i, new);
                 Ok(())
             })?;
         }
@@ -779,6 +807,52 @@ impl Laying {
         }
         Ok(())
     }
+}
+
+/// What `at` ([`Clash::at`]) leads to in `p`, and in `luts` the LUT of the clip that it is in.
+fn value_at(p: &Project, at: &[String], luts: &mut dyn FnMut(&Arc<Lut>)) -> Option<Value> {
+    let (list, rest) = at.split_first()?;
+    let (mut v, rest) = match (list.as_str(), rest.split_first()) {
+        ("clips", Some((id, rest))) => {
+            let c = p.clips.find(id)?;
+            luts::of_clip(c).into_iter().for_each(luts);
+            (clip_json(c), rest)
+        }
+        ("media", Some((id, rest))) => {
+            let m = p.media_by_id(id)?;
+            if let (Some(n), Some((NEST, rest))) =
+                (&m.nested_project, rest.split_first().map(|(name, rest)| (name.as_str(), rest)))
+            {
+                return value_at(n, rest, luts);
+            }
+            (media_json(bare(m)), rest)
+        }
+        (field, _) => (own_fields(p).shift_remove(field)?, rest),
+    };
+    for name in rest {
+        v = match v {
+            Value::Object(mut o) => o.shift_remove(name)?,
+            Value::Array(list) => list.into_iter().find(|v| id_of(v).as_ref() == Some(name))?,
+            _ => return None,
+        };
+    }
+    Some(v).filter(|v| !v.is_null())
+}
+
+/// What `to` is for a clip that is to be `without` where it is `from`, if that can be told without
+/// writing it out: where many have changed, most have only been moved, or not in this step.
+fn plainly(from: &Arc<Clip>, without: &Arc<Clip>, to: &Arc<Clip>) -> Option<Arc<Clip>> {
+    if Arc::ptr_eq(from, to) || from == to {
+        return Some(without.clone());
+    }
+    if without == to {
+        return Some(to.clone());
+    }
+    let at = |start, c: &Clip| Arc::new(Clip { start, ..c.clone() });
+    if from.start == without.start {
+        return (*at(from.start, to) == **from).then(|| at(to.start, without));
+    }
+    (*at(without.start, from) == **without).then(|| at(without.start, to))
 }
 
 /// `list` in the order that is given, each of the others after the one it came after.
@@ -899,10 +973,25 @@ impl Change {
         !before.clips.iter().zip(after.clips.iter()).any(other) && Change::between(before, after).is_empty()
     }
 
-    /// `p` with everything this is about as it is after this, whatever it is in `p`. (That need not be a
-    /// project that can be either.)
-    pub(crate) fn over(&self, p: &Project) -> Project {
-        Laying::lay(How::Over, self, p).0.unwrap_or_else(|_| p.clone())
+    /// What `to` would have been without something: `without` is what a state after it, `from`, would have
+    /// been. Everything that is different in it is as it is there, whatever it is in `to`. `before`: the
+    /// states that came before `to`, the latest first. (That need not be a project that can be either.)
+    pub(crate) fn also_without(from: &Project, without: &Project, to: &Project, before: &[&Project]) -> Project {
+        let (mut from, mut to) = (from.clone(), to.clone());
+        let differ: Vec<Arc<Clip>> = without.clips.diff(&from.clips).0.into_iter().cloned().collect();
+        let places: Vec<_> =
+            differ.iter().map(|c| Some((from.clips.position(&c.id)?, to.clips.position(&c.id)?))).collect();
+        for (c, places) in differ.into_iter().zip(places) {
+            if let Some((i, k)) = places
+                && let Some(new) = plainly(&from.clips[i], &c, &to.clips[k])
+            {
+                to.clips.set(k, new);
+                from.clips.set(i, c);
+            }
+        }
+        let states = Some((without, before));
+        let laying = Laying { how: How::Over, states, clashes: Vec::new(), at: Vec::new(), luts: HashMap::new() };
+        laying.all(&Change::between(&from, without), &to).0.unwrap_or(to)
     }
 
     /// Takes out what this does inside the sequence nested in item `media`, with what is written
