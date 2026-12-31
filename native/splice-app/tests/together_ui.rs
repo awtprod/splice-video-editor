@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use common::gui::{gpu_app, harness, screens, shoot, step_until};
 use common::pipe::Client;
-use common::stand::{clips, with_clips};
+use common::room::{said, unheard};
+use common::stand::{call, clips, with_clips};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use serde_json::json;
@@ -172,6 +173,184 @@ fn a_new_project_waits_for_what_others_have_done_meanwhile() {
     assert_eq!(clips(&guest, "V1").len(), 2);
 }
 
+/// Somebody in the project that `host` shares, in a window.
+fn member(name: &str) -> Option<(Harness<'static, SpliceApp>, SpliceApp)> {
+    let dir = common::scratch(name);
+    let mut host = with_clips(&dir);
+    host.doc.save(Some(&dir.join("film.splice"))).expect("saved");
+    host.run(Command::Together(Do::Share)).expect("shared");
+    let (mut app, rs) = gpu_app(&dir)?;
+    let to = find::here(&host.config_dir)[0].invitation.clone();
+    app.run(Command::Together(Do::Join(Box::new(to)))).expect("asked");
+    let mut h = harness(app, Some(rs), [1280.0, 800.0]);
+    both(&mut h, &mut host, "joining", |a, _| a.together.at.is_some());
+    Some((h, host))
+}
+
+/// Selects `file` in the open list of files.
+fn choose(h: &mut Harness<'_, SpliceApp>, file: &std::path::Path) {
+    let Some(Dialog::File(b)) = h.state_mut().dialog.as_mut() else { panic!("no list of files") };
+    b.enter(file.parent().unwrap().to_path_buf());
+    let there = |a: &SpliceApp| matches!(&a.dialog, Some(Dialog::File(b)) if b.entries.iter().any(|e| e.path == file));
+    step_until(h, "the list of files", there);
+    if let Some(Dialog::File(b)) = h.state_mut().dialog.as_mut() {
+        b.selected = [file.to_path_buf()].into();
+    }
+    h.step();
+}
+
+/// What a member has open becomes a copy of their own when the sharing ends. It is not gone unasked for
+/// what they were choosing just then, when there was nothing to be asked about yet.
+#[test]
+fn a_copy_that_was_a_shared_project_a_moment_ago_is_asked_about() {
+    let dir = common::scratch("together-copy-other");
+    let other = dir.join("other.splice");
+    let rate = splice_model::FrameRate::new(25, 1).unwrap();
+    splice_app::document::Document::new("Other", 1920, 1080, rate).save(Some(&other)).expect("saved");
+    for what in ["new", "open", "foreign"] {
+        let Some((mut h, mut host)) = member(&format!("together-copy-{what}")) else { return };
+        // What they did last waits for the host, who is about to open something else.
+        host.start_save(None, Some(Then::Open(other.clone()))).expect("begun");
+        delete_the_first(h.state_mut());
+        let mine = h.state().doc.root_project().unwrap();
+        let button = match what {
+            "new" => {
+                h.state_mut().ask_new_project();
+                "Create"
+            }
+            "open" => {
+                h.state_mut().request_open(None);
+                "Open"
+            }
+            _ => {
+                let path = std::path::PathBuf::from("/none/timeline.prproj");
+                let kind = splice_app::interchange::Kind::Premiere;
+                let (sequences, warnings) = (vec!["One".into()], vec![]);
+                let found = splice_app::interchange::Inspected {
+                    path: path.clone(),
+                    kind,
+                    name: "timeline".into(),
+                    sequences,
+                    warnings,
+                };
+                let a = h.state_mut();
+                (a.open_settled, a.dialog) = (Some(path), Some(Dialog::ForeignPick(Box::new(found), 0)));
+                "Open"
+            }
+        };
+        h.step();
+        assert!(!matches!(h.state().dialog, Some(Dialog::Unsaved(_)) | None), "nothing is unsaved yet");
+        both(&mut h, &mut host, "the end", |a, _| a.together.at.is_none());
+        if what == "open" {
+            choose(&mut h, &other);
+        }
+        h.get_by_role_and_label(egui::accesskit::Role::Button, button).click();
+        h.step();
+        h.step();
+        assert!(matches!(h.state().dialog, Some(Dialog::Unsaved(_))), "{what}: it is gone without a question");
+        assert!(h.state().doc.root_project().unwrap() == mine && h.state().doc.dirty());
+        h.step();
+        // Only once it is said that it may go, it does.
+        click(&mut h, "Don't save");
+        assert!(!matches!(h.state().dialog, Some(Dialog::Unsaved(_))), "{what}: that was answered");
+    }
+}
+
+/// In a window of one's own too: what was still under way when it was said that the work may go, and is
+/// done by the time that something else is chosen.
+#[test]
+fn what_is_done_after_the_answer_is_asked_about_in_ones_own_window_too() {
+    let dir = common::scratch("together-own");
+    let (film, other) = (dir.join("film.splice"), dir.join("other.splice"));
+    let rate = splice_model::FrameRate::new(25, 1).unwrap();
+    splice_app::document::Document::new("Other", 1920, 1080, rate).save(Some(&other)).expect("saved");
+    with_clips(&dir).doc.save(Some(&film)).expect("saved");
+    for more in [false, true] {
+        let Some((mut app, rs)) = gpu_app(&dir) else { return };
+        app.run(Command::Open(film.clone())).expect("opened");
+        let mut h = harness(app, Some(rs), [1280.0, 800.0]);
+        delete_the_first(h.state_mut());
+        h.state_mut().request_open(None);
+        h.step();
+        h.step();
+        click(&mut h, "Don't save");
+        choose(&mut h, &other);
+        if more {
+            delete_the_first(h.state_mut());
+        }
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Open").click();
+        h.step();
+        h.step();
+        assert_eq!(matches!(h.state().dialog, Some(Dialog::Unsaved(_))), more);
+    }
+}
+
+/// A button that is let go is still in the user's hand until what it drops is done: what others did
+/// while it was down does not come in just before.
+#[test]
+fn a_drop_is_not_made_on_top_of_what_others_did_during_the_drag() {
+    let Some((mut h, mut guest)) = shared("together-drop") else { return };
+    let last = clips(h.state(), "V1")[2].clone();
+    let at = |a: &SpliceApp| a.doc.project().clip(&last).unwrap().start.as_secs_f64();
+    let p = h.state().doc.project().clone();
+    let from = h.state().timeline.clip_center(&p, &last).expect("in view");
+    let (was, to) = (at(h.state()), from + egui::vec2(3.0 * h.state().timeline.pps as f32, 0.0));
+    let button = egui::PointerButton::Primary;
+    let pointer = |pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+    h.input_mut().events.push(egui::Event::PointerMoved(from));
+    h.step();
+    h.input_mut().events.push(pointer(from, true));
+    h.step();
+    for i in 1..=10 {
+        h.input_mut().events.push(egui::Event::PointerMoved(from + (to - from) * (i as f32 / 10.0)));
+        h.step();
+    }
+    assert!(h.state().timeline.drag.is_some(), "it is dragged");
+    unheard(&mut guest, |g| drop(call(g, "move_clips", json!({ "moves": [{ "clip": last, "start": 20.0 }] }))));
+    for _ in 0..5 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(at(h.state()), was, "nothing moves under the pointer");
+    h.input_mut().events.push(pointer(to, false));
+    h.step();
+    let there = |a: &SpliceApp| (at(a) - 20.0).abs() < 0.05;
+    both(&mut h, &mut guest, "the other's work", |a, _| there(a));
+    assert!(said(h.state()).contains("Your last change was not kept"), "{}", said(h.state()));
+    assert!(there(&guest));
+}
+
+/// The same with a button of a question: it is asked again, and says why.
+#[test]
+fn who_answers_while_others_do_something_is_told_why_it_is_asked_again() {
+    let Some((mut h, mut guest)) = shared("together-meanwhile") else { return };
+    delete_the_first(h.state_mut());
+    both(&mut h, &mut guest, "the host's work", |a, g| clips(a, "V1") == clips(g, "V1"));
+    h.state_mut().request_quit();
+    h.step();
+    h.step();
+    let pos = h.get_by_label("Don't save").rect().center();
+    let button = egui::PointerButton::Primary;
+    let pointer = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+    h.input_mut().events.extend([egui::Event::PointerMoved(pos), pointer(true)]);
+    h.step();
+    unheard(&mut guest, delete_the_first);
+    std::thread::sleep(Duration::from_millis(50));
+    // (Held for longer, it would be no click.)
+    h.step();
+    assert_eq!(clips(h.state(), "V1").len(), 2);
+    h.input_mut().events.push(pointer(false));
+    h.step();
+    h.step();
+    assert!(matches!(h.state().dialog, Some(Dialog::Unsaved(Then::Quit))) && !h.state().allow_close);
+    assert!(h.query_by_label_contains("Others have changed it once meanwhile.").is_some());
+    // (The question has to find its place first: it has become longer.)
+    h.step();
+    click(&mut h, "Don't save");
+    h.step();
+    assert!(h.state().allow_close, "now it closes");
+}
+
 /// The question about unsaved work was answered before a timeline of another program is looked into:
 /// that was before the others went on.
 #[test]
@@ -228,10 +407,10 @@ fn the_question_about_unsaved_work_says_what_others_have_done_since() {
     h.state_mut().request_quit();
     h.step();
     let since = |h: &Harness<'_, SpliceApp>, times: &str| {
-        let line = format!("Others have changed it {times} since this was asked. That is lost too if you do not save.");
+        let line = format!("Others have changed it {times} meanwhile. That is lost too if you do not save.");
         h.query_by_label(&line).is_some()
     };
-    assert!(h.query_by_label_contains("since this was asked").is_none());
+    assert!(h.query_by_label_contains("Others have changed it").is_none());
     for (n, times) in [(1, "once"), (2, "2 times")] {
         delete_the_first(&mut guest);
         both(&mut h, &mut guest, "the other's work", |a, g| {
@@ -245,7 +424,7 @@ fn the_question_about_unsaved_work_says_what_others_have_done_since() {
     click(&mut h, "Cancel");
     h.state_mut().request_quit();
     h.step();
-    assert!(h.query_by_label_contains("since this was asked").is_none());
+    assert!(h.query_by_label_contains("Others have changed it").is_none());
 }
 
 /// Exports that are not finished are asked about last, and that question may stay open for long:

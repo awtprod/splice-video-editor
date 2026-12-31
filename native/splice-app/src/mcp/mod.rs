@@ -357,6 +357,10 @@ impl SpliceApp {
         if hands_off || (self.leaving() && self.agent.outside.alone.is_none()) {
             return;
         }
+        if self.together.agent.is_some() {
+            // (What the files say that others brought in is no part of what a call does.)
+            self.together_send("");
+        }
         let began = Instant::now();
         while began.elapsed() < A_WHILE {
             if let Some((job, later)) = self.agent.outside.now.take() {
@@ -384,7 +388,10 @@ impl SpliceApp {
                     return;
                 }
                 match self.come(later) {
-                    Ok(got) => self.outside_did(job, got),
+                    Ok(got) => {
+                        let got = self.unread_together(&job).map_or(got, Err);
+                        self.outside_did(job, got);
+                    }
                     Err(later) => {
                         self.agent.outside.now = Some((job, later));
                         return;
@@ -499,6 +506,12 @@ impl SpliceApp {
             self.agent.outside.own.leave(own);
             self.agent.theirs = true;
         }
+        if let Some(e) = self.unread_together(&job) {
+            if let Ok(Did::Measuring(what)) = did {
+                self.stop_measuring(what);
+            }
+            return self.outside_did(job, Err(e));
+        }
         match did {
             Ok(Did::Said(text)) => self.outside_did(job, Ok(crate::agent::eyes::Seen { text, picture: None })),
             Ok(Did::Soon(rx)) => self.agent.outside.now = Some((job, Later::Seen(rx))),
@@ -557,8 +570,10 @@ impl SpliceApp {
             self.take_export();
             self.take_outside(hands_off);
             if self.holds_others() {
-                // (They wait to hear whether another project really opens here.)
+                // (They wait to hear whether another project really opens here, also where it is the
+                // assistant that opens it.)
                 self.take_interchange();
+                self.take_assistant(None, hands_off);
                 self.run_pending();
             }
             // (An export waits for the noise of its clips to be measured.)

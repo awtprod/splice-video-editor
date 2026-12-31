@@ -282,6 +282,13 @@ impl SpliceApp {
     /// Goes on with `then` (which leaves the open project), after a voice-over being recorded is
     /// ended and in its place, and after asking about unsaved work.
     pub fn leave_for(&mut self, then: Then) {
+        self.together_asks();
+        self.ask_again(then);
+    }
+
+    /// The same when there is more unsaved work than when that was asked for: the question says what
+    /// others have done of it.
+    pub(crate) fn ask_again(&mut self, then: Then) {
         self.agent.called_off = None;
         self.raw_settle();
         self.stop_voice(None);
@@ -289,7 +296,6 @@ impl SpliceApp {
             self.voice.then = Some(then);
         } else if self.doc.dirty() {
             self.discard_on_exit = false;
-            self.together_asks();
             self.dialog = Some(Dialog::Unsaved(then));
         } else {
             self.continue_with(then);

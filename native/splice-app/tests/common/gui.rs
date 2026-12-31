@@ -81,7 +81,12 @@ pub fn harness(app: SpliceApp, rs: Option<egui_wgpu::RenderState>, size: [f32; 2
     if let Some(rs) = rs {
         b = b.renderer(egui_kittest::wgpu::WgpuTestRenderer::from_render_state(rs));
     }
-    let mut h = b.build_ui_state(|ui, app: &mut SpliceApp| app.frame(ui), app);
+    // (As the program does each frame.)
+    let frame = |ui: &mut egui::Ui, app: &mut SpliceApp| {
+        app.logic(&ui.ctx().clone());
+        app.frame(ui);
+    };
+    let mut h = b.build_ui_state(frame, app);
     splice_app::theme::apply(&h.ctx);
     h.step();
     h

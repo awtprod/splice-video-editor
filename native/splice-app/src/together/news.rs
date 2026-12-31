@@ -5,13 +5,13 @@
 //! very thing again is a call taken to know of it. (Several calls may have been thought of at once,
 //! from the same old picture.)
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::Value;
 use splice_model::change::{Change, Does, Thing};
-use splice_model::schema::Project;
+use splice_model::schema::{Caption, Project};
 use splice_model::{Time, ValidProject};
 use splice_together::words::{Did, Place, inside};
 
@@ -26,6 +26,8 @@ const CLIPS: usize = 200;
 
 /// The fields of a clip that say where it is.
 const WHERE: [&str; 5] = ["start", "duration", "track", "in", "speed"];
+/// Those of them that are different where it is only somewhere else.
+const SLIDES: [&str; 2] = ["start", "track"];
 
 /// The arguments that name a moment on the timeline.
 const TIMES: [&str; 8] = ["at", "from", "to", "start", "end", "time", "times", "position"];
@@ -42,7 +44,7 @@ const SETTINGS: [(&str, &[&str]); 5] = [
 const OF_TRACKS: [&str; 3] = ["set_track", "set_automation", "set_sound_effects"];
 
 /// What of a sequence a thing belongs to, as the tools that read it have it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum What {
     Clips,
     /// Captions and their style, and markers, also those of clips.
@@ -77,6 +79,17 @@ impl What {
             What::Own => "get_project",
         }
     }
+}
+
+/// What a change does to one thing.
+struct Touch<'a> {
+    nests: &'a [&'a str],
+    what: What,
+    id: String,
+    /// Where on the timeline it is not as it was.
+    span: Option<Span>,
+    /// It only comes earlier or later, as what follows a stretch that is taken out does.
+    slides: bool,
 }
 
 /// Something that was changed.
@@ -178,10 +191,51 @@ fn parts_of(field: &str, a: Option<&Project>, b: Option<&Project>) -> Vec<String
         "markers" => {
             unlike(a.and_then(|p| p.markers.as_ref()), b.and_then(|p| p.markers.as_ref()), |m| m.id.as_deref())
         }
+        "bins" => {
+            let of = |p: Option<&Project>| -> BTreeSet<String> {
+                p.into_iter().flat_map(|p| p.bins.clone()).flatten().collect()
+            };
+            of(a).symmetric_difference(&of(b)).cloned().collect()
+        }
         "trackState" => maps(both.map(|p| serde_json::to_value(&p?.track_state).ok())),
         "trackMix" => maps(both.map(|p| serde_json::to_value(&p?.track_mix).ok())),
         _ => vec![field.into()],
     }
+}
+
+/// Whether caption `id` of `a` only comes at another time in `b`.
+fn caption_slides(a: Option<&Project>, b: Option<&Project>, id: &str) -> bool {
+    let of = |p: Option<&Project>| p?.captions.iter().flatten().find(|c| c.id.as_deref() == Some(id)).cloned();
+    of(a).zip(of(b)).is_some_and(|(a, b)| Caption { start: b.start, ..a } == b)
+}
+
+/// Everything that `change` does, which leads from `was` to `now`.
+fn touches(change: &Change, was: &ValidProject, now: &ValidProject, tell: &mut dyn FnMut(Touch)) {
+    change.each(&mut |nests, thing, does| {
+        let mut touch = |what, id: String, span, slides| tell(Touch { nests, what, id, span, slides });
+        match (thing, does) {
+            (Thing::Field(name), _) => {
+                let parts = parts_of(name, inside(was, nests), inside(now, nests));
+                parts.into_iter().for_each(|id| touch(What::of_field(name), id, None, false));
+            }
+            (Thing::Media(id), _) => touch(What::Media, id.into(), None, false),
+            (Thing::Clip(id), does) => {
+                let of = |p| inside(p, nests).and_then(|p| p.clips.find(id));
+                let markers = |p| of(p).and_then(|c| c.markers.as_ref());
+                let (mut stays, mut slides) = (false, false);
+                if let Does::Changed(fields) = &does {
+                    if fields.contains(&"markers") {
+                        let ids = unlike(markers(was), markers(now), |m| m.id.as_deref());
+                        ids.into_iter().for_each(|id| touch(What::Words, id, None, false));
+                    }
+                    stays = !fields.iter().any(|f| WHERE.contains(f));
+                    slides = !fields.is_empty() && fields.iter().all(|f| SLIDES.contains(f));
+                }
+                let span = if stays { None } else { both(span(was, nests, id), span(now, nests, id)) };
+                touch(What::Clips, id.into(), span, slides);
+            }
+        }
+    });
 }
 
 fn both(a: Option<Span>, b: Option<Span>) -> Option<Span> {
@@ -241,6 +295,21 @@ impl About {
     }
 }
 
+/// Said where more was changed than is told apart.
+const VERY_MANY: &str = "Very many things";
+
+fn how(all: BTreeSet<What>) -> String {
+    all.into_iter().map(What::how).collect::<Vec<_>>().join(", ")
+}
+
+/// Who did what to these, and how to read them again.
+fn said_of(met: &[&Touched]) -> Option<(String, String)> {
+    let last = met.last()?;
+    let by: BTreeSet<u64> = met.iter().map(|t| t.by).collect();
+    let more = if by.len() > 1 { format!(", and {} more like it", by.len() - 1) } else { String::new() };
+    Some((format!("{}{more}", last.said), how(met.iter().map(|t| t.what).collect())))
+}
+
 impl News {
     fn say(&mut self, what: String) -> Arc<str> {
         let what: Arc<str> = what.into();
@@ -259,34 +328,13 @@ impl News {
         let by = self.all;
         // (What was on the next page may be on the last one now, or on none that will be given.)
         self.page = None;
-        change.each(&mut |nests, thing, does| {
-            let mut touch = |what: What, id: String, span: Option<Span>| {
-                let nests = nests.iter().map(|n| n.to_string()).collect();
-                if self.touched.len() < THINGS {
-                    let spans = span.map(|(a, b)| (a.as_secs_f64(), b.as_secs_f64())).into_iter().collect();
-                    self.touched.push(Touched { by, said: said.clone(), nests, what, id, spans });
-                } else {
-                    self.more.insert((nests, what), by);
-                }
-            };
-            match (thing, does) {
-                (Thing::Field(name), _) => {
-                    let parts = parts_of(name, inside(was, nests), inside(now, nests));
-                    parts.into_iter().for_each(|id| touch(What::of_field(name), id, None));
-                }
-                (Thing::Media(id), _) => touch(What::Media, id.into(), None),
-                (Thing::Clip(id), does) => {
-                    let of = |p| inside(p, nests).and_then(|p| p.clips.find(id));
-                    let markers = |p| of(p).and_then(|c| c.markers.as_ref());
-                    let marked = matches!(&does, Does::Changed(fields) if fields.contains(&"markers"));
-                    if marked {
-                        let ids = unlike(markers(was), markers(now), |m| m.id.as_deref());
-                        ids.into_iter().for_each(|id| touch(What::Words, id, None));
-                    }
-                    let stays = matches!(&does, Does::Changed(fields) if !fields.iter().any(|f| WHERE.contains(f)));
-                    let span = if stays { None } else { both(span(was, nests, id), span(now, nests, id)) };
-                    touch(What::Clips, id.into(), span);
-                }
+        touches(change, was, now, &mut |Touch { nests, what, id, span, .. }| {
+            let nests = nests.iter().map(|n| n.to_string()).collect();
+            if self.touched.len() < THINGS {
+                let spans = span.map(|(a, b)| (a.as_secs_f64(), b.as_secs_f64())).into_iter().collect();
+                self.touched.push(Touched { by, said: said.clone(), nests, what, id, spans });
+            } else {
+                self.more.insert((nests, what), by);
             }
         });
     }
@@ -364,7 +412,6 @@ impl News {
     /// What of it a call of `tool` with `args` is about, made in the sequence inside `nests`: who did
     /// what, and how to read it again. `changes`: it would change something, not only go somewhere.
     pub fn concerns(&self, tool: &str, args: &Value, nests: &[String], changes: bool) -> Option<(String, String)> {
-        let how = |all: BTreeSet<What>| all.into_iter().map(What::how).collect::<Vec<_>>().join(", ");
         if let Some((_, what)) = &self.left {
             return Some((what.clone(), how([What::Clips].into())));
         }
@@ -373,7 +420,7 @@ impl News {
         }
         let more: BTreeSet<What> = self.more.keys().filter(|(n, _)| n == nests).map(|(_, w)| *w).collect();
         if !more.is_empty() {
-            return Some(("Very many things".into(), how(more)));
+            return Some((VERY_MANY.into(), how(more)));
         }
         let about = About::of(tool, args);
         let meets = |t: &&Touched| {
@@ -381,11 +428,52 @@ impl News {
                 && (about.names.contains(&t.id)
                     || t.spans.iter().any(|(a, b)| about.spans.iter().any(|(from, to)| from <= b && a <= to)))
         };
-        let met: Vec<&Touched> = self.touched.iter().filter(meets).collect();
-        let last = met.last()?;
-        let by: BTreeSet<u64> = met.iter().map(|t| t.by).collect();
-        let more = if by.len() > 1 { format!(", and {} more like it", by.len() - 1) } else { String::new() };
-        Some((format!("{}{more}", last.said), how(met.iter().map(|t| t.what).collect())))
+        said_of(&self.touched.iter().filter(meets).collect::<Vec<_>>())
+    }
+
+    /// How many changes there were until now.
+    pub fn all(&self) -> u64 {
+        self.all
+    }
+
+    /// Whether everything that others did has been read.
+    pub fn is_read(&self) -> bool {
+        self.touched.is_empty() && self.more.is_empty()
+    }
+
+    /// The same of what a call has done, whatever it named: `change` leads from the project `was` to
+    /// `now`. (What only slides along with what comes before it is as the others have made it.) Only the
+    /// first `upto` of the others' changes count.
+    pub fn met_by(
+        &self,
+        change: &Change,
+        was: &ValidProject,
+        now: &ValidProject,
+        upto: u64,
+    ) -> Option<(String, String)> {
+        let mut unread: HashMap<(What, &str), Vec<usize>> = HashMap::new();
+        for (i, t) in self.touched.iter().enumerate().filter(|(_, t)| t.by <= upto) {
+            unread.entry((t.what, &t.id)).or_default().push(i);
+        }
+        let (mut met, mut more) = (BTreeSet::new(), BTreeSet::new());
+        touches(change, was, now, &mut |t| {
+            let nests = || t.nests.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+            let here = unread.get(&(t.what, t.id.as_str())).into_iter().flatten();
+            let here: Vec<usize> = here.copied().filter(|i| self.touched[*i].nests == t.nests).collect();
+            let many = !self.more.is_empty() && self.more.contains_key(&(nests(), t.what));
+            if here.is_empty() && !many
+                || t.slides
+                || t.what == What::Words && caption_slides(inside(was, t.nests), inside(now, t.nests), &t.id)
+            {
+                return;
+            }
+            met.extend(here);
+            more.extend(many.then_some(t.what));
+        });
+        if !more.is_empty() {
+            return Some((VERY_MANY.into(), how(more)));
+        }
+        said_of(&met.iter().map(|i| &self.touched[*i]).collect::<Vec<_>>())
     }
 
     /// What has not been told in words yet.
@@ -542,6 +630,70 @@ mod tests {
         assert_eq!(still(&news, &[]), "t");
         look(&mut news, "list_markers_and_captions", json!({ "to": 4 }), &[], json!({ "captions": [{ "id": "t" }] }));
         assert_eq!((still(&news, &[]), still(&news, &nest)), (String::new(), "t".into()));
+    }
+
+    /// What a call has done counts by what it did, wherever that is: not by what only comes earlier or
+    /// later with it.
+    #[test]
+    fn what_a_call_has_done_meets_what_it_changed_and_not_what_slides_along() {
+        let (a, b) = (clips(["One", "Two"], "Hi"), clips(["One", "Due"], "Ho"));
+        let mut news = News::default();
+        news.add(&Change::between(&a, &b), &note(1), &a, &b);
+        let read = news.is_read();
+        let met = |news: &News, nested: bool, f: &dyn Fn(&mut Project)| {
+            let mut p = b.to_project();
+            match nested {
+                false => f(&mut p),
+                true => {
+                    let mut media = (*p.media[1]).clone();
+                    f(media.nested_project.as_mut().unwrap());
+                    p.media[1] = Arc::new(media);
+                }
+            }
+            let now = ValidProject::check(p).expect("valid");
+            news.met_by(&Change::between(&b, &now), &b, &now, 1)
+        };
+        let second = Time::from_secs_f64(1.0).unwrap();
+        let slides = |p: &mut Project| {
+            p.clips.for_each_mut(|c| c.to_mut().start += second);
+            p.captions.as_mut().unwrap()[0].start += second;
+        };
+        let trims = |id: &'static str| {
+            move |p: &mut Project| {
+                p.clips.for_each_mut(|c| {
+                    if c.id == *id {
+                        c.to_mut().duration -= second
+                    }
+                })
+            }
+        };
+        let gone = |p: &mut Project| p.clips.retain(|c| c.id != *"b");
+        let words = |p: &mut Project| p.captions.as_mut().unwrap()[0].duration += second;
+        assert!(!read);
+        for nested in [false, true] {
+            assert!(met(&news, nested, &slides).is_none() && met(&news, nested, &trims("a")).is_none());
+            let (what, how) = met(&news, nested, &trims("b")).expect("met");
+            assert!(what == "Ann: work 1" && how.starts_with("list_clips"), "{what} {how}");
+            assert!(met(&news, nested, &gone).is_some());
+            assert!(met(&news, nested, &words).is_some_and(|(_, how)| how == "list_markers_and_captions"));
+        }
+        // Read in the one, it is still not in the other; and where very much was done, all of it counts.
+        look(&mut news, "list_clips", json!({}), &[], json!({ "clips": [] }));
+        assert!(met(&news, false, &gone).is_none() && met(&news, true, &gone).is_some());
+        news.more.insert((Vec::new(), What::Clips), 1);
+        assert!(met(&news, false, &trims("a")).is_some_and(|(what, _)| what == VERY_MANY));
+        assert!(met(&news, false, &slides).is_none());
+        // Bins are told apart by their names.
+        let bins = |names: &[&str]| {
+            let mut p = b.to_project();
+            p.bins = Some(names.iter().map(|n| n.to_string()).collect());
+            ValidProject::check(p).expect("valid")
+        };
+        let (none, one, two, other) = (bins(&["A"]), bins(&["A", "B"]), bins(&["A"]), bins(&["A", "B", "C"]));
+        let mut news = News::default();
+        news.add(&Change::between(&none, &one), &note(1), &none, &one);
+        let met = |now: &ValidProject, upto| news.met_by(&Change::between(&one, now), &one, now, upto).is_some();
+        assert!(met(&two, 1) && !met(&two, 0) && !met(&other, 1));
     }
 
     /// What is not there any more is in no list: it has been seen that it is gone where a whole

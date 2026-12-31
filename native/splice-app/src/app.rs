@@ -1677,6 +1677,13 @@ impl SpliceApp {
         }
     }
 
+    /// What comes before each frame, also before one that is not drawn.
+    pub fn logic(&mut self, ctx: &egui::Context) {
+        // (Of a hidden window the pointer is as it was when it was last shown.)
+        let hands_off = ctx.input(|i| i.viewport().visible() != Some(false) && hands_on(i));
+        self.unseen_frame(ctx, hands_off);
+    }
+
     /// One frame of the interface.
     pub fn frame(&mut self, ui: &mut Ui) {
         let started = Instant::now();
@@ -1694,8 +1701,8 @@ impl SpliceApp {
         self.take_writes();
         self.take_export();
         self.take_interchange();
-        let hands_off = ctx.input(|i| i.pointer.any_down());
-        self.together_frame(Some(&ctx), hands_off || ctx.input(|i| i.pointer.any_released()));
+        let hands_off = ctx.input(hands_on);
+        self.together_frame(Some(&ctx), hands_off);
         self.take_assistant(Some(&ctx), hands_off);
         self.take_outside(hands_off);
         phases.mark("background results");
@@ -2303,6 +2310,12 @@ impl SpliceApp {
         };
         self.leave_for(then);
     }
+}
+
+/// Whether the user is in the middle of something with the pointer: nobody else changes anything then.
+/// (A button that was let go now is so too: what it drops is still to be done.)
+fn hands_on(i: &egui::InputState) -> bool {
+    i.pointer.any_down() || i.pointer.any_released()
 }
 
 /// A media item for a probed file.

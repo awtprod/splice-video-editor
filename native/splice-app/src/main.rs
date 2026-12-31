@@ -213,9 +213,7 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        // (Of a hidden window the pointer is as it was when it was last shown.)
-        let hands_off = ctx.input(|i| i.viewport().visible() != Some(false) && i.pointer.any_down());
-        self.app.unseen_frame(ctx, hands_off);
+        self.app.logic(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

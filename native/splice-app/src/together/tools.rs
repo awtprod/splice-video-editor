@@ -8,8 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use splice_model::Time;
+use splice_model::change::Change;
+use splice_model::{Time, ValidProject};
 use splice_together::line::Invitation;
+use splice_together::seat::{Lost, Moved};
 use splice_together::words::{Ask, Claim, HOST};
 
 use super::{find, who};
@@ -21,6 +23,17 @@ use crate::mcp::{Job, protocol};
 
 /// The longest an agent waits for the project to be saved.
 const SAVES: Duration = Duration::from_secs(40);
+
+/// The tools that are about nothing an agent could have read wrongly.
+const NOT_READ: [&str; 3] = ["undo", "release_work", "save_project"];
+
+/// The answer to a call that is not done, as something `it` is about was changed: `what`, and `how` that is
+/// read again.
+fn unread(it: &str, (what, how): (String, String)) -> String {
+    format!(
+        "Nothing was done, because {it} has changed since you last read it. {what}. Read it again with {how}, then call this once more for how it is now."
+    )
+}
 
 /// Which project an agent joins.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -68,6 +81,9 @@ pub struct AsAgent {
     pub(super) removed: bool,
     /// What it is at.
     pub(super) doing: String,
+    /// The project that its call began with, or goes on with, and how much had been done in it by then. (None
+    /// while an open nested sequence does not write back.)
+    knew: Option<(ValidProject, u64)>,
 }
 
 impl AsAgent {
@@ -380,16 +396,40 @@ impl SpliceApp {
         let tool = job.tool;
         let looks = matches!(tool.kind, Kind::Look | Kind::Picture);
         at.news.call(job.came, tool.name, &job.args, &nests);
-        // (These are about nothing that it could have read wrongly.)
-        let always = looks || ["undo", "release_work", "save_project"].contains(&tool.name);
         let changes = tool.kind == Kind::Change;
-        if !always && let Some((what, how)) = at.news.concerns(tool.name, &job.args, &nests, changes) {
-            return Some(format!(
-                "Nothing was done, because what this call is about has changed since you last read it. {what}. Read it again with {how}, then call this once more for how it is now."
-            ));
+        if !looks
+            && !NOT_READ.contains(&tool.name)
+            && let Some(what) = at.news.concerns(tool.name, &job.args, &nests, changes)
+        {
+            return Some(unread("what this call is about", what));
         }
         a.doing.clone_from(&job.says);
+        a.knew = self.doc.root_project().ok().map(|p| (p, at.news.all()));
         None
+    }
+
+    /// What an agent's call has done until now is taken back if it is about something that others have
+    /// done and the agent has not read: why, then. (A clip that is put somewhere can be over another
+    /// one that the call did not name.) What others did while it was at it, as when it listened to a clip
+    /// for long, is only in its way where the two do not go together.
+    pub(crate) fn unread_together(&mut self, job: &Job) -> Option<String> {
+        let a = self.together.agent.as_mut()?;
+        let at = self.together.at.as_deref().filter(|_| !NOT_READ.contains(&job.tool.name))?;
+        // (What does not write back goes nowhere yet.)
+        let (was, now) = (at.seat.seen(), self.doc.root_project().ok()?);
+        let knew = a.knew.replace((now.clone(), at.news.all()));
+        if at.news.is_read() {
+            return None;
+        }
+        let change = Change::between(was, &now);
+        let upto = knew.as_ref().filter(|(p, _)| change.on(p).is_ok()).map_or(u64::MAX, |(_, n)| *n);
+        let what = at.news.met_by(&change, was, &now, upto)?;
+        let back = Change::between(&now, was);
+        // (As if the others had not let it in: nothing of it stays, nor can it be done again.)
+        self.take_in(Moved { change: back.clone(), lost: Some(Lost { why: what.0.clone(), back }) });
+        self.begins_together();
+        let more = " Nor is what you did in the nested sequence before that and that had not reached the others.";
+        Some(unread("something that it would change", what) + if knew.is_none() { more } else { "" })
     }
 
     /// What an agent's call came to, once what it did has reached the project that all work in:

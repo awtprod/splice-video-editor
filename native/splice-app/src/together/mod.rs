@@ -16,6 +16,7 @@ pub mod tools;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -149,13 +150,11 @@ struct Host {
     save_next: Option<Who>,
     /// The others are held up ([`Ask::Hold`]): the project is about to be left.
     holds: bool,
-    /// How often others have changed something, and how often when it was last clear what becomes
-    /// of unsaved work: there was none, or the user has said so.
-    came: u64,
-    settled: u64,
-    /// The same when the user was asked about unsaved work last.
-    asked: u64,
 }
+
+/// What the open project is like: how each open sequence was edited last ([`Editor::state`]), and how
+/// often others had changed something.
+type Mark = (Vec<Arc<()>>, u64);
 
 #[derive(Default)]
 pub struct State {
@@ -166,6 +165,12 @@ pub struct State {
     form: panel::Form,
     /// This Splice is an AI agent's, and works only in a project that is shared.
     pub(crate) agent: Option<tools::AsAgent>,
+    /// How often others have changed something, and how often when the user was to give up the open
+    /// project last.
+    came: u64,
+    asked: u64,
+    /// The project whose unsaved work may go: the user has said so, or it is being saved for that.
+    settled: Option<Mark>,
 }
 
 impl State {
@@ -343,7 +348,7 @@ impl SpliceApp {
         posted.write(&sharing.invitation().here());
         let mut at = Shared::new(way, seat);
         at.members = vec![Member { id: HOST, name: self.together_name(), agent: false, place: Place::default() }];
-        at.host = Some(Host { sharing, posted, file, save_next: None, holds: false, came: 0, settled: 0, asked: 0 });
+        at.host = Some(Host { sharing, posted, file, save_next: None, holds: false });
         self.together.at = Some(Box::new(at));
         self.notify("This project is shared now: others on this computer can join it.");
         Ok(())
@@ -474,11 +479,6 @@ impl SpliceApp {
         }
     }
 
-    /// The host's side of the project that is shared here.
-    fn as_host(&mut self) -> Option<&mut Host> {
-        self.together.at.as_deref_mut()?.host.as_mut()
-    }
-
     /// Whether `then` only asks what is to be opened: the open project stays until that is chosen.
     fn chooses(then: &Then) -> bool {
         match then {
@@ -523,27 +523,32 @@ impl SpliceApp {
         }
     }
 
+    fn mark(&mut self) -> Mark {
+        (self.doc.editors().map(|e| e.state().clone()).collect(), self.together.came)
+    }
+
     /// It is clear what becomes of all unsaved work that is there now, also the others'.
     pub(crate) fn together_settled(&mut self) {
-        self.as_host().into_iter().for_each(|h| h.settled = h.came);
+        self.together.settled = Some(self.mark());
     }
 
-    /// Whether others have done something since that is not saved.
+    /// Whether there is unsaved work of which that is not clear: somebody has done something since, or
+    /// the project was somebody else's until now, who had it.
     fn unsettled(&mut self) -> bool {
-        self.doc.dirty() && self.as_host().is_some_and(|h| h.came > h.settled)
+        let now = self.mark();
+        let alike = |a: &Mark| a.1 == now.1 && a.0.iter().map(Arc::as_ptr).eq(now.0.iter().map(Arc::as_ptr));
+        self.doc.dirty() && !self.together.settled.as_ref().is_some_and(alike)
     }
 
-    /// How often others have changed something that is not saved since the user was asked about that.
+    /// How often others have changed something that is not saved since the user was to give it up.
     pub(crate) fn others_since_asked(&self) -> u64 {
-        if !self.doc.dirty() {
-            return 0;
-        }
-        self.together.at.as_ref().and_then(|at| at.host.as_ref()).map_or(0, |h| h.came - h.asked)
+        if self.doc.dirty() { self.together.came - self.together.asked } else { 0 }
     }
 
-    /// The user is asked now whether unsaved work may go.
+    /// The user goes for something for which the open project is given up: whatever they were asked, and
+    /// said, about unsaved work was before.
     pub(crate) fn together_asks(&mut self) {
-        self.as_host().into_iter().for_each(|h| h.asked = h.came);
+        (self.together.asked, self.together.settled) = (self.together.came, None);
     }
 
     /// In somebody else's project that is given up for `then`: whether what was done here last did not
@@ -566,13 +571,14 @@ impl SpliceApp {
     }
 
     /// Whether the open project can be given up for `then`. (Whether its unsaved work may go has
-    /// been asked.) Not if others have done more since: it is to be asked again, while they go on.
+    /// been asked, if there was any.) Not if there is more now: it is to be asked again
+    /// ([`SpliceApp::ask_again`]), while the others go on.
     pub(crate) fn together_lets_go(&mut self, then: &Then) -> bool {
         if self.work_stays_behind(then) {
             return false;
         }
         self.together_waits(then);
-        let asks = self.as_host().is_some_and(|h| h.holds) && self.unsettled();
+        let asks = self.unsettled();
         if asks {
             self.together_goes_on();
         }
@@ -580,12 +586,12 @@ impl SpliceApp {
     }
 
     /// Goes on with `then`, for which unsaved work was asked about before something else was
-    /// chosen. If others have worked on since, it is asked again.
+    /// chosen. If there is more by now, it is asked again.
     pub(crate) fn chosen_for(&mut self, then: Then) {
         if self.together_lets_go(&then) {
             self.pending.extend(then.command());
         } else {
-            self.leave_for(then);
+            self.ask_again(then);
         }
     }
 
@@ -607,7 +613,7 @@ impl SpliceApp {
     pub(crate) fn together_exit(&mut self) {
         self.together.joining = None;
         self.together_waits(&Then::Quit);
-        if self.unsettled() {
+        if self.shares() && self.unsettled() {
             // (Nobody was asked about that: it is kept for the next start.)
             self.discard_on_exit = false;
         }
@@ -806,7 +812,7 @@ impl SpliceApp {
 
     /// Lays into the open sequences what the others did.
     fn take_in(&mut self, moved: Moved) {
-        self.as_host().filter(|_| !moved.change.is_empty()).into_iter().for_each(|h| h.came += 1);
+        self.together.came += u64::from(!moved.change.is_empty());
         if !moved.change.is_empty()
             && let Err(clash) = self.absorb(&moved.change)
         {

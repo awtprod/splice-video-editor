@@ -582,7 +582,7 @@ impl SpliceApp {
                         }
                         self.close_now = true;
                     } else {
-                        self.leave_for(crate::dialogs::Then::Quit);
+                        self.ask_again(crate::dialogs::Then::Quit);
                     }
                 }
             });

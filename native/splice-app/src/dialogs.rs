@@ -1012,7 +1012,7 @@ impl SpliceApp {
             return;
         }
         if !self.together_lets_go(&then) {
-            return self.leave_for(then);
+            return self.ask_again(then);
         }
         match then {
             Then::Quit => self.close_now = true,
@@ -1397,7 +1397,7 @@ impl SpliceApp {
                         // (The user may have been away.)
                         let times = if more == 1 { "once".into() } else { format!("{more} times") };
                         ui.strong(format!(
-                            "Others have changed it {times} since this was asked. That is lost too if you do not save."
+                            "Others have changed it {times} meanwhile. That is lost too if you do not save."
                         ));
                     }
                     ui.horizontal(|ui| {

@@ -95,6 +95,11 @@ impl Seat {
         &self.settled
     }
 
+    /// That with what is on its way there: the project as it was when something was sent last.
+    pub fn seen(&self) -> &ValidProject {
+        &self.seen
+    }
+
     /// Whether the hub has all of `root`, the project that is open, and has said so.
     pub fn level(&self, root: &ValidProject) -> bool {
         self.sent.is_empty() && !self.astray && ValidProject::ptr_eq(&self.settled, root)

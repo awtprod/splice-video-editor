@@ -407,6 +407,11 @@ impl SpliceApp {
         if self.doc.dirty() && !asked.discard {
             return Err(UNSAVED.into());
         }
+        if asked.discard {
+            // (That was said of all of it, also of what others have done until now.)
+            self.together_waits(&then);
+            self.together_settled();
+        }
         if !self.together_lets_go(&then) && !asked.discard {
             return Err(UNSAVED.into());
         }

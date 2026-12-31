@@ -20,8 +20,9 @@ use splice_app::dialogs::{Dialog, Then};
 use splice_app::document::{Document, find_recoveries, relative_to};
 use splice_app::keymap::Action;
 use splice_app::together::{Do, find};
-use splice_model::{ClipId, ValidProject};
-use splice_together::words::HOST;
+use splice_model::{ClipId, Time, ValidProject};
+use splice_together::session::share;
+use splice_together::words::{Ask, HOST, Tell};
 
 fn clips_on_v1(p: &ValidProject) -> usize {
     p.clips.iter().filter(|c| c.track.to_string() == "V1").count()
@@ -201,6 +202,40 @@ fn others_go_on_when_the_project_stays_in_a_window_nobody_sees() {
     goes_on(&mut host, &mut guest, 1.5);
 }
 
+/// The same where it is the assistant that opens the other project.
+#[test]
+fn others_go_on_when_what_the_assistant_opens_cannot_be_read_and_nobody_sees_the_window() {
+    let dir = common::scratch("together-unseen-assistant");
+    let mut host = with_clips(&dir);
+    host.run(Command::SaveAs(dir.join("film.splice"))).expect("saved");
+    common::settle(&mut host);
+    together(&mut host, Do::Share);
+    let mut guest = joined(&dir, &mut host);
+    let broken = dir.join("cut.fcpxml");
+    std::fs::write(&broken, "<fcpxml").unwrap();
+    let opens = Says::Answer("", vec![("open_project", json!({ "path": broken }))]);
+    let service = Stand::start(Form::Claude, vec![opens, Says::Answer("No.", vec![])]);
+    talk_to(&mut host, &service, Form::Claude);
+    host.prefs.assistant.at_once = true;
+    host.take_assistant(None, false);
+    host.tell_assistant("Open the timeline", false).expect("sent");
+    let late = Instant::now() + Duration::from_secs(30);
+    while host.doc.editor.edit_block.is_none() {
+        assert!(Instant::now() < late, "it opens nothing: {}", said(&host));
+        // (That it may read that file is asked first.)
+        if !host.agent.asked().is_empty() {
+            host.answer_assistant(true, false);
+        }
+        host.take_assistant(None, false);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let before = count(&guest);
+    split(&mut guest, 1.0);
+    until(&mut [&mut host, &mut guest], "their going on", |a| count(a[1]) > before);
+    same(&mut [&mut host, &mut guest]);
+    assert!(host.doc.editor.edit_block.is_none());
+}
+
 /// What somebody did in another's project while nothing could reach it is asked about like unsaved work
 /// before they open something else.
 #[test]
@@ -245,6 +280,38 @@ fn who_goes_elsewhere_is_asked_about_what_has_not_arrived() {
     assert_eq!(clips_on_v1(Document::open(&copy).expect("it opens").project()), clips_on_v1(&mine));
     until(&mut [&mut host], "their being gone", |a| a[0].together.at.as_ref().unwrap().members.len() == 1);
     assert_eq!(clips(&host, "V1").len() + 1, clips_on_v1(&mine));
+}
+
+/// The host is held up with something else, and stops sharing in the very moment that is waited for a
+/// word from there.
+#[test]
+fn who_goes_elsewhere_is_asked_too_when_the_sharing_ends_just_then() {
+    let dir = common::scratch("together-just-then");
+    let other = dir.join("other.splice");
+    Document::new("Other", 1920, 1080, splice_model::FrameRate::new(25, 1).unwrap()).save(Some(&other)).expect("saved");
+    let film = root(&with_clips(&dir));
+    let (sharing, way, _seat) = share(&film, "Host", None, std::sync::Arc::new(|| {})).expect("shared");
+    let mut guest = common::app(&dir);
+    together(&mut guest, Do::Join(Box::new(sharing.invitation())));
+    until(&mut [&mut guest], "joining", |a| a[0].together.at.is_some());
+    way.say(Ask::Hold(true));
+    let late = Instant::now() + Duration::from_secs(30);
+    while !matches!(way.next(), Ok(Some(Tell::Held))) {
+        assert!(Instant::now() < late, "it is not held up");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    split(&mut guest, 0.5);
+    let mine = root(&guest);
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        drop((way, sharing));
+    });
+    guest.request_open(Some(other.clone()));
+    ends.join().unwrap();
+    assert!(guest.together.at.is_none(), "it has ended meanwhile");
+    assert_eq!(asked_to_save(&guest), Some(Then::Open(other)));
+    guest.run_pending();
+    assert!(root(&guest) == mine && guest.doc.dirty());
 }
 
 /// The same with what was done in a nested sequence that cannot be written back into the project.
@@ -456,8 +523,11 @@ fn files_of_one_name_are_not_mixed_up_by_two_copies() {
         std::fs::create_dir_all(card).unwrap();
         std::fs::copy(of, card.join("C0001.mov")).unwrap();
     }
-    maker.run(Command::Import(cards.iter().map(|c| c.join("C0001.mov")).collect())).expect("import");
-    common::wait_probes(&mut maker);
+    for card in &cards {
+        // (One after the other: which of two is read first is anybody's guess.)
+        maker.run(Command::Import(vec![card.join("C0001.mov")])).expect("import");
+        common::wait_probes(&mut maker);
+    }
     let first = maker.doc.project().media[0].id.to_string();
     call(&mut maker, "add_clip", json!({ "media": first, "mode": "append" }));
     let (mut host, _) = from_its_folder(&dir, maker);
@@ -651,6 +721,161 @@ fn an_agent_looks_again_before_it_changes_what_others_have_changed() {
             std::thread::sleep(Duration::from_millis(20));
         }
     });
+    drop(c);
+    meanwhile(&mut [&mut host], move || t.join().unwrap()).expect("a clean end");
+}
+
+/// What a call does can be about more than what it names: what it hits is what counts.
+#[test]
+fn an_agent_does_not_hit_what_it_has_not_read_either() {
+    let dir = common::scratch("together-hits");
+    let mut host = sharing(&dir);
+    let caption = json!({ "captions": [{ "text": "Late", "start": 5.0, "end": 5.5 }] });
+    call(&mut host, "add_captions", caption);
+    let v1 = clips(&host, "V1");
+    let media = host.doc.project().clip(&v1[0]).unwrap().media_id.as_ref().unwrap().to_string();
+    let title = |a: &SpliceApp, text: &str| {
+        a.doc.project().clips.iter().find(|c| c.title.as_deref() == Some(text)).map(|c| c.id.to_string())
+    };
+    let (mut c, t) = agent(&host.config_dir, "Claude");
+    let me = |a: &SpliceApp| a.together.at.as_ref().unwrap().did.iter().filter(|d| d.who == HOST).count();
+    // Does something here, and says how much was done in all once it counts.
+    let also = |host: &mut SpliceApp, name: &str, args: Value| {
+        let before = me(host);
+        call(host, name, args);
+        host.doc.editor.end_joined();
+        until(&mut [host], "the host's work", |a| me(a[0]) > before);
+        count(host)
+    };
+    let stopped = |r: Result<Value, String>, by: &str| {
+        let e = r.expect_err("it is stopped");
+        assert!(e.contains("Nothing was done") && e.contains(by) && e.contains("list_clips"), "{e}");
+    };
+    // Somebody puts a title where a long clip would come to lie that is put down before it.
+    let mut c = meanwhile(&mut [&mut host], move || (parts(c.call("list_clips", json!({}))), c).1);
+    let n = also(&mut host, "add_title", json!({ "text": "ANNA", "at": 1.0, "length": 0.5 }));
+    let anna = title(&host, "ANNA").expect("there");
+    let on = host.doc.project().clip(&anna).unwrap().track.to_string();
+    let over = json!({ "media": media, "mode": "overwrite", "at": 0.4, "track": on, "without_sound": true });
+    let before = root(&host);
+    let long = over.clone();
+    let mut c = meanwhile(&mut [&mut host], move || {
+        knows(&mut c, n);
+        stopped(c.call("add_clip", long.clone()), "ANNA");
+        stopped(c.call("add_clip", long), "ANNA");
+        c
+    });
+    assert!(root(&host) == before, "nothing of it is there");
+
+    // Its words are changed: no time names it, and a range taken out goes through it.
+    let mut c = meanwhile(&mut [&mut host], move || (parts(c.call("list_clips", json!({}))), c).1);
+    let n = also(&mut host, "set_title", json!({ "clip": anna, "text": "ANNA B" }));
+    let before = root(&host);
+    let cut = |a: f64, b: f64| json!({ "ranges": [{ "from": a, "to": b }], "ripple": true });
+    let mut c = meanwhile(&mut [&mut host], move || {
+        knows(&mut c, n);
+        stopped(c.call("remove_ranges", cut(0.9, 1.6)), "Host");
+        stopped(c.call("split", json!({ "at": [1.2] })), "Host");
+        // (That was not there for long enough to be undone, or done again.)
+        for what in ["undo", "redo"] {
+            let e = c.call("undo", json!({ "what": what })).expect_err("nothing to do");
+            assert!(e.starts_with(&format!("Nothing to {what}")), "{e}");
+        }
+        c
+    });
+    assert!(root(&host) == before, "nothing of it is there");
+
+    // What only comes earlier with that is not hit: neither the title nor the words said there.
+    let late = root(&host).captions.as_ref().unwrap()[0].id.clone().unwrap();
+    let n = also(&mut host, "change_caption", json!({ "caption": late, "text": "Later" }));
+    let mut c = meanwhile(&mut [&mut host], move || {
+        knows(&mut c, n);
+        parts(c.call("remove_ranges", cut(0.2, 0.4)));
+        c
+    });
+    let p = root(&host);
+    let now = p.clip(&anna).expect("there");
+    let near = |t: Time, s: f64| (t.as_secs_f64() - s).abs() < 0.05;
+    assert!(now.title.as_deref() == Some("ANNA B") && near(now.start, 0.8), "{now:?}");
+    let words = &p.captions.as_ref().unwrap()[0];
+    assert!(words.text == "Later" && near(words.start, 4.8), "{words:?}");
+
+    // Once it has read that, it does what it wants to; and takes that back as its own.
+    let c = meanwhile(&mut [&mut host], move || {
+        parts(c.call("list_clips", json!({})));
+        parts(c.call("add_clip", over));
+        parts(c.call("undo", json!({ "what": "undo" })));
+        c
+    });
+    assert!(root(&host).clip(&anna).is_some());
+    drop(c);
+    meanwhile(&mut [&mut host], move || t.join().unwrap()).expect("a clean end");
+}
+
+/// What an agent has to listen to for long is not begun again for anything that somebody does with it
+/// meanwhile; but what it comes to is stopped like all else by what the agent has not read.
+#[test]
+fn what_an_agent_finds_after_listening_goes_with_what_others_did_meanwhile() {
+    let dir = common::scratch("together-listens");
+    let long = dir.join("long.wav");
+    let sound = ["-f", "lavfi", "-i", "sine=frequency=300:duration=90", "-ar", "48000", long.to_str().unwrap()];
+    splice_testmedia::ffmpeg(&sound);
+    let mut host = with_clips(&dir);
+    host.run(Command::Import(vec![long.clone()])).expect("import");
+    common::wait_probes(&mut host);
+    let media = common::media_id(&host, &long).to_string();
+    call(&mut host, "add_clip", json!({ "media": media, "mode": "overwrite", "at": 0.0, "track": "A2" }));
+    host.doc.editor.end_joined();
+    together(&mut host, Do::Share);
+    let id = clips(&host, "A2")[0].clone();
+    let (mut c, t) = agent(&host.config_dir, "Claude");
+    let busy = |a: &SpliceApp| a.together.at.as_ref().unwrap().others().any(|m| !m.place.doing.is_empty());
+    // (As often as it takes: it may have listened to the end before the other change is there.)
+    let mut met = false;
+    for n in 0..10 {
+        c = meanwhile(&mut [&mut host], move || (parts(c.call("list_clips", json!({}))), c).1);
+        until(&mut [&mut host], "its being done", |a| !busy(a[0]));
+        let (before, volume, clip) = (count(&host), root(&host).clip(&id).unwrap().volume, id.clone());
+        let work = std::thread::spawn(move || {
+            let got = c.call("normalize_sound", json!({ "clips": [clip], "loudness": -30 + n }));
+            (c, got)
+        });
+        until(&mut [&mut host], "its listening", |a| busy(a[0]) || work.is_finished());
+        call(&mut host, "move_clips", json!({ "moves": [{ "clip": id, "start": 1 + n }] }));
+        until(&mut [&mut host], "the answer", |_| work.is_finished());
+        let got;
+        (c, got) = work.join().unwrap();
+        parts(got);
+        until(&mut [&mut host], "both", |a| count(a[0]) == before + 2);
+        let p = root(&host);
+        let now = p.clip(&id).unwrap();
+        assert!(now.volume != volume && (now.start.as_secs_f64() - f64::from(1 + n)).abs() < 0.05, "{now:?}");
+        met = host.together.at.as_ref().unwrap().did[before].who == HOST;
+        if met {
+            break;
+        }
+    }
+    assert!(met, "it has always listened to the end already");
+
+    // It names the tracks, but not that it changes the mix of one.
+    let before = count(&host);
+    call(&mut host, "set_track", json!({ "track": "A2", "gain": 50 }));
+    until(&mut [&mut host], "the host's work", |a| count(a[0]) > before);
+    let (n, was) = (count(&host), root(&host));
+    let c = meanwhile(&mut [&mut host], move || {
+        knows(&mut c, n);
+        let duck = json!({ "music": "A2", "speech": "A1" });
+        let e = c.call("duck_music", duck.clone()).expect_err("it is stopped");
+        assert!(e.contains("Nothing was done") && e.contains("get_project"), "{e}");
+        parts(c.call("get_project", json!({})));
+        let (did, _) = parts(c.call("duck_music", duck));
+        assert_eq!(did["done"], true, "{did}");
+        c
+    });
+    until(&mut [&mut host], "the ducking", |a| count(a[0]) > n);
+    let mix = |p: &ValidProject| serde_json::to_value(&p.track_mix.as_ref().unwrap()["-2"]).unwrap();
+    let (was, now) = (mix(&was), mix(&root(&host)));
+    assert!(was["gain"] == now["gain"] && was != now, "{was} {now}");
     drop(c);
     meanwhile(&mut [&mut host], move || t.join().unwrap()).expect("a clean end");
 }
