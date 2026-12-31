@@ -5,22 +5,16 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
-use crate::schema::{Lut, Media, Project};
+use crate::schema::{Clip, Extra, Lut, LutCurve, Media, Project};
+
+/// What a LUT is replaced by (`None`: it stays).
+pub(crate) type Instead<'a> = &'a mut dyn FnMut(&Arc<Lut>) -> Option<Arc<Lut>>;
 
 /// Calls `f` on every LUT of `p` and of its nested sequences, putting what it returns in place.
-fn replace(p: &mut Project, f: &mut dyn FnMut(&Arc<Lut>) -> Option<Arc<Lut>>) {
-    for item in &mut p.media {
-        if let Some(l) = item.input_lut.as_ref().and_then(&mut *f) {
-            Arc::make_mut(item).input_lut = Some(l);
-        }
-        if item.nested_project.as_deref().is_some_and(any)
-            && let Some(n) = Arc::make_mut(item).nested_project.as_deref_mut()
-        {
-            replace(n, f);
-        }
-    }
+pub(crate) fn replace(p: &mut Project, f: Instead) {
+    p.media.iter_mut().for_each(|item| in_media(item, f));
     p.clips.for_each_mut(|c| {
         if let Some(l) = c.color.as_ref().and_then(|c| c.lut.as_ref()).and_then(&mut *f)
             && let Some(color) = &mut c.to_mut().color
@@ -28,6 +22,46 @@ fn replace(p: &mut Project, f: &mut dyn FnMut(&Arc<Lut>) -> Option<Arc<Lut>>) {
             color.lut = Some(l);
         }
     });
+}
+
+/// [`replace`] for a media item.
+pub(crate) fn in_media(item: &mut Arc<Media>, f: Instead) {
+    if let Some(l) = item.input_lut.as_ref().and_then(&mut *f) {
+        Arc::make_mut(item).input_lut = Some(l);
+    }
+    if item.nested_project.as_deref().is_some_and(any)
+        && let Some(n) = Arc::make_mut(item).nested_project.as_deref_mut()
+    {
+        replace(n, f);
+    }
+}
+
+/// [`replace`] for a clip.
+pub(crate) fn in_clip(clip: &mut Arc<Clip>, f: Instead) {
+    if let Some(l) = of_clip(clip).and_then(f)
+        && let Some(color) = &mut Arc::make_mut(clip).color
+    {
+        color.lut = Some(l);
+    }
+}
+
+/// A clip's LUT.
+pub(crate) fn of_clip(c: &Clip) -> Option<&Arc<Lut>> {
+    c.color.as_ref()?.lut.as_ref()
+}
+
+/// Calls `f` on every LUT of `p` and of its nested sequences.
+pub(crate) fn each(p: &Project, f: &mut dyn FnMut(&Arc<Lut>)) {
+    p.media.iter().for_each(|m| each_of_media(m, f));
+    p.clips.iter().filter_map(|c| of_clip(c)).for_each(f);
+}
+
+/// Calls `f` on every LUT of a media item.
+pub(crate) fn each_of_media(m: &Media, f: &mut dyn FnMut(&Arc<Lut>)) {
+    m.input_lut.iter().for_each(&mut *f);
+    if let Some(n) = &m.nested_project {
+        each(n, f);
+    }
 }
 
 fn any(p: &Project) -> bool {
@@ -45,6 +79,59 @@ fn digest(l: &Lut) -> u64 {
         v.to_bits().hash(&mut h);
     }
     h.finish()
+}
+
+/// The field of a [`stand_in`] that says what it stands for.
+const NAME: &str = "standsFor";
+
+/// What a LUT is called where its samples are left out ([`stand_in`]): the same for equal ones, on
+/// every computer.
+pub(crate) fn name(l: &Arc<Lut>) -> String {
+    // By address, which no other LUT gets while the weak reference is held. (And a LUT that somebody
+    // holds weakly is copied before it is changed.)
+    type Known = HashMap<usize, (Weak<Lut>, String)>;
+    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
+    if let Some(name) = stands_for(l) {
+        return name.to_owned();
+    }
+    let at = Arc::as_ptr(l) as usize;
+    let known = || KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, name)) = known().get(&at) {
+        return name.clone();
+    }
+    let name = content(l);
+    let mut known = known();
+    if known.len() >= 64 {
+        known.retain(|_, (l, _)| l.strong_count() > 0);
+    }
+    known.insert(at, (Arc::downgrade(l), name.clone()));
+    name
+}
+
+/// A number of 128 bits for all that is in a LUT, as text. (Its samples are most of it.)
+fn content(l: &Lut) -> String {
+    let curve = l.curve.as_ref();
+    let bare = curve.map(|c| LutCurve { data: Vec::new(), ..c.clone() });
+    let rest = Lut { data: Vec::new(), curve: bare, extra: l.extra.clone(), ..*l };
+    let mut h = [crate::change::sum(&crate::change::json(&rest)), 0x9e37_79b9_7f4a_7c15];
+    let samples = l.data.iter().chain(curve.iter().flat_map(|c| &c.data));
+    // (Minus nought is nought. Where the curve begins follows from the size.)
+    for v in samples.map(|v| (v + 0.0).to_bits()) {
+        h[0] = (h[0] ^ v).wrapping_mul(0xd6e8_feb8_6659_fd93).rotate_left(29);
+        h[1] = (h[1] ^ v).wrapping_mul(0xc2b2_ae3d_27d4_eb4f).rotate_left(31);
+    }
+    format!("{:016x}{:016x}", h[0], h[1] ^ (h[0] >> 32))
+}
+
+/// A LUT without its samples, which only says which one it stands for.
+pub(crate) fn stand_in(l: &Arc<Lut>) -> Arc<Lut> {
+    let extra = Extra::from_iter([(NAME.to_owned(), name(l).into())]);
+    Arc::new(Lut { size: 0, data: Vec::new(), domain_min: None, domain_max: None, curve: None, extra })
+}
+
+/// The [`name`] of the LUT that this one stands for.
+pub(crate) fn stands_for(l: &Lut) -> Option<&str> {
+    if l.size == 0 { l.extra.get(NAME)?.as_str() } else { None }
 }
 
 /// Makes equal LUTs of a project one, after it is read from a file.

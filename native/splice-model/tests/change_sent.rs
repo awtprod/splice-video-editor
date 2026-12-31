@@ -1,0 +1,509 @@
+//! Changes that were written out and read again (`splice_model::change`), as others get them: they
+//! do the same there as here, are small and quick, and what is accepted makes a project that opens.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::{Value, json};
+use splice_model::change::{Change, Whole, Why};
+use splice_model::edit::ops::{self, ClipPatch};
+use splice_model::edit::project_ops::{self, ClipLook};
+use splice_model::edit::session::Editor;
+use splice_model::edit::{Ids, nest};
+use splice_model::migrate::{ImportOptions, import_reference, open_native, save_native};
+use splice_model::schema::{Lut, Project, SCHEMA_VERSION, TrackRef};
+use splice_model::{ClipId, MediaId, Time, ValidProject};
+
+/// Three clips of ten seconds one after another on V1, one alone on V2, and a camera's film that has
+/// two sound streams.
+fn base() -> ValidProject {
+    let clip = |id: &str, track: i64, start: i64| json!({"id": id, "mediaId": "m", "type": "video", "track": track, "start": start, "duration": 10, "in": 5});
+    let v = json!({"name": "P", "width": 1920, "height": 1080, "fps": 25,
+        "media": [{"id": "m", "name": "Interview", "src": "/a.mov", "type": "video", "duration": 60},
+            {"id": "cam", "name": "Cam", "src": "/c.mxf", "type": "video", "duration": 60, "audioChannels": 2, "audioStreams": 2}],
+        "clips": [clip("a", 1, 0), clip("b", 1, 10), clip("c", 1, 20), clip("over", 2, 40)]});
+    import_reference(&v, ImportOptions::default()).and_then(|i| i.valid()).expect("valid")
+}
+
+fn session(p: &ValidProject, who: &str) -> Editor {
+    let mut e = Editor::new(p.clone());
+    e.ids = Ids::counter(who);
+    e
+}
+
+fn sent(c: &Change) -> Change {
+    serde_json::from_str(&serde_json::to_string(c).unwrap()).unwrap()
+}
+
+/// What differs, as somebody else gets it.
+fn between(was: &ValidProject, now: &ValidProject) -> Change {
+    sent(&Change::between(was, now))
+}
+
+fn read(v: Value) -> Change {
+    serde_json::from_value(v).expect("a change")
+}
+
+fn written(p: &Project) -> Value {
+    serde_json::to_value(Project { duration: None, ..p.clone() }).unwrap()
+}
+
+fn look(e: &mut Editor, clip: &str, look: &ClipLook) {
+    assert!(e.apply(|p, ctx, _| project_ops::set_clip_look(p, clip, look, ctx)).expect("an edit"));
+}
+
+fn opacity(v: f64) -> ClipLook {
+    ClipLook { opacity: Some(v), ..Default::default() }
+}
+
+fn volume(e: &mut Editor, clip: &str, v: f64) {
+    let patch = ClipPatch { volume: Some(v), ..Default::default() };
+    assert!(e.apply(|p, ctx, _| ops::update_clip(p, clip, &patch, ctx)).expect("an edit"));
+}
+
+fn delete(e: &mut Editor, clip: &str) {
+    assert!(e.apply(|p, ctx, ids| ops::delete_clips(p, &[ClipId::from(clip)], false, ctx, ids)).expect("an edit"));
+}
+
+/// `base` with clips "a" and "b" nested, and the item they are in.
+fn with_a_nest() -> (ValidProject, MediaId) {
+    let p = base();
+    let mut e = session(&p, "n");
+    let mut taken = Default::default();
+    nest::all_ids(&p, &mut taken);
+    let clips = [ClipId::from("a"), ClipId::from("b")];
+    let nested = |p: &ValidProject, ctx: ops::Ctx<'_>, ids: &mut Ids| {
+        nest::nest_selection(p, &clips, true, "Opening", 0, &taken, ids, &mut None, ctx)
+    };
+    assert!(e.apply(nested).unwrap());
+    let m = e.project().media.iter().find(|m| m.nested_project.is_some()).unwrap().id.clone();
+    (e.project().clone(), m)
+}
+
+fn inside(p: &ValidProject, m: &MediaId) -> ValidProject {
+    ValidProject::check(p.media_by_id(m).unwrap().nested_project.as_deref().unwrap().clone()).unwrap()
+}
+
+/// A field that is `null` in one's own project is one that is not there in what others got.
+#[test]
+fn a_clip_that_was_sent_is_the_same_clip() {
+    let p = base();
+    let mut me = session(&p, "x");
+    me.time = Time::from_secs(60);
+    assert!(me.apply(|p, ctx, ids| ops::add_to_timeline(p, "cam", ctx, ids)).unwrap());
+    let one = me.project().clone();
+    let theirs = between(&p, &one).on(&p).unwrap();
+    assert!(Change::between(&theirs, &one).is_empty());
+
+    // I take it off again, or undo that I put it there.
+    let new = one.clips.iter().find(|c| c.media_id.as_deref() == Some("cam")).unwrap().id.to_string();
+    delete(&mut me, &new);
+    assert_eq!(between(&one, me.project()).on(&theirs).expect("it is as it was").clips.len(), 4);
+    // They take it off, and I get that.
+    let mut ben = session(&theirs, "y");
+    delete(&mut ben, &new);
+    let mut mine = session(&one, "z");
+    mine.absorb(&between(&theirs, ben.project())).expect("it is as it was");
+    assert_eq!(mine.project().clips.len(), 4);
+}
+
+#[test]
+fn a_field_that_is_null_is_not_there() {
+    let p = base();
+    let with = |v: Option<Value>, in_clip: bool| {
+        let mut q = p.to_project();
+        if let Some(v) = v {
+            if in_clip {
+                let mut c = (**p.clip("a").unwrap()).clone();
+                c.extra.insert("zz".into(), v);
+                q.clips.set(0, Arc::new(c));
+            } else {
+                q.extra.insert("zz".into(), v);
+            }
+        }
+        ValidProject::check(q).unwrap()
+    };
+    for in_clip in [false, true] {
+        let states = [None, Some(Value::Null), Some(json!(1)), Some(json!({"q": null})), Some(json!([null, 1]))];
+        for (a, b) in states.iter().flat_map(|a| states.iter().map(move |b| (a, b))) {
+            let (was, now) = (with(a.clone(), in_clip), with(b.clone(), in_clip));
+            let c = Change::between(&was, &now);
+            assert_eq!(sent(&c), c, "{a:?} to {b:?}");
+            let got = sent(&c).on(&was).unwrap_or_else(|e| panic!("{a:?} to {b:?}: {e}"));
+            assert!(Change::between(&got, &now).is_empty(), "{a:?} to {b:?}");
+        }
+        assert!(Change::between(&with(None, in_clip), &with(Some(Value::Null), in_clip)).is_empty());
+    }
+}
+
+/// `-0.0` and `0.0` are the same number.
+#[test]
+fn minus_nought_is_nought() {
+    let p = base();
+    let mut me = session(&p, "x");
+    volume(&mut me, "a", 0.0);
+    let first = me.project().clone();
+    let patch = ClipPatch { volume: Some(-0.0), color_label: Some("blue".into()), ..Default::default() };
+    assert!(me.apply(|p, ctx, _| ops::update_clip(p, "a", &patch, ctx)).unwrap());
+    let then = me.project().clone();
+    assert!(then.clip("a").unwrap().volume.is_some_and(f64::is_sign_negative));
+    let theirs = between(&first, &then).on(&first).unwrap();
+    delete(&mut me, "a");
+    assert_eq!(between(&then, me.project()).on(&theirs).expect("it is as it was").clips.len(), 3);
+}
+
+/// What others send does not say what version of the format this Splice's project is.
+#[test]
+fn a_project_stays_one_that_opens() {
+    let (p, m) = with_a_nest();
+    let item = written(&p)["media"].as_array().unwrap().iter().find(|x| x["id"] == m.as_str()).unwrap().clone();
+    for version in [json!(999), json!(0), json!(1), json!("x")] {
+        let set = json!({"fields": {"schemaVersion": {"set": [null, version]}}});
+        let mut new = item.clone();
+        new["id"] = json!("another");
+        new["nestedProject"]["schemaVersion"] = version.clone();
+        for c in [
+            set.clone(),
+            json!({"media": {"changed": [[m.as_str(), {"nested": set}]]}}),
+            json!({"media": {"changed": [[m.as_str(), {"fields": {"nestedProject": set}}]]}}),
+            json!({"media": {"added": [[null, new]]}}),
+        ] {
+            let Ok(q) = read(c.clone()).on(&p) else { continue };
+            assert_eq!(q.schema_version, SCHEMA_VERSION, "{c}");
+            let again = open_native(&save_native(&q)).unwrap_or_else(|e| panic!("{c}: {e}"));
+            assert_eq!(written(&again), written(&q), "{c}");
+        }
+    }
+}
+
+#[test]
+fn one_thing_is_told_of_once() {
+    let p = base();
+    let c = written(&p)["clips"][0].clone();
+    let marker = |id: &str, name: &str| json!({"id": id, "name": name, "time": "1"});
+    for twice in [
+        json!({"clips": {"changed": [["a", {"fields": {}}], ["a", {"fields": {}}]]}}),
+        json!({"clips": {"gone": [["a", 1], ["a", 1]]}}),
+        json!({"clips": {"gone": [["a", 1]], "changed": [["a", {"fields": {}}]]}}),
+        json!({"media": {"changed": [["m", {}], ["m", {}]]}}),
+        json!({"fields": {"markers": {"items": {"changed": [["k", {"fields": {}}], ["k", {"fields": {}}]]}}}}),
+    ] {
+        let e = read(twice.clone()).on(&p).expect_err(&twice.to_string());
+        assert_eq!(e.why, Why::Impossible, "{twice}");
+    }
+    // Two new ones by one name are two different ones.
+    let mut other = c.clone();
+    (other["id"], other["start"]) = (json!("n"), json!("70"));
+    let mut third = other.clone();
+    third["start"] = json!("90");
+    let e = read(json!({"clips": {"added": [[null, other], [null, third]]}})).on(&p).unwrap_err();
+    assert_eq!(e.why, Why::There);
+    let list =
+        json!({"fields": {"markers": {"items": {"added": [[null, marker("k", "x")], ["k", marker("k", "y")]]}}}});
+    assert_eq!(read(list).on(&p).unwrap_err().why, Why::There);
+}
+
+/// A nest that an item gets, loses, or has another of is told of, and clashes as other fields do.
+#[test]
+fn a_nest_comes_and_goes() {
+    let (p, m) = with_a_nest();
+    let i = p.media.iter().position(|x| x.id == m).unwrap();
+    let with = |f: &dyn Fn(&mut Option<Box<Project>>)| {
+        let mut q = p.to_project();
+        let item = Arc::make_mut(&mut q.media[i]);
+        f(&mut item.nested_project);
+        if item.nested_project.is_none() {
+            item.src = "/rendered.mov".into();
+        }
+        ValidProject::check(q).unwrap()
+    };
+    let none = with(&|n| *n = None);
+    let theirs = with(&|n| n.as_mut().unwrap().name = "theirs".into());
+    for (was, now) in [(&p, &none), (&none, &p), (&none, &theirs)] {
+        let c = between(was, now);
+        assert!(c.ends_nest(&m));
+        assert_eq!(written(&c.on(was).unwrap()), written(now));
+    }
+    assert!(!between(&p, &theirs).ends_nest(&m));
+    // One rendered it, the other worked on in it: neither is lost without a word.
+    assert_eq!(between(&p, &none).on(&theirs).unwrap_err().field(), Some("nestedProject"));
+    assert_eq!(between(&p, &theirs).on(&none).unwrap_err().why, Why::Gone);
+    // Two gave it a nest, each their own.
+    assert!(between(&none, &p).on(&theirs).is_err());
+}
+
+/// How long an item with a nest is follows from the nest that the two made together.
+#[test]
+fn two_people_change_the_length_of_a_nest() {
+    let (p, m) = with_a_nest();
+    let inner = inside(&p, &m);
+    // The nest with another clip of its first one at each of these places.
+    let grown = |more: &[(&str, i64, i64)]| {
+        let mut q = inner.to_project();
+        for (name, at, track) in more {
+            let mut c = (*inner.clips[0].as_ref()).clone();
+            c.id = ClipId::from(*name);
+            c.start = Time::from_secs(*at);
+            c.track = TrackRef::from_signed(*track).unwrap();
+            q.clips.push(Arc::new(c));
+        }
+        let q = ValidProject::check(q).unwrap();
+        ValidProject::check(nest::with_nest(&p, &m, &q)).unwrap()
+    };
+    let says = |p: &ValidProject| p.media_by_id(&m).unwrap().duration;
+    let as_written_back =
+        |p: &ValidProject| says(&ValidProject::check(nest::with_nest(p, &m, &inside(p, &m))).unwrap());
+
+    // Both make it longer, on tracks of their own.
+    let (one, two) = (grown(&[("p1", 30, 2)]), grown(&[("q1", 35, 3)]));
+    for (first, second) in [(&one, &two), (&two, &one)] {
+        let both = between(&p, second).on(first).expect("nothing is in the way");
+        assert_eq!(both.media_by_id(&m).unwrap().nested_project.as_ref().unwrap().clips.len(), 4);
+        assert_eq!(says(&both), Time::from_secs(45));
+        assert_eq!(as_written_back(&both), says(&both));
+    }
+    // One takes away its end, the other puts something in before that.
+    let long = grown(&[("far", 70, 1)]);
+    let mut short = session(&inside(&long, &m), "x");
+    delete(&mut short, "far");
+    let short = ValidProject::check(nest::with_nest(&long, &m, short.project())).unwrap();
+    let more = grown(&[("far", 70, 1), ("mid", 50, 2)]);
+    for (first, second) in [(&short, &more), (&more, &short)] {
+        let both = between(&long, second).on(first).expect("nothing is in the way");
+        assert_eq!(says(&both), Time::from_secs(60));
+    }
+    // A length that does not follow from the nest is told, and stays.
+    let mut own = more.to_project();
+    let i = own.media.iter().position(|x| x.id == m).unwrap();
+    Arc::make_mut(&mut own.media[i]).duration = Time::from_secs(300);
+    let own = ValidProject::check(own).unwrap();
+    assert_eq!(says(&between(&long, &own).on(&long).unwrap()), Time::from_secs(300));
+}
+
+fn lut(seed: usize) -> Arc<Lut> {
+    let size = 33usize;
+    let data: Vec<f64> = (0..size * size * size * 3).map(|i| ((i + seed) % 997) as f64 / 997.0).collect();
+    Arc::new(serde_json::from_value(json!({"size": size, "data": data, "title": format!("look {seed}")})).unwrap())
+}
+
+/// `p` with `l` on these of its clips.
+fn graded(p: &ValidProject, l: &Arc<Lut>, clips: &[&str]) -> ValidProject {
+    let mut q = p.to_project();
+    for c in clips {
+        let i = q.clips.position(c).unwrap();
+        q.clips.make_mut(i).color.get_or_insert_with(Default::default).lut = Some(l.clone());
+    }
+    ValidProject::check(q).unwrap()
+}
+
+fn lut_of<'a>(p: &'a ValidProject, clip: &str) -> Option<&'a Arc<Lut>> {
+    p.clip(clip).unwrap().color.as_ref()?.lut.as_ref()
+}
+
+/// How many LUTs there are in memory for the clips of `p`.
+fn held(p: &ValidProject) -> usize {
+    p.clips.iter().filter_map(|c| lut_of(p, &c.id)).map(Arc::as_ptr).collect::<HashSet<_>>().len()
+}
+
+const ALL: [&str; 4] = ["a", "b", "c", "over"];
+
+/// The samples of a LUT are sent to somebody once, when they get it, and are in memory once.
+#[test]
+fn a_lut_is_sent_once() {
+    let size = |c: &Change| serde_json::to_string(c).unwrap().len();
+    let (p, l) = (base(), lut(0));
+    let samples = serde_json::to_string(&*l).unwrap().len();
+    let with = graded(&p, &l, &ALL);
+    let given = between(&p, &with);
+    assert!(size(&given) < samples + 3000, "{} for one of {samples}", size(&given));
+    let mut ben = session(&p, "y");
+    ben.absorb(&given).unwrap();
+    assert_eq!((written(ben.project()) == written(&with), held(ben.project())), (true, 1));
+
+    // Work on clips that have it is told without it, and it stays one.
+    let mut me = session(&with, "x");
+    for (i, c) in ALL.into_iter().enumerate() {
+        let was = me.project().clone();
+        volume(&mut me, c, 0.5);
+        look(&mut me, c, &opacity(10.0 + i as f64));
+        let step = between(&was, me.project());
+        assert!(size(&step) < 1000, "{} for one step", size(&step));
+        ben.absorb(&step).unwrap();
+    }
+    // A copy of such a clip, and one that is taken away.
+    let was = me.project().clone();
+    let mut q = was.to_project();
+    let mut copy = (**was.clip("a").unwrap()).clone();
+    (copy.id, copy.start) = (ClipId::from("copy"), Time::from_secs(100));
+    q.clips.push(Arc::new(copy));
+    me.replace_current(ValidProject::check(q).unwrap());
+    delete(&mut me, "over");
+    ben.absorb(&between(&was, me.project())).unwrap();
+    assert_eq!((written(ben.project()) == written(me.project()), held(ben.project())), (true, 1));
+
+    // Another one instead of it, and none. Two who choose another each are in each other's way.
+    let (was, other) = (me.project().clone(), graded(me.project(), &lut(1), &["b"]));
+    ben.absorb(&between(&was, &other)).unwrap();
+    assert_eq!((lut_of(ben.project(), "b"), held(ben.project())), (Some(&lut(1)), 2));
+    let third = between(&was, &graded(&was, &lut(2), &["b"]));
+    assert_eq!(third.on(ben.project()).unwrap_err().why, Why::Changed);
+    let mut q = other.to_project();
+    let b = q.clips.position("b").unwrap();
+    q.clips.make_mut(b).color.as_mut().unwrap().lut = None;
+    let none = ValidProject::check(q).unwrap();
+    ben.absorb(&between(&other, &none)).unwrap();
+    assert_eq!((lut_of(ben.project(), "b"), held(ben.project())), (None, 1));
+}
+
+/// The same for the LUTs of media items, and in nests, and in a whole project that is sent.
+#[test]
+fn luts_of_items_and_in_nests() {
+    let (p, m) = with_a_nest();
+    let l = lut(0);
+    let first = inside(&p, &m).clips[0].id.clone();
+    let inner = graded(&inside(&p, &m), &l, &[&first]);
+    let mut q = nest::with_nest(&p, &m, &inner);
+    let i = q.media.iter().position(|x| x.id == "m").unwrap();
+    Arc::make_mut(&mut q.media[i]).input_lut = Some(l.clone());
+    let with = graded(&ValidProject::check(q).unwrap(), &l, &["c"]);
+
+    let pointers = |p: &ValidProject| {
+        let own = p.media_by_id("m").unwrap().input_lut.as_ref().map(Arc::as_ptr);
+        let nested = p.media_by_id(&m).unwrap().nested_project.as_ref().unwrap().clip(&first).cloned();
+        let nested = nested.and_then(|c| c.color.as_ref()?.lut.as_ref().map(Arc::as_ptr));
+        [own, nested, lut_of(p, "c").map(Arc::as_ptr)]
+    };
+    let got = between(&p, &with).on(&p).unwrap();
+    assert_eq!(written(&got), written(&with));
+    assert!(pointers(&got).iter().all(|p| p.is_some() && *p == pointers(&got)[0]), "one for all of them");
+    // Work around the item, and on it.
+    let mut me = session(&with, "x");
+    let name = project_ops::MediaPatch { name: Some("Ada".into()), ..Default::default() };
+    assert!(me.apply(|p, ctx, _| project_ops::update_media(p, &["m".into(), m.clone()], &name, ctx)).unwrap());
+    let step = between(&with, me.project());
+    assert!(serde_json::to_string(&step).unwrap().len() < 1000);
+    assert_eq!(written(&step.on(&got).unwrap()), written(me.project()));
+    // The nest goes, and comes back with what is in it.
+    let mut gone = with.to_project();
+    let at = gone.media.iter().position(|x| x.id == m).unwrap();
+    let item = Arc::make_mut(&mut gone.media[at]);
+    (item.nested_project, item.src) = (None, "/rendered.mov".into());
+    let gone = ValidProject::check(gone).unwrap();
+    for (was, now) in [(&with, &gone), (&gone, &with)] {
+        assert_eq!(written(&between(was, now).on(was).unwrap()), written(now));
+    }
+
+    let text = serde_json::to_string(&Whole::of(&with)).unwrap();
+    let samples = serde_json::to_string(&*l).unwrap().len();
+    assert!(text.len() < samples + 6000, "{} for one of {samples}", text.len());
+    let whole = serde_json::from_str::<Whole>(&text).unwrap().open().unwrap();
+    assert_eq!(written(&whole), written(&with));
+    assert!(pointers(&whole).iter().all(|p| p.is_some() && *p == pointers(&whole)[0]), "one for all of them");
+}
+
+/// Names of LUTs that somebody else sent are not taken on trust.
+#[test]
+fn luts_that_are_not_what_they_are_called() {
+    let p = base();
+    let with = graded(&p, &lut(0), &["a", "b"]);
+    let good = serde_json::to_value(Change::between(&p, &with)).unwrap();
+    let name = good["luts"].as_object().unwrap().keys().next().unwrap().clone();
+    let other = serde_json::to_value(&*lut(1)).unwrap();
+    let whole = serde_json::to_value(Whole::of(&with)).unwrap();
+    let open = |v: &Value| serde_json::from_value::<Whole>(v.clone()).unwrap().open();
+    assert!(read(good.clone()).on(&p).is_ok() && open(&whole).is_ok());
+    let swaps: [&dyn Fn(&mut Value); 4] = [
+        // It is not there, it is another one, or only says that it is it, or cannot be one.
+        &|v| *v = json!({}),
+        &|v| v[&name] = other.clone(),
+        &|v| v[&name] = json!({"size": 0, "data": [], "standsFor": name}),
+        &|v| v[&name]["data"][0] = json!(99),
+    ];
+    for (i, swap) in swaps.iter().enumerate() {
+        let (mut c, mut w) = (good.clone(), whole.clone());
+        swap(&mut c["luts"]);
+        swap(&mut w["luts"]);
+        assert_eq!(read(c).on(&p).unwrap_err().why, Why::Impossible, "case {i}");
+        assert!(open(&w).is_err(), "case {i}");
+    }
+    // Something that is of the wrong version, or not a project that can be.
+    for (at, bad) in [("/project/schemaVersion", json!(1)), ("/project/clips/0/duration", json!("-1"))] {
+        let mut w = whole.clone();
+        *w.pointer_mut(at).unwrap() = bad;
+        assert!(serde_json::from_value::<Whole>(w).ok().is_none_or(|w| w.open().is_err()), "{at}");
+    }
+}
+
+/// A timeline of `n` clips, pictures on V1 to V8 each linked with their sound.
+fn long(n: usize) -> ValidProject {
+    let mut clips = Vec::new();
+    for i in 0..n / 2 {
+        let (lane, at) = (1 + i as i64 % 8, i as i64 / 8);
+        for (kind, track) in [("video", lane), ("audio", -lane)] {
+            clips.push(json!({"id": format!("{kind}{i}"), "mediaId": "m", "type": kind, "track": track, "start": at,
+                "duration": 1, "in": 5, "linkGroup": format!("g{i}")}));
+        }
+    }
+    let v = json!({"name": "Long", "width": 1920, "height": 1080, "fps": 25, "clips": clips,
+        "media": [{"id": "m", "name": "Interview", "src": "/a.mov", "type": "video", "duration": 60, "audioChannels": 2}],
+        "trackCounts": {"video": 8, "audio": 8}});
+    import_reference(&v, ImportOptions::default()).and_then(|i| i.valid()).expect("valid")
+}
+
+/// How much longer `f` takes for eight times as much: 8 where it is told in order, 64 where all is
+/// gone through for each. (The best of three, as other programs run as well.)
+fn grows(f: impl Fn(usize) -> Box<dyn Fn()>, n: usize) -> f64 {
+    let took = |n: usize| {
+        let run = f(n);
+        (0..3).map(|_| (Instant::now(), run()).0.elapsed().as_secs_f64()).fold(f64::MAX, f64::min)
+    };
+    let small = took(n).max(1e-5);
+    took(8 * n) / small
+}
+
+/// Much at a time takes as long as there is of it, not the square of that.
+#[test]
+fn bulk_edits_stay_quick() {
+    const FEW: f64 = 30.0;
+    let unlinked = |n: usize| -> Box<dyn Fn()> {
+        let p = long(n);
+        let ids: Vec<ClipId> = p.clips.iter().map(|c| c.id.clone()).collect();
+        let mut e = session(&p, "x");
+        assert!(e.apply(|p, ctx, fresh| ops::toggle_link(p, &ids, ctx, fresh).map(|r| r.map(|(n, _)| n))).unwrap());
+        let (c, now) = (Change::between(&p, e.project()), e.project().clone());
+        Box::new(move || assert_eq!(c.on(&p).unwrap().clips.len(), now.clips.len()))
+    };
+    let captions = |n: usize| -> Box<dyn Fn()> {
+        let p = base();
+        let with = |by: usize| {
+            let line = |i: usize| json!({"id": format!("k{i}"), "text": "line", "start": format!("{}", i * 3 + by), "duration": "2"});
+            let mut q = p.to_project();
+            q.captions = serde_json::from_value((0..n).map(line).collect()).unwrap();
+            ValidProject::check(q).unwrap()
+        };
+        let (a, b) = (with(0), with(1));
+        let (moved, made) = (Change::between(&a, &b), Change::between(&p, &a));
+        Box::new(move || {
+            assert_eq!(moved.on(&a).unwrap().captions, b.captions);
+            assert_eq!(made.on(&p).unwrap().captions, a.captions);
+        })
+    };
+    // Each new one before all the others: a short text that has much done.
+    let first = |n: usize| -> Box<dyn Fn()> {
+        let p = long(2_000);
+        let mut c = serde_json::to_value(&**p.clip("video1").unwrap()).unwrap();
+        c.as_object_mut().unwrap().remove("linkGroup");
+        let new = (0..n).map(|i| {
+            (c["id"], c["start"]) = (json!(format!("h{i}")), json!(format!("{}", 1000 + i)));
+            json!([null, c])
+        });
+        let many = read(json!({"clips": {"added": new.collect::<Vec<_>>()}}));
+        Box::new(move || assert_eq!(many.on(&p).unwrap().clips.len(), 2_000 + n))
+    };
+    for (what, by) in
+        [("unlinked", grows(unlinked, 1_000)), ("captions", grows(captions, 500)), ("first", grows(first, 1_000))]
+    {
+        assert!(by < FEW, "{what}: eight times as much takes {by:.0} times as long");
+    }
+}

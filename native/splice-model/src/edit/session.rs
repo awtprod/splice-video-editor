@@ -299,7 +299,8 @@ impl Editor {
         last.is_some_and(|(_, left)| ValidProject::ptr_eq(left, &self.project))
     }
     /// Takes back joined edits made since the project was `before`, with no trace in the undo
-    /// history (a change of several edits of which one was refused).
+    /// history (a change of several edits of which one was refused). Not across an
+    /// [`Editor::absorb`]: what others did since would go with them.
     pub fn take_back(&mut self, before: &ValidProject) {
         if ValidProject::ptr_eq(before, &self.project) {
             return;
@@ -429,13 +430,19 @@ impl Editor {
         if ValidProject::ptr_eq(&next, &self.project) {
             return Ok(());
         }
+        // (What is made here from now on is called something else than what they made.)
+        change.names(&mut |id| self.ids.reserve(id));
         let was = std::mem::replace(&mut self.project, next);
         let is_now = |p: &ValidProject| ValidProject::ptr_eq(p, &was);
         let joined = self.joined.as_ref().is_some_and(is_now);
         let typed = self.typed.take().filter(|(_, left)| is_now(left));
-        // A step that is still being added to goes on, begun from a state with theirs in it.
+        // A step that is still being added to goes on, begun from a state with theirs in it: as long as
+        // it is still the same that it does there. (They took away what it had made, say: then it ends.)
         let open = (joined || typed.is_some()) && self.history.last().is_some_and(|s| s.from.is_none());
-        let begun = self.history.last().filter(|_| open).and_then(|s| change.on(&s.to).ok());
+        let begun = self.history.last().filter(|_| open).and_then(|s| {
+            let begun = change.on(&s.to).ok()?;
+            (Change::between(&begun, &self.project) == Change::between(&s.to, &was)).then_some(begun)
+        });
         if let Some(begun) = begun {
             let old = self.history.pop().map_or_else(|| was.clone(), |s| s.to);
             for steps in [&mut self.undone, &mut self.history] {
@@ -449,8 +456,34 @@ impl Editor {
             moved_on(&mut self.history, &was);
         }
         moved_on(&mut self.future, &was);
+        // (Not another clip in place of a selected one that they took away: the next edit would be on it.)
+        self.selected.take_if(|id| self.project.clip(id).is_none());
         self.clamp_time();
         Ok(())
+    }
+    /// Forgets the steps, done or undone, of which nothing is left in the project: what they did was
+    /// put back ([`Editor::absorb`]) because it did not hold among what others did. (Steps that others
+    /// took back stay: they may yet come to stand again.)
+    pub fn forget_lost(&mut self) {
+        for steps in [&mut self.history, &mut self.future] {
+            let (mut now, mut after) = (self.project.clone(), self.project.clone());
+            let (mut left, mut kept) = (std::mem::take(steps), Vec::new());
+            while let Some(step) = left.pop() {
+                let from = step.from.as_ref().unwrap_or(&after);
+                match Change::between(from, &step.to).on(&now) {
+                    Ok(next) if next == now => moved_on(&mut left, &step.to),
+                    laid => {
+                        now = laid.unwrap_or(now);
+                        after = step.to.clone();
+                        kept.push(step);
+                    }
+                }
+            }
+            kept.reverse();
+            *steps = kept;
+        }
+        // (The next edit is a step of its own.)
+        (self.joined, self.typed) = (None, None);
     }
     /// Undo, refused while edits are blocked, and where somebody else has changed since what the
     /// step had changed: that step is given up, and the one before it is the next.
