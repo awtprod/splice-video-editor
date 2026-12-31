@@ -66,7 +66,7 @@ impl Room {
     fn hub_hears(&mut self, i: usize) -> bool {
         let Some(ask) = self.people[i].from.pop_front() else { return false };
         let who = self.people[i].seat.me;
-        let say = self.hub.take(who, ask, true, Instant::now());
+        let say = self.hub.take(who, ask, Instant::now());
         self.deliver(say);
         true
     }

@@ -75,8 +75,7 @@ impl Way {
 /// How the hub reaches a member.
 enum Out {
     Here(Sender<Tell>, Wake),
-    /// `true`: they are on this computer.
-    Line(Line, bool),
+    Line(Line),
 }
 
 struct Work {
@@ -92,10 +91,7 @@ impl Work {
             let now = Instant::now();
             let say = match e {
                 Event::Come(greeting, hello) => self.come(*greeting, &hello, now),
-                Event::Said(who, ask) => {
-                    let here = matches!(self.outs.get(&who), Some(Out::Here(..) | Out::Line(_, true)));
-                    self.hub.take(who, *ask, here, now)
-                }
+                Event::Said(who, ask) => self.hub.take(who, *ask, now),
                 Event::Gone(who) => {
                     self.outs.remove(&who);
                     self.hub.leave(who)
@@ -135,7 +131,7 @@ impl Work {
         };
         match (greeting.talk(FROM_MEMBER, hears), come) {
             (Ok(line), Ok((who, say))) => {
-                self.outs.insert(who, Out::Line(line, here));
+                self.outs.insert(who, Out::Line(line));
                 say
             }
             (Ok(line), Err(why)) => {
@@ -165,7 +161,7 @@ impl Work {
                             wake();
                             sent
                         }
-                        Out::Line(line, _) => line.send(bytes.get_or_init(|| framed(&tell)).clone()),
+                        Out::Line(line) => line.send(bytes.get_or_init(|| framed(&tell)).clone()),
                     };
                 if !heard {
                     dead.push(*who);

@@ -25,7 +25,7 @@ fn change(h: &mut Hub, who: Who, f: impl FnOnce(&mut Editor) -> bool) -> Tell {
     let mut e = editor(h.state(), &format!("t-{who}-"));
     assert!(f(&mut e), "the edit was refused");
     let change = Box::new(Change::between(h.state(), e.project()));
-    let say = h.take(who, Ask::Change { n: 1, change, said: String::new() }, true, Instant::now());
+    let say = h.take(who, Ask::Change { n: 1, change, said: String::new() }, Instant::now());
     let own = say.into_iter().find(|(to, _)| *to == To::One(who));
     own.expect("an answer").1
 }
@@ -47,7 +47,7 @@ fn claim(h: &mut Hub, who: Who, clips: &[&str], span: Option<(i64, i64)>) -> Res
         span: span.map(|(a, b)| (Time::from_secs(a), Time::from_secs(b))),
         what: "colour of scene 1".into(),
     };
-    let say = h.take(who, Ask::Claim(c), true, Instant::now());
+    let say = h.take(who, Ask::Claim(c), Instant::now());
     say.into_iter().find_map(|(_, t)| if let Tell::Claimed(a) = t { Some(a) } else { None }).expect("an answer")
 }
 
@@ -69,6 +69,9 @@ fn agents_come_in_only_where_they_may_and_names_are_told_apart() {
     assert!(matches!(&say[..], [(To::All, Tell::Members(m))] if m.len() == MEMBERS - 1));
     assert_eq!(h.leave(a), Say::new());
     assert!(come(&mut h, "Later", false) > b, "a number is given once");
+    // Somebody who says later what they are called.
+    let say = h.take(b, Ask::Name("Host".into()), Instant::now());
+    assert!(matches!(&say[..], [(To::All, Tell::Members(m))] if m.iter().any(|m| m.id == b && m.name == "Host 2")));
 }
 
 #[test]
@@ -79,9 +82,12 @@ fn where_the_file_is_only_this_computer_hears() {
         let Tell::Welcome(w) = &say[0].1 else { panic!("no welcome") };
         assert_eq!(w.file.is_some(), here);
         // (Nor when they ask again.)
-        let say = h.take(w.you, Ask::Again, here, Instant::now());
+        let say = h.take(w.you, Ask::Again, Instant::now());
         assert!(matches!(&say[0].1, Tell::Welcome(w) if w.file.is_some() == here));
     }
+    let moved = Some("/films/b.splice".to_string());
+    let say = h.take(HOST, Ask::File(moved.clone()), Instant::now());
+    assert_eq!(say, vec![(To::One(1), Tell::File(moved))]);
 }
 
 #[test]
@@ -121,9 +127,9 @@ fn what_an_agent_has_taken_on_other_agents_leave_alone_and_people_do_not() {
         claim(&mut h, b, clips, span).expect_err("nothing that can be taken on");
     }
     claim(&mut h, b, &["c2"], None).expect("free");
-    h.take(b, Ask::Release(Some(id)), true, Instant::now());
+    h.take(b, Ask::Release(Some(id)), Instant::now());
     assert!(matches!(change(&mut h, b, |e| volume(e, "c1", 0.5)), Tell::Refused { .. }), "not theirs to give up");
-    h.take(a, Ask::Release(Some(id)), true, Instant::now());
+    h.take(a, Ask::Release(Some(id)), Instant::now());
     assert!(matches!(change(&mut h, b, |e| volume(e, "c1", 0.5)), Tell::Taken { .. }));
     // It ends with who has it, too.
     h.leave(b);
@@ -136,7 +142,7 @@ fn a_claim_ends_when_nothing_is_heard_of_who_has_it() {
     let (a, b) = (come(&mut h, "Claude", true), come(&mut h, "Codex", true));
     claim(&mut h, a, &["c1"], None).expect("free");
     let later = Instant::now() + Duration::from_secs(601);
-    let say = h.take(b, Ask::Place(Place::default()), true, later);
+    let say = h.take(b, Ask::Place(Place::default()), later);
     assert!(say.contains(&(To::All, Tell::Claims(Vec::new()))), "{say:?}");
 }
 
@@ -145,12 +151,12 @@ fn only_the_host_has_people_leave_and_says_how_saving_went() {
     let mut h = hub(1);
     let (a, b) = (come(&mut h, "Ann", false), come(&mut h, "Ben", false));
     for ask in [Ask::Remove(b), Ask::Remove(HOST), Ask::Saved(Ok(())), Ask::File(None)] {
-        assert_eq!(h.take(a, ask, true, Instant::now()), Say::new());
+        assert_eq!(h.take(a, ask, Instant::now()), Say::new());
     }
-    assert_eq!(h.take(a, Ask::Save, true, Instant::now()), vec![(To::One(HOST), Tell::Save(a))]);
-    assert_eq!(h.take(HOST, Ask::Remove(HOST), true, Instant::now()), Say::new());
-    let say = h.take(HOST, Ask::Remove(b), true, Instant::now());
+    assert_eq!(h.take(a, Ask::Save, Instant::now()), vec![(To::One(HOST), Tell::Save(a))]);
+    assert_eq!(h.take(HOST, Ask::Remove(HOST), Instant::now()), Say::new());
+    let say = h.take(HOST, Ask::Remove(b), Instant::now());
     assert!(matches!(&say[0], (To::Last(w), Tell::Over(_)) if *w == b));
     assert_eq!(h.members().count(), 2);
-    assert_eq!(h.take(b, Ask::Again, true, Instant::now()), Say::new(), "they are gone");
+    assert_eq!(h.take(b, Ask::Again, Instant::now()), Say::new(), "they are gone");
 }

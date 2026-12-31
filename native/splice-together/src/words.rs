@@ -131,6 +131,8 @@ pub enum Ask {
         said: String,
     },
     Place(Place),
+    /// They are called something else.
+    Name(String),
     /// They have lost the thread and want the whole project again.
     Again,
     /// The project is to be saved.
@@ -173,6 +175,8 @@ pub enum Tell {
     Save(Who),
     /// How saving went.
     Saved(Result<(), String>),
+    /// To members on the host's computer: where the project's file is now.
+    File(Option<String>),
     /// It is over, and why. (The last thing somebody hears.)
     Over(String),
 }

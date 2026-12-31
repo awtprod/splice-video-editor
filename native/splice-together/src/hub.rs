@@ -32,12 +32,20 @@ pub enum To {
 /// What is to be said, in order.
 pub type Say = Vec<(To, Tell)>;
 
+struct Seated {
+    member: Member,
+    /// When something was last heard of them.
+    heard: Instant,
+    /// They are on this computer.
+    here: bool,
+}
+
 pub struct Hub {
     state: ValidProject,
     revision: u64,
     /// What ids made in this session begin with, before the member's number.
     tag: String,
-    members: Vec<(Member, Instant)>,
+    members: Vec<Seated>,
     next: Who,
     did: VecDeque<Did>,
     claims: Vec<Claim>,
@@ -55,7 +63,7 @@ impl Hub {
             state,
             revision: 0,
             tag: tag.into(),
-            members: vec![(host, now)],
+            members: vec![Seated { member: host, heard: now, here: true }],
             next: HOST + 1,
             did: VecDeque::new(),
             claims: Vec::new(),
@@ -70,7 +78,7 @@ impl Hub {
     }
 
     pub fn members(&self) -> impl Iterator<Item = &Member> {
-        self.members.iter().map(|(m, _)| m)
+        self.members.iter().map(|s| &s.member)
     }
 
     fn member(&self, who: Who) -> Option<&Member> {
@@ -79,6 +87,14 @@ impl Hub {
 
     fn everybody(&self) -> Tell {
         Tell::Members(self.members().cloned().collect())
+    }
+
+    /// `name`, or that with a number: two of one name could not be told apart.
+    fn free_name(&self, name: &str, who: Who) -> String {
+        let name = words::name(name);
+        let taken = |n: &String| self.members().any(|m| m.id != who && m.name == *n);
+        let numbered = (2..).map(|n| format!("{name} {n}"));
+        std::iter::once(name.clone()).chain(numbered).find(|n| !taken(n)).unwrap_or(name)
     }
 
     /// Lets somebody in. `here`: they are on this computer.
@@ -91,18 +107,16 @@ impl Hub {
         if self.members.len() >= MEMBERS {
             return Err(format!("There are {MEMBERS} in this project already: no more can join."));
         }
-        let (id, wanted) = (self.next, words::name(name));
+        let id = self.next;
         self.next += 1;
-        // (Two of one name could not be told apart.)
-        let taken = |n: &str| self.members().any(|m| m.name == n);
-        let name = (2..).map(|n| format!("{wanted} {n}")).find(|n| !taken(n)).filter(|_| taken(&wanted));
-        let member = Member { id, name: name.unwrap_or(wanted), agent, place: Place::default() };
-        self.members.push((member, now));
-        let hello = Tell::Welcome(self.welcome(id, here));
+        let member = Member { id, name: self.free_name(name, id), agent, place: Place::default() };
+        self.members.push(Seated { member, heard: now, here });
+        let hello = Tell::Welcome(self.welcome(id));
         Ok((id, vec![(To::One(id), hello), (To::Others(id), self.everybody())]))
     }
 
-    fn welcome(&self, who: Who, here: bool) -> Box<Welcome> {
+    fn welcome(&self, who: Who) -> Box<Welcome> {
+        let here = self.members.iter().any(|s| s.member.id == who && s.here);
         Box::new(Welcome {
             you: who,
             ids: if who == HOST { "id-".into() } else { format!("{}-{who}-", self.tag) },
@@ -118,7 +132,7 @@ impl Hub {
     /// Somebody is gone, by themselves or not.
     pub fn leave(&mut self, who: Who) -> Say {
         let there = self.members.len();
-        self.members.retain(|(m, _)| m.id != who);
+        self.members.retain(|s| s.member.id != who);
         if self.members.len() == there {
             return Vec::new();
         }
@@ -134,31 +148,39 @@ impl Hub {
         if self.claims.len() == had { Vec::new() } else { vec![(To::All, Tell::Claims(self.claims.clone()))] }
     }
 
-    /// Takes what `who` says. `here`: they are on this computer.
-    pub fn take(&mut self, who: Who, ask: Ask, here: bool, now: Instant) -> Say {
-        let Some((_, heard)) = self.members.iter_mut().find(|(m, _)| m.id == who) else { return Vec::new() };
-        *heard = now;
-        let quiet = |w: Who| self.members.iter().any(|(m, at)| m.id == w && now.duration_since(*at) > CLAIM_ENDS);
+    /// Takes what `who` says.
+    pub fn take(&mut self, who: Who, ask: Ask, now: Instant) -> Say {
+        let Some(seated) = self.members.iter_mut().find(|s| s.member.id == who) else { return Vec::new() };
+        seated.heard = now;
+        let quiet = |w: Who| self.members.iter().any(|s| s.member.id == w && now.duration_since(s.heard) > CLAIM_ENDS);
         let quiet: Vec<Who> = self.claims.iter().map(|c| c.who).filter(|w| quiet(*w)).collect();
         let mut say = self.release(|c| quiet.contains(&c.who));
         say.extend(match ask.tidied() {
             Ask::Change { n, change, said } => self.change(who, n, change, said),
             Ask::Place(place) => {
-                if let Some((m, _)) = self.members.iter_mut().find(|(m, _)| m.id == who) {
-                    m.place = place.clone();
+                if let Some(s) = self.members.iter_mut().find(|s| s.member.id == who) {
+                    s.member.place = place.clone();
                 }
                 vec![(To::Others(who), Tell::Place(who, place))]
             }
-            Ask::Again => vec![(To::One(who), Tell::Welcome(self.welcome(who, here)))],
+            Ask::Again => vec![(To::One(who), Tell::Welcome(self.welcome(who)))],
             Ask::Save => vec![(To::One(HOST), Tell::Save(who))],
             Ask::Claim(c) => self.claim(who, c),
             Ask::Release(which) => self.release(|c| c.who == who && which.is_none_or(|id| id == c.id)),
+            Ask::Name(name) => {
+                let name = self.free_name(&name, who);
+                if let Some(s) = self.members.iter_mut().find(|s| s.member.id == who) {
+                    s.member.name = name;
+                }
+                vec![(To::All, self.everybody())]
+            }
             Ask::Bye => self.leave(who),
             // What only the host says.
             Ask::Saved(how) if who == HOST => vec![(To::All, Tell::Saved(how))],
             Ask::File(file) if who == HOST => {
                 self.file = file;
-                Vec::new()
+                let here = self.members.iter().filter(|s| s.here && s.member.id != HOST);
+                here.map(|s| (To::One(s.member.id), Tell::File(self.file.clone()))).collect()
             }
             Ask::Remove(other) if who == HOST && other != HOST && self.member(other).is_some() => {
                 let bye = Tell::Over("You were asked to leave the project.".into());
