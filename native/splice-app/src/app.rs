@@ -1236,6 +1236,7 @@ impl SpliceApp {
                         self.mark_open();
                         // (Saved otherwise, under another name perhaps: the question is answered.)
                         self.changed_file = None;
+                        self.unsaved = None;
                         if matches!(self.dialog, Some(Dialog::Changed(_))) {
                             self.dialog = None;
                         }

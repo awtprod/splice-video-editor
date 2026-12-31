@@ -571,11 +571,19 @@ fn the_writer_publishes_in_order_and_never_older_over_newer() {
 /// Two windows with one project open: `first` has saved a fifth picture track since the `second`
 /// opened it, and the second has two more of its own.
 fn two_windows(dir: &Path) -> (splice_app::app::SpliceApp, splice_app::app::SpliceApp, std::path::PathBuf) {
+    two_windows_by(dir, dir)
+}
+
+/// The second window opens the file in `dir` by the name it has in `seen`.
+fn two_windows_by(
+    dir: &Path,
+    seen: &Path,
+) -> (splice_app::app::SpliceApp, splice_app::app::SpliceApp, std::path::PathBuf) {
     let path = dir.join("p.splice");
     let mut first = common::app(dir);
     first.doc.save(Some(&path)).unwrap();
     let mut second = common::app(dir);
-    second.run(Command::Open(path.clone())).unwrap();
+    second.run(Command::Open(seen.join("p.splice"))).unwrap();
     first.run(Command::AddTrack(TrackKind::Video)).unwrap();
     first.run(Command::Save).unwrap();
     common::settle(&mut first);
@@ -676,18 +684,24 @@ fn a_file_that_is_gone_or_the_same_is_saved_without_a_question() {
 fn a_file_that_cannot_be_read_is_not_replaced() {
     use std::os::unix::fs::PermissionsExt;
     let dir = common::scratch("sv-unreadable");
-    let (_first, mut second, path) = two_windows(&dir);
-    let may = |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-    may(0o000);
-    if std::fs::read(&path).is_ok() {
-        println!("everything can be read here (root): not tested");
-        return;
+    let (real, link) = (dir.join("real"), dir.join("link"));
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    // (Opened by its own name, and through a linked folder.)
+    for opened in [&real, &link] {
+        let (_first, mut second, path) = two_windows_by(&real, opened);
+        let may = |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        may(0o000);
+        if std::fs::read(&path).is_ok() {
+            println!("everything can be read here (root): not tested");
+            return;
+        }
+        save(&mut second);
+        may(0o644);
+        assert_eq!(video_tracks(&reopen(&path)), 5, "the first window's work is still there");
+        let told = second.status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+        assert!(told.contains("cannot be read") && second.doc.dirty(), "{told}");
     }
-    save(&mut second);
-    may(0o644);
-    assert_eq!(video_tracks(&reopen(&path)), 5, "the first window's work is still there");
-    let told = second.status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
-    assert!(told.contains("cannot be read") && second.doc.dirty(), "{told}");
 }
 
 /// Saved under another name while the question is still open: it is answered, and an answer that comes
@@ -720,13 +734,7 @@ fn a_file_that_went_away_while_it_was_asked_about_is_saved() {
     let (real, link) = (dir.join("real"), dir.join("link"));
     std::fs::create_dir(&real).unwrap();
     std::os::unix::fs::symlink(&real, &link).unwrap();
-    let (_first, _, path) = two_windows(&real);
-    let mut second = common::app(&dir);
-    second.run(Command::Open(link.join("p.splice"))).unwrap();
-    let mut other = splice_app::document::Document::open(&path).unwrap();
-    other.editor.apply(splice_model::edit::ops::add_marker).unwrap();
-    other.save(None).unwrap();
-    second.run(Command::AddTrack(TrackKind::Video)).unwrap();
+    let (_first, mut second, path) = two_windows_by(&real, &link);
     second.start_save(None, Some(Then::Quit)).unwrap();
     common::settle(&mut second);
     let asked = second.changed_file.take().expect("it asks");

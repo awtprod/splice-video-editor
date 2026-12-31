@@ -832,8 +832,11 @@ pub fn session_id() -> &'static str {
 
 /// Whether two paths name the same file (by canonical path when both exist).
 pub fn same_file(a: &Path, b: &Path) -> bool {
-    // (Also of a file that is gone, through a linked folder.)
-    a == b || crate::guard::same_file(a, b)
+    // (By name first: a file that cannot be read now is still the one it was. The guard also knows one that is
+    // gone, through a linked folder.)
+    a == b
+        || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+        || crate::guard::same_file(a, b)
 }
 
 /// What an autosave's marker file records.

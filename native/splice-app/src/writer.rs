@@ -136,6 +136,21 @@ struct Envelope {
     job: WriteJob,
 }
 
+impl Envelope {
+    /// Answers a write that nobody will do: it failed.
+    fn refuse(self) {
+        let why = "The part of Splice that writes projects is not running: start Splice again.";
+        let WriteJob { kind, path, generation, project } = self.job;
+        let _ = self.reply.send(match kind {
+            JobKind::Save { then, .. } => {
+                let result = Err(format!("Could not save {}: {why}", path.display()));
+                WriteDone::Saved { path, generation, project, result, then }
+            }
+            JobKind::Autosave { .. } => WriteDone::Autosaved { generation, result: Err(why.into()) },
+        });
+    }
+}
+
 /// The next generation: one counter for the whole process, so generations only ever increase
 /// for a path, whichever document (New, Open, reopened) writes it.
 pub fn next_generation() -> u64 {
@@ -172,11 +187,14 @@ impl Writer {
     /// Queues a write.
     pub fn send(&mut self, job: WriteJob) {
         let env = Envelope { writer: self.id, reply: self.reply.clone(), hook: self.hook.clone(), job };
-        let sent = queue().is_some_and(|q| q.send(env).is_ok());
-        if sent {
-            self.pending += 1;
-        } else {
+        self.pending += 1;
+        let refused = match queue() {
+            Some(q) => q.send(env).err().map(|e| e.0),
+            None => Some(env),
+        };
+        if let Some(env) = refused {
             log::error!("the project writer has stopped");
+            env.refuse();
         }
     }
 
@@ -428,4 +446,33 @@ fn write_over(
         let _ = std::fs::remove_file(&tmp);
     }
     written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_write_that_nobody_will_do_is_answered_as_failed() {
+        let project = splice_model::Project::new("P", 64, 36, splice_model::FrameRate::whole(25).unwrap());
+        let project = ValidProject::check(project).unwrap();
+        let mut w = Writer::new(None);
+        let save = JobKind::Save {
+            then: Some(Then::Quit),
+            recovery: Vec::new(),
+            adopted: Vec::new(),
+            record: PathBuf::new(),
+            over: None,
+        };
+        let autosave = JobKind::Autosave { marker: Recovery::default(), obsolete: Vec::new() };
+        for kind in [save, autosave] {
+            let job = WriteJob { kind, path: "p.splice".into(), generation: 7, project: project.clone() };
+            w.pending += 1;
+            Envelope { writer: w.id, reply: w.reply.clone(), hook: None, job }.refuse();
+        }
+        let said = w.drain();
+        assert!(matches!(&said[0], WriteDone::Saved { result: Err(_), then: Some(Then::Quit), generation: 7, .. }));
+        assert!(matches!(&said[1], WriteDone::Autosaved { result: Err(_), generation: 7 }));
+        assert_eq!((said.len(), w.pending), (2, 0));
+    }
 }
