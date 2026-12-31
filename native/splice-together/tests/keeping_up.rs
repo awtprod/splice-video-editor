@@ -6,7 +6,7 @@ mod common;
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use common::{Dice, alike, anything, delete, editor, film, opacity, put, title, volume};
+use common::{Dice, alike, anything, delete, editor, film, film_and_camera, opacity, put, title, volume};
 use splice_model::ValidProject;
 use splice_model::edit::session::Editor;
 use splice_together::hub::{Hub, Say, To};
@@ -64,7 +64,7 @@ impl Room {
 
     /// The hub hears one thing of somebody.
     fn hub_hears(&mut self, i: usize) -> bool {
-        let Some(ask) = self.people[i].from.pop_front() else { return false };
+        let Some(ask) = self.people[i].from.pop_front().map(sent) else { return false };
         let who = self.people[i].seat.me;
         let say = self.hub.take(who, ask, Instant::now());
         self.deliver(say);
@@ -74,7 +74,7 @@ impl Room {
     /// Somebody hears one thing, as the editor does it.
     fn hears(&mut self, i: usize) -> bool {
         let p = &mut self.people[i];
-        let Some(tell) = p.to.pop_front() else { return false };
+        let Some(tell) = p.to.pop_front().map(sent) else { return false };
         let root = p.editor.project().clone();
         let moved = match &tell {
             Tell::Welcome(w) => p.seat.again(w.you, w.project.clone(), &root).expect("a project"),
@@ -86,8 +86,11 @@ impl Room {
                 }
             },
         };
-        p.told.extend(moved.lost);
         p.editor.absorb(&moved.change).expect("what is told fits the project that is open");
+        if moved.lost.is_some() {
+            p.editor.forget_lost();
+        }
+        p.told.extend(moved.lost);
         true
     }
 
@@ -130,14 +133,19 @@ impl Room {
     }
 }
 
+/// As it is once it has gone over the line.
+fn sent<T: serde::Serialize + serde::de::DeserializeOwned>(message: T) -> T {
+    serde_json::from_str(&serde_json::to_string(&message).expect("written")).expect("read")
+}
+
 #[test]
 fn whatever_they_do_all_end_with_the_same() {
     let runs = std::env::var("SPLICE_TOGETHER_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
     let first: u64 = std::env::var("SPLICE_TOGETHER_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-    let (mut told, mut changes) = (0, 0);
+    let (mut told, mut changes, mut nests, mut luts) = (0, 0, 0, 0);
     for seed in first..first + runs {
         let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        let mut room = Room::new(&film(12), 1 + dice.below(3));
+        let mut room = Room::new(&film_and_camera(12), 1 + dice.below(3));
         let n = room.people.len();
         for _ in 0..150 {
             let i = dice.below(n);
@@ -158,6 +166,13 @@ fn whatever_they_do_all_end_with_the_same() {
         room.all_alike();
         let checked = ValidProject::check(room.hub.state().to_project());
         assert!(checked.is_ok(), "seed {seed}: {checked:?}");
+        // (What an item says of its nest's length holds, whoever made it that long.)
+        for m in &room.hub.state().media {
+            let long = m.nested_project.as_ref().map(|n| n.timeline_end());
+            assert!(long.is_none_or(|l| l <= m.duration), "seed {seed}: {} says {:?} for {long:?}", m.name, m.duration);
+            nests += usize::from(long.is_some());
+        }
+        luts += room.hub.state().clips.iter().filter(|c| c.color.as_ref().is_some_and(|c| c.lut.is_some())).count();
         told += room.people.iter().map(|p| p.told.len()).sum::<usize>();
         // Everybody can still undo to where nothing of theirs is left, and all follow.
         for i in 0..n {
@@ -168,8 +183,8 @@ fn whatever_they_do_all_end_with_the_same() {
         }
         room.all_alike();
     }
-    println!("{runs} runs: {told} times somebody was told that something was in the way, {changes} undone");
-    assert!(told > 10 && changes > 200, "{told} {changes}");
+    println!("{runs} runs: {told} times something was in the way, {changes} undone, {nests} nests, {luts} LUTs");
+    assert!(told > 10 && changes > 200 && nests > 10 && luts > 10, "{told} {changes} {nests} {luts}");
 }
 
 /// The first two of a room of three.

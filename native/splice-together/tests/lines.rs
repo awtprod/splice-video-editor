@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use common::{alike, editor, film, title, volume};
 use splice_model::ValidProject;
 use splice_model::edit::session::Editor;
-use splice_together::line::Invitation;
+use splice_together::line::{FROM_MEMBER, Invitation};
 use splice_together::seat::Seat;
 use splice_together::session::{Ended, Sharing, Wake, Way, join, share};
 use splice_together::words::{Ask, HOST, Tell};
@@ -54,7 +54,7 @@ fn host(p: &ValidProject) -> (Sharing, Person) {
 
 fn guest(to: &Invitation, name: &str, agent: bool) -> Result<Person, String> {
     let (way, w) = join(to, name, agent, quiet())?;
-    let p = ValidProject::check(w.project.clone()).expect("valid");
+    let p = w.project.clone().open().expect("valid");
     let seat = Seat::new(w.you, p.clone());
     Ok(Person { way, seat, editor: editor(&p, &w.ids), ended: None, lost: Vec::new() })
 }
@@ -232,6 +232,29 @@ fn a_large_project_comes_whole() {
     });
     println!("a change of it reached the other in {:?}", began.elapsed());
     a.way.say(Ask::Bye);
+}
+
+/// More than the hub takes at once is refused here, and the line goes on.
+#[test]
+fn too_much_at_once_is_refused() {
+    let base = film(3);
+    let (sharing, mut a) = host(&base);
+    let mut ann = guest(&sharing.invitation(), "Ann", false).expect("in");
+    let mut q = base.to_project();
+    q.extra.insert("notes".into(), "x".repeat(FROM_MEMBER).into());
+    ann.editor.replace_current(ValidProject::check(q).expect("valid"));
+    until("it is refused", || {
+        ann.frame();
+        !ann.lost.is_empty()
+    });
+    assert!(ann.lost[0].contains("in several parts"), "{:?}", ann.lost);
+    assert!(alike(ann.editor.project(), &base));
+    volume(&mut ann.editor, "c1", 0.5);
+    until("the host has the next one", || {
+        ann.frame();
+        a.frame();
+        a.editor.project().clip("c1").and_then(|c| c.volume) == Some(0.5)
+    });
 }
 
 #[test]

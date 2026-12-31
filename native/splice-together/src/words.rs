@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use splice_model::change::{Change, Does, Thing};
+use splice_model::change::{Change, Does, Thing, Whole};
 use splice_model::schema::{Clip, Project};
 use splice_model::{LinkGroupId, Time, ValidProject};
 
@@ -109,7 +109,7 @@ pub struct Welcome {
     pub ids: String,
     /// The changes until now.
     pub revision: u64,
-    pub project: Project,
+    pub project: Whole,
     pub members: Vec<Member>,
     pub claims: Vec<Claim>,
     /// What was done last, the oldest first.

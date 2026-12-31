@@ -372,7 +372,7 @@ impl SpliceApp {
             return;
         }
         let joined = got.and_then(|(way, w)| {
-            let p = ValidProject::check(w.project.clone());
+            let p = w.project.clone().open();
             Ok((way, w, p.map_err(|e| format!("The shared project cannot be opened: {}", e.message))?))
         });
         match joined {
@@ -604,6 +604,8 @@ impl SpliceApp {
             }
         }
         if let Some(why) = moved.lost {
+            let around = self.doc.nests.iter_mut().map(|f| &mut f.parent);
+            around.chain([&mut self.doc.editor]).for_each(|e| e.forget_lost());
             self.notify_failure(format!("Your last change was not kept. {why}"));
             if let Some(at) = self.together.at.as_deref_mut() {
                 at.refused = Some(why);

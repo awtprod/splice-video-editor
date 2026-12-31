@@ -1,6 +1,7 @@
 //! A project being shared: the hub on a thread of its own, the door that others come in by, and
 //! the lines to them. And joining one.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -41,6 +42,8 @@ enum Event {
 pub struct Way {
     says: Says,
     hears: Receiver<Tell>,
+    /// The number of a change that is more than the hub takes at once: it was not sent.
+    too_much: Cell<Option<u64>>,
 }
 
 enum Says {
@@ -58,12 +61,26 @@ impl Way {
     pub fn say(&self, ask: Ask) -> bool {
         match &self.says {
             Says::Hub(tx) => tx.send(Event::Said(HOST, Box::new(ask))).is_ok(),
-            Says::Line(line) => line.say(&ask),
+            Says::Line(line) => {
+                let m = framed(&ask);
+                match ask {
+                    // (The hub would end the line, and get the same again on the next one.)
+                    Ask::Change { n, .. } if m.len() > FROM_MEMBER => {
+                        self.too_much.set(Some(n));
+                        true
+                    }
+                    _ => line.send(m),
+                }
+            }
         }
     }
 
     /// What was said to this member and not yet heard.
     pub fn next(&self) -> Result<Option<Tell>, Ended> {
+        if let Some(n) = self.too_much.take() {
+            let why = "It is more than can be sent to the others at once: do it in several parts.".into();
+            return Ok(Some(Tell::Refused { n, why }));
+        }
         match self.hears.try_recv() {
             Ok(t) => Ok(Some(t)),
             Err(TryRecvError::Empty) => Ok(None),
@@ -286,7 +303,7 @@ pub fn share(
     hub.map_err(|e| format!("The project cannot be shared: {e}."))?;
     let mut sharing = Sharing { tx: tx.clone(), key, door: None, others: false };
     sharing.open(false)?;
-    Ok((sharing, Way { says: Says::Hub(tx), hears }, Seat::new(HOST, project.clone())))
+    Ok((sharing, Way { says: Says::Hub(tx), hears, too_much: Cell::default() }, Seat::new(HOST, project.clone())))
 }
 
 impl Sharing {
@@ -356,5 +373,5 @@ pub fn join(to: &Invitation, name: &str, agent: bool, wake: Wake) -> Result<(Way
         goes_on
     };
     let line = greeting.talk(FROM_HUB, told).map_err(|e| format!("The connection was lost: {e}."))?;
-    Ok((Way { says: Says::Line(line), hears }, welcome))
+    Ok((Way { says: Says::Line(line), hears, too_much: Cell::default() }, welcome))
 }

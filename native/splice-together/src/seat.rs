@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use splice_model::change::{Change, Clash, Why};
+use splice_model::change::{Change, Clash, Whole, Why};
 use splice_model::schema::Project;
 use splice_model::{Code, ModelError, ValidProject};
 
@@ -183,8 +183,8 @@ impl Seat {
 
     /// The whole project as the hub has it now ([`Tell::Welcome`]), also after the line was lost.
     /// Of one's own work that it did not get, what goes on it stays.
-    pub fn again(&mut self, me: Who, project: Project, root: &ValidProject) -> Result<Moved, ModelError> {
-        let now = ValidProject::check(project)?;
+    pub fn again(&mut self, me: Who, project: Whole, root: &ValidProject) -> Result<Moved, ModelError> {
+        let now = project.open()?;
         let mine = Change::between(&self.settled, root);
         let (next, clashes) = mine.as_far_as_free(&now);
         *self = Seat { n: self.n, ..Seat::new(me, now) };

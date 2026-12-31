@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use splice_model::change::{Change, Does, Thing};
+use splice_model::change::{Change, Does, Thing, Whole};
 use splice_model::{Time, ValidProject};
 
 use crate::words::{self, Ask, Claim, Did, HOST, Member, Place, Tell, Welcome, Who};
@@ -121,7 +121,7 @@ impl Hub {
             you: who,
             ids: if who == HOST { "id-".into() } else { format!("{}-{who}-", self.tag) },
             revision: self.revision,
-            project: self.state.to_project(),
+            project: Whole::of(&self.state),
             members: self.members().cloned().collect(),
             claims: self.claims.clone(),
             did: self.did.iter().cloned().collect(),
