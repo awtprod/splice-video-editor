@@ -134,6 +134,30 @@ fn changed_edges_leave_the_timelines_frames_alone() {
     assert!(change_subclip(&p, "m", &same, CTX).unwrap_err().message.contains("not a subclip"));
 }
 
+/// Whose film a clip shows has an answer, and the same whatever else is in the project, also where an angle
+/// of a multicam clip is a subclip of that clip itself.
+#[test]
+fn an_angle_that_is_a_subclip_of_its_own_clip_leads_nowhere() {
+    let film = |id: &str, more: Value| {
+        let mut m =
+            json!({"id": id, "name": id, "src": format!("/{id}.mov"), "type": "video", "duration": 60, "fps": 25});
+        m.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        m
+    };
+    let mut media = vec![
+        film("cam", json!({"multicam": {"angles": [{"mediaId": "sub"}]}})),
+        film("sub", json!({"parentMediaId": "cam", "subclipIn": 0})),
+    ];
+    for more in ["m", "n"] {
+        let clip =
+            json!({"id": "k", "mediaId": "cam", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0});
+        let p = open(json!(media), json!([clip]));
+        let of = splice_model::track::footage(&p, p.clip("k").unwrap());
+        assert_eq!(of.as_deref(), Some("/sub.mov"), "{} items", media.len());
+        media.push(film(more, json!({})));
+    }
+}
+
 #[test]
 fn for_a_format_without_subclips_the_clips_are_of_the_original() {
     let p = placed(&made(&base(), "x", &sub("m", 10.0, 14.0)), "x");

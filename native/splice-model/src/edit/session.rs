@@ -72,6 +72,9 @@ pub struct Editor {
     typing: Option<String>,
     /// The field last typed in, and what that left.
     typed: Option<(String, ValidProject)>,
+    /// What [`Editor::absorb`] left when a step was still being added to; and from where to where that had led
+    /// without what came then.
+    came_into: Option<[ValidProject; 3]>,
     /// What could be redone when that step began: it can again if the step is taken back.
     undone: Vec<Step>,
     /// The oldest step, gone for that one: it is back if the step is taken back.
@@ -221,6 +224,7 @@ impl Editor {
             joined: None,
             typing: None,
             typed: None,
+            came_into: None,
             undone: Vec::new(),
             dropped: None,
             forgotten: 0,
@@ -448,6 +452,7 @@ impl Editor {
             for steps in [&mut self.undone, &mut self.history] {
                 moved_on(steps, &old);
             }
+            self.came_into = Some([self.project.clone(), old, was.clone()]);
             self.history.push(Step::to(begun));
             self.joined = joined.then(|| self.project.clone());
             self.typed = typed.map(|(field, _)| (field, self.project.clone()));
@@ -465,6 +470,11 @@ impl Editor {
     /// the project as it was with that to what it would have been without, and [`Editor::absorb`] has
     /// taken it out of the open one. A step of which nothing is left is none any more.
     pub fn forget_lost(&mut self, back: &Change) {
+        // A step that is still being added to has what they did on both of its sides, those before it do not have
+        // it: and they may have done a part of what was lost as well. So those are followed from that step as it
+        // was before. (Unless more has been added to it since.)
+        let left = |[left, _, _]: &[ValidProject; 3]| ValidProject::ptr_eq(left, &self.project);
+        let mut open = self.came_into.take().filter(left);
         for steps in [&mut self.history, &mut self.future] {
             // Followed from the latest state to the one before it was done: one of them, and what it would
             // have been.
@@ -480,25 +490,31 @@ impl Editor {
                     Some((p, without)) => Change::between(p, without).part_on(&from),
                     None => back.part_on(&from),
                 };
-                let Some(without) = without else { continue };
                 // What is alike on both sides of the step is nothing that it does. What had been done of
                 // it before the step is looked for in the ones before it.
                 let before: Vec<&Project> = steps[..i].iter().rev().map(|s| &*s.to).collect();
-                let earlier = Change::also_without(&from, &without, &to, &before);
-                moved_on(&mut steps[..i], &to);
-                if Change::none_between(&without, &earlier) {
-                    steps.remove(i);
-                } else {
-                    // (Only what differs between the two is looked at: neither need be a project that can be.)
-                    steps[i] = Step {
-                        to: ValidProject::checked_edit(earlier.clone()),
-                        from: Some(ValidProject::checked_edit(without)),
-                    };
+                let as_it_was = open.take().and_then(|[_, began, came_to]| {
+                    let earlier = Change::also_without(&came_to, &back.part_on(&came_to)?, &began, &before);
+                    Some((began, earlier))
+                });
+                if let Some(without) = without {
+                    let earlier = Change::also_without(&from, &without, &to, &before);
+                    moved_on(&mut steps[..i], &to);
+                    if Change::none_between(&without, &earlier) {
+                        steps.remove(i);
+                    } else {
+                        // (Only what differs between the two is looked at: neither need be a project that can be.)
+                        steps[i] = Step {
+                            to: ValidProject::checked_edit(earlier.clone()),
+                            from: Some(ValidProject::checked_edit(without)),
+                        };
+                    }
+                    known = Some((to, earlier));
                 }
-                if Change::none_between(&to, &earlier) {
+                known = as_it_was.or(known);
+                if known.as_ref().is_some_and(|(was, without)| Change::none_between(was, without)) {
                     break;
                 }
-                known = Some((to, earlier));
             }
         }
         // (The next edit is a step of its own.)

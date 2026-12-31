@@ -13,6 +13,7 @@
 //!
 //! The reference application has none and leaves the field alone.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -238,23 +239,70 @@ pub(crate) fn rename(c: &mut Clip, to: impl Fn(&ClipId) -> Option<ClipId>) -> bo
     let_go
 }
 
-/// Another piece of clip `was` of `p`, which is gone, for what `f` says of a clip shown for `span`:
-/// one of `clips` (of `now`) that is on the timeline with it at some time, of several the one that
-/// is there longest; and the mask of it that has the track.
-fn piece_of<'a>(
-    p: &Project,
-    was: &Clip,
-    f: &Follow,
-    span: (Time, Time),
-    now: &Project,
-    clips: impl Iterator<Item = &'a Arc<Clip>>,
-) -> Option<(ClipId, Target)> {
-    let together = |c: &Clip| c.end().min(span.1) - c.start.max(span.0);
-    clips
-        .filter(|c| c.id != was.id && together(c) > Time::ZERO)
-        .filter_map(|c| Some((c, piece((p, was), f.target(), (now, c))?)))
-        .min_by_key(|(c, _)| (std::cmp::Reverse(together(c)), c.start))
-        .map(|(c, target)| (c.id.clone(), target))
+/// What is left, in some clips, of ones that are gone. (Many may have followed one of those: what is the
+/// same for all of them is worked out once.)
+struct Left<'a> {
+    /// The clips that are there.
+    clips: &'a [Arc<Clip>],
+    /// The place of the clip that each of them follows, if that is to be asked.
+    leads: Vec<Option<usize>>,
+    /// Their pieces of a thing on a clip that is gone, each with the mask that has the track.
+    pieces: HashMap<(ClipId, Target), Vec<(usize, Target)>>,
+}
+
+impl<'a> Left<'a> {
+    fn new(clips: &'a [Arc<Clip>]) -> Left<'a> {
+        Left { clips, leads: vec![None; clips.len()], pieces: HashMap::new() }
+    }
+
+    /// Another piece of clip `was` of `p`, which is gone, for what `f` says of clip `i`: one (of `now`)
+    /// that is on the timeline with it at some time, and does not follow it itself; of several the one that
+    /// is there longest; and the mask of it that has the track.
+    fn piece_of(
+        &mut self,
+        (p, was): (&Project, &Clip),
+        f: &Follow,
+        now: &Project,
+        i: usize,
+    ) -> Option<(ClipId, Target)> {
+        let (clips, leads, target) = (self.clips, &self.leads, f.target());
+        let pieces = self.pieces.entry((was.id.clone(), target)).or_insert_with(|| {
+            let others = clips.iter().enumerate().filter(|(_, c)| c.id != was.id);
+            others.filter_map(|(k, c)| Some((k, piece((p, was), target, (now, c))?))).collect()
+        });
+        let own = &clips[i];
+        let together = |c: &Clip| c.end().min(own.end()) - c.start.max(own.start);
+        let mut known = vec![None; leads.len()];
+        pieces
+            .iter()
+            .filter(|(k, _)| *k != i && together(&clips[*k]) > Time::ZERO && !leads_to(leads, *k, i, &mut known))
+            .min_by_key(|(k, _)| (std::cmp::Reverse(together(&clips[*k])), clips[*k].start))
+            .map(|(k, target)| (clips[*k].id.clone(), *target))
+    }
+}
+
+/// Whether what `k` follows, and so on, comes to `to`; `known`: of which that is known already.
+fn leads_to(leads: &[Option<usize>], k: usize, to: usize, known: &mut [Option<bool>]) -> bool {
+    let (mut at, mut way) = (Some(k), Vec::new());
+    let found = loop {
+        match at {
+            Some(k) if k == to => break true,
+            Some(k) => match known[k] {
+                Some(found) => break found,
+                None => {
+                    // (Going round among others it does not come there.)
+                    known[k] = Some(false);
+                    way.push(k);
+                    at = leads[k];
+                }
+            },
+            None => break false,
+        }
+    };
+    if found {
+        way.into_iter().for_each(|k| known[k] = Some(true));
+    }
+    found
 }
 
 /// If `c` is a piece of what clip `was` is or was (each with its project): the mask or window of `c`
@@ -277,12 +325,11 @@ pub(crate) fn to_copied(p: &Project, clips: &mut [Arc<Clip>]) {
         return;
     }
     let set = clips.to_vec();
-    for c in clips.iter_mut().filter(|c| any(c)) {
-        let span = (c.start, c.end());
+    let mut left = Left::new(&set);
+    for (i, c) in clips.iter_mut().enumerate().filter(|(_, c)| any(c)) {
         let all: Vec<_> = all_of(c).into_iter().map(|(what, f)| (what, f.clone())).collect();
         for (what, f) in all.into_iter().filter(|(_, f)| set.iter().all(|c| c.id != f.clip)) {
-            let others = set.iter().filter(|o| o.id != c.id);
-            if let Some((clip, t)) = p.clip(&f.clip).and_then(|was| piece_of(p, was, &f, span, p, others)) {
+            if let Some((clip, t)) = p.clip(&f.clip).and_then(|was| left.piece_of((p, was), &f, p, i)) {
                 set_of(Arc::make_mut(c), what, Some(at(&Follow { clip, ..f }, t)));
             }
         }
@@ -357,20 +404,27 @@ fn change(p: &mut Project, id: &ClipId, to: impl Fn(&Follow) -> Option<Follow>) 
 pub(crate) fn settle(before: &Project, after: &mut Project) {
     let before = &*crate::identity::numbered(before);
     crate::identity::settle(before, after);
-    let ids: Vec<ClipId> = after.clips.iter().filter(|c| any(c)).map(|c| c.id.clone()).collect();
-    for id in ids {
-        let Some(own) = after.clips.find(&id).cloned() else { continue };
-        let earlier = before.clips.find(&id).cloned();
-        let as_before = |f: &Follow| earlier.as_ref().is_none_or(|c| all_of(c).iter().any(|(_, g)| *g == f));
+    if !after.clips.iter().any(|c| any(c)) {
+        return;
+    }
+    let clips = after.clips.to_vec();
+    let mut left: Option<Left> = None;
+    for (i, own) in clips.iter().enumerate().filter(|(_, c)| any(c)) {
+        let id = &own.id;
+        let earlier = before.clips.find(id);
+        let as_before = |f: &Follow| earlier.is_none_or(|c| all_of(c).iter().any(|(_, g)| *g == f));
         let mut next: Vec<(Follow, Option<Follow>)> = Vec::new();
-        for (_, f) in all_of(&own).into_iter().filter(|(_, f)| as_before(f)) {
+        for (_, f) in all_of(own).into_iter().filter(|(_, f)| as_before(f)) {
             let Some(was) = before.clips.find(&f.clip).cloned() else { continue };
             let new = match after.clips.find(&f.clip).cloned() {
                 Some(now) if Arc::ptr_eq(&now, &was) => continue,
                 Some(now) => now_at(&was, &now, f.target(), false).map(|t| at(f, t)),
                 None => {
-                    let others = after.clips.iter().filter(|c| c.id != id && !comes_back(after, &id, &c.id));
-                    match piece_of(before, &was, f, (own.start, own.end()), after, others) {
+                    let left = left.get_or_insert_with(|| Left {
+                        leads: after.clips.iter().map(|c| after.clips.position(&c.follow.as_ref()?.clip)).collect(),
+                        ..Left::new(&clips)
+                    });
+                    match left.piece_of((before, &was), f, after, i) {
                         Some((clip, t)) => Some(at(&Follow { clip, ..f.clone() }, t)),
                         None => continue,
                     }
@@ -379,7 +433,10 @@ pub(crate) fn settle(before: &Project, after: &mut Project) {
             next.push((f.clone(), new));
         }
         if !next.is_empty() {
-            change(after, &id, |f| next.iter().find(|(g, _)| g == f).map_or(Some(f.clone()), |(_, n)| n.clone()));
+            change(after, id, |f| next.iter().find(|(g, _)| g == f).map_or(Some(f.clone()), |(_, n)| n.clone()));
+            if let Some(left) = &mut left {
+                left.leads[i] = after.clips[i].follow.as_ref().and_then(|f| after.clips.position(&f.clip));
+            }
         }
     }
 }

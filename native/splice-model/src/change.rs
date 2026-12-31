@@ -439,10 +439,14 @@ impl<'a> Laying<'a> {
     fn once<C>(&self, items: &Items<C>) -> Result<(), Clash> {
         let mut seen = HashSet::new();
         let ids = items.gone.iter().map(|(id, _)| id).chain(items.changed.iter().map(|(id, _)| id));
-        if ids.into_iter().all(|id| seen.insert(id)) {
-            Ok(())
-        } else {
-            Err(self.nonsense("one thing is told of twice"))
+        if !ids.into_iter().all(|id| seen.insert(id)) {
+            return Err(self.nonsense("one thing is told of twice"));
+        }
+        // (Two new ones by one name are two different ones. And each is compared with the one that is there.)
+        let mut seen = HashSet::new();
+        match items.added.iter().filter_map(|(_, v)| id_of(v)).find(|id| !seen.insert(id.clone())) {
+            Some(id) => Err(Clash::new(&[&self.at[..], &[id]].concat(), Why::There)),
+            None => Ok(()),
         }
     }
 
@@ -529,8 +533,17 @@ impl<'a> Laying<'a> {
         let (leads_to, before) = self.states?;
         let mut luts = Luts::new();
         let v = value_at(leads_to, &self.at, &mut |l| bring(&mut luts, l))?;
-        let was = |p: &&Project| same(value_at(p, &self.at, &mut |_| ()).as_ref(), Some(&v));
-        before.iter().any(was).then(|| {
+        // (Most of them have the very same clip, or item: that is written out once.)
+        let within = |p: &Project| match &self.at[..] {
+            [list, id, ..] if list == "clips" => p.clips.find(id).map(|c| Arc::as_ptr(c).addr()),
+            [list, id, ..] if list == "media" => p.media_by_id(id).map(|m| Arc::as_ptr(m).addr()),
+            _ => None,
+        };
+        let mut seen = HashSet::new();
+        let mut was = |p: &&Project| {
+            within(p).is_none_or(|it| seen.insert(it)) && same(value_at(p, &self.at, &mut |_| ()).as_ref(), Some(&v))
+        };
+        before.iter().any(&mut was).then(|| {
             self.luts.extend(luts);
             v
         })

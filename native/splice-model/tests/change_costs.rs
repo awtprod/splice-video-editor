@@ -4,14 +4,16 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use splice_model::camera::{Camera, Lens, Path, Placed, Point, Points, Shot};
 use splice_model::change::{Change, Why};
-use splice_model::edit::commit;
-use splice_model::edit::ops::Ctx;
+use splice_model::edit::ops::{self, Ctx};
+use splice_model::edit::session::Editor;
+use splice_model::edit::{Ids, commit};
 use splice_model::migrate::{ImportOptions, import_reference};
 use splice_model::schema::{Clip, Media, Project};
-use splice_model::{Time, ValidProject};
+use splice_model::track::{Sample, Samples, Target};
+use splice_model::{Time, ValidProject, follow};
 
 fn base() -> ValidProject {
     let clip = |id: &str, track: i64, start: i64| json!({"id": id, "mediaId": "m", "type": "video", "track": track, "start": start, "duration": 10, "in": 5});
@@ -59,6 +61,98 @@ fn far_down_is_not_dear() {
         let (near, far) = (took(1, list), took(most, list));
         assert!(far < 3.0 * near, "{far} s far down, {near} s near the top, lists: {list}");
     }
+}
+
+/// When a clip goes that many follow, its other pieces are looked for once, and once for each of those which
+/// of the pieces follow it themselves.
+#[test]
+fn what_many_follow_goes_quickly() {
+    const MANY: i64 = 1_200;
+    let one = [Sample { time: 0, at: [0.1, 0.5], scale: 1.0, rotation: 0.0 }];
+    let track = json!({"file": "x", "runs": [{"anchor": [0.5, 0.5], "path": Samples::new(&one).unwrap()}]});
+    let follow = |c: String| json!({"clip": c, "mask": 0, "home": [0.4, 0.5, 0.2, 0.0]});
+    let film = |id: &str, lane: i64, start: i64, duration: i64, mask: Value| {
+        json!({"id": id, "mediaId": "m", "type": "video", "track": lane, "start": start, "duration": duration, "in": 0,
+            "effects": {"masks": [mask]}})
+    };
+    let of_it = json!({"shape": "ellipse", "track": track});
+    let mut clips = vec![film("a", 1, 0, 50, of_it.clone()), film("b", 1, 50, 1, of_it.clone())];
+    let mut media =
+        vec![json!({"id": "m", "name": "Film", "src": "/f.mov", "type": "video", "duration": 9_000, "fps": 25})];
+    // Pieces of it that each follow the one before, every one of an item of its own; and with each a title that
+    // follows "a".
+    for i in 0..MANY {
+        let mut item = media[0].clone();
+        item["id"] = json!(format!("m{i}"));
+        media.push(item);
+        let mut piece = film(&format!("p{i}"), 2, 100 + i, 1, of_it.clone());
+        piece["mediaId"] = json!(format!("m{i}"));
+        piece["follow"] = follow(if i == 0 { "long0".into() } else { format!("p{}", i - 1) });
+        clips.push(piece);
+        clips.push(json!({"id": format!("t{i}"), "type": "title", "title": "Here", "track": 3, "start": 100 + i,
+            "duration": 1, "in": 0, "follow": follow("a".into())}));
+    }
+    // And long ones, that all the pieces lead to, of which a mask follows "a".
+    for k in 0..40 {
+        let mask = json!({"shape": "ellipse", "follow": follow("a".into())});
+        let mut long = film(&format!("long{k}"), 4 + k, 100, MANY, mask);
+        if k < 39 {
+            long["follow"] = follow(format!("long{}", k + 1));
+        }
+        clips.push(long);
+    }
+    let v = json!({"name": "P", "width": 1920, "height": 1080, "fps": 25, "clips": clips, "media": media,
+        "trackCounts": {"video": 44, "audio": 1}});
+    let p = import_reference(&v, ImportOptions::default()).and_then(|i| i.valid()).expect("valid");
+    let ctx = Ctx { time: Time::ZERO, selected: None, linking: false, block: None };
+    let without = |id: &str| ops::delete_clips(&p, &[id.into()], false, ctx, &mut Ids::counter("z")).unwrap().unwrap();
+    let left = without("a");
+    for (id, what, on) in [("t0", None, "p0"), ("t1199", None, "p1199"), ("long7", Some(Target::Mask(0)), "a")] {
+        assert_eq!(*follow::get_of(left.clip(id).unwrap(), what).unwrap().clip, *on, "{id}");
+    }
+    let (followed, other) = (took(|| drop(without("a"))), took(|| drop(without("b"))));
+    assert!(followed < 5.0 * other, "{followed} s, and {other} s for one that nothing follows");
+}
+
+/// Something that was put onto all clips, off again and on again is looked for in the steps before that
+/// without every clip being written out for each of those.
+#[test]
+fn what_was_there_before_is_quickly_looked_for() {
+    let (first, _) = sent(&base(), |p| {
+        let mut c = (*p.clips[0]).clone();
+        c.extra.insert("zz".into(), json!(vec![0; 300]));
+        for i in 0..200 {
+            let (id, start) = (format!("k{i}").into(), Time::from_secs(100 + i));
+            p.clips.push(Arc::new(Clip { id, start, duration: Time::from_secs(1), ..c.clone() }));
+        }
+    });
+    let took_to_forget = |steps: usize| {
+        let mut e = Editor::new(first.on(&base()).unwrap());
+        let edit = |e: &mut Editor, f: &dyn Fn(&mut Project)| {
+            let mut next = e.project().to_project();
+            f(&mut next);
+            let next = ValidProject::check(next).unwrap();
+            assert!(e.apply(|_, _, _| Ok(Some(next))).unwrap());
+        };
+        for i in 0..steps {
+            edit(&mut e, &|p| p.clips.make_mut(0).volume = Some(0.1 + 0.001 * i as f64));
+        }
+        let all = |p: &mut Project, v: Option<f64>| {
+            for i in 0..p.clips.len() {
+                let of = |v| splice_model::schema::ClipColor { brightness: Some(v), ..Default::default() };
+                p.clips.make_mut(i).color = v.map(of);
+            }
+        };
+        e.join(true);
+        edit(&mut e, &|p| all(p, Some(90.0)));
+        let held = e.project().clone();
+        edit(&mut e, &|p| all(p, Some(110.0)));
+        let back = Change::between(e.project(), &held);
+        e.absorb(&back).unwrap();
+        took(|| e.clone().forget_lost(&back))
+    };
+    let (few, many) = (took_to_forget(1), took_to_forget(41));
+    assert!(many < 2.3 * few, "{many} s where there are 40 steps more, else {few} s");
 }
 
 /// `n` subclips, each of the one before it.
