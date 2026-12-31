@@ -586,8 +586,9 @@ mod tests {
     #[test]
     fn a_list_in_pages_is_read_with_its_last_page() {
         let (a, b) = (clips(["One", "Two"], "Hi"), clips(["Uno", "Due"], "Ho"));
+        let c = clips(["Uno", "Zwei"], "Ho");
         let mut news = News::default();
-        let done = |news: &mut News, n| news.add(&Change::between(&a, &b), &note(n), &a, &b);
+        news.add(&Change::between(&a, &b), &note(1), &a, &b);
         let give = |news: &mut News, args: Value, next: Option<u64>| {
             let mut v = json!({ "clips": [{ "id": "other" }] });
             if let Some(n) = next {
@@ -602,7 +603,6 @@ mod tests {
             news.concerns("set", &json!({ "clip": "a" }), &[], true).is_none()
         };
         let (first, second, last) = (json!({}), json!({ "skip": 100, "track": null }), json!({ "skip": 200 }));
-        done(&mut news, 1);
         give(&mut news, first.clone(), Some(100));
         give(&mut news, second.clone(), Some(200));
         give(&mut news, json!({ "skip": 200, "track": "V1" }), None);
@@ -612,7 +612,7 @@ mod tests {
         for others in [true, false] {
             give(&mut news, first.clone(), Some(100));
             if others {
-                done(&mut news, 2);
+                news.add(&Change::between(&b, &c), &note(2), &b, &c);
             } else {
                 news.call(Instant::now(), "delete_clips", &json!({ "clips": ["other"] }), &[]);
             }
