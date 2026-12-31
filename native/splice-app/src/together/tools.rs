@@ -64,6 +64,8 @@ pub struct AsAgent {
     pub(super) failed: Option<String>,
     /// Why it is not in the project any more.
     pub(super) over: Option<String>,
+    /// It was sent away, and does not come back by itself.
+    pub(super) removed: bool,
     /// What it is at.
     pub(super) doing: String,
 }
@@ -139,6 +141,7 @@ pub fn tools() -> Vec<Tool> {
 pub const NOT_THERE: [&str; 2] = ["open_project", "save_to_premiere"];
 
 const NOT_IN: &str = "This Splice is in no shared project just now.";
+const SENT_AWAY: &str = "The person who shares the project has sent you away from it, so this Splice does nothing more. Do not try to get back in: tell your user.";
 const JOINS_AGAIN: &str = "Your next call tries to join again: read the project anew then.";
 
 fn look(app: &mut SpliceApp) -> Result<Did, String> {
@@ -304,6 +307,10 @@ impl SpliceApp {
             let Some(a) = &mut self.together.agent else { return Some(job) };
             if self.together.at.is_some() {
                 return Some(job);
+            }
+            if a.removed {
+                let _ = job.answer.send(protocol::answer(Err(SENT_AWAY.into())));
+                continue;
             }
             // (It has been in one before: what it knows is not of the one it would join now.)
             let failed = a.failed.take().filter(|_| waited);

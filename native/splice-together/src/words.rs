@@ -179,6 +179,8 @@ pub enum Tell {
     File(Option<String>),
     /// It is over, and why. (The last thing somebody hears.)
     Over(String),
+    /// The host has sent them away. (So is this.)
+    Removed,
 }
 
 /// `text` on one line and without what cannot be seen, or turns round what stands beside it.

@@ -453,9 +453,8 @@ impl SpliceApp {
         if !hands_on && !self.voice.recording() {
             self.together_send("");
             let began = Instant::now();
-            loop {
+            while let Some(at) = self.together.at.as_deref().filter(|at| !at.is_lost()) {
                 // (While the open nests do not write back into the project nothing can be laid onto it.)
-                let Some(at) = self.together.at.as_deref().filter(|at| !at.is_lost()) else { break };
                 if self.doc.root_project().is_err() {
                     break;
                 }
@@ -581,6 +580,12 @@ impl SpliceApp {
             }
             Tell::File(file) => self.doc.source_path = file.map(PathBuf::from),
             Tell::Over(why) => self.over(why),
+            Tell::Removed => {
+                if let Some(a) = &mut self.together.agent {
+                    a.removed = true;
+                }
+                self.over("You were asked to leave the project.".into());
+            }
         }
     }
 

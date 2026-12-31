@@ -576,6 +576,19 @@ fn agents_and_people_work_in_one_project() {
         assert!(v.to_string().contains(&still), "{v}");
         one
     });
+    // Sent away by name, it stays away.
+    let who = host.together.at.as_ref().unwrap().members.iter().find(|m| m.agent).expect("it is in").id;
+    together(&mut host, Do::Remove(who));
+    until(&mut [&mut host, &mut guest], "its leaving", |a| a[0].together.at.as_ref().unwrap().members.len() == 2);
+    let one = meanwhile(&mut [&mut host, &mut guest], move || {
+        let mut one = one;
+        for _ in 0..2 {
+            let e = one.call("list_clips", json!({})).expect_err("sent away");
+            assert!(e.contains("has sent you away"), "{e}");
+        }
+        one
+    });
+    assert_eq!(host.together.at.as_ref().unwrap().members.len(), 2);
     drop((one, two));
     let ended = meanwhile(&mut [&mut host, &mut guest], move || (ta.join().unwrap(), tb.join().unwrap()));
     assert_eq!(ended, (Ok(()), Ok(())));

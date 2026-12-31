@@ -62,7 +62,7 @@ The `splice` command does the same work without a window (`splice export`, `rend
 - **Speech to text:** a help, not a record. In a small English test it had 92 % of a fluent speaker's words right and 74 % of a halting one's, and found 13 of 20 and 39 of 102 “um”s. Other languages have not been measured. [How good it is](docs/transcripts.md#how-good-it-is)
 - **Assistant:** it makes mistakes: look at what it did. It was tried live with Claude only.
 - **Delivery:** no DCP, IMF, Dolby Vision or embedded broadcast captions; HDR goes out as video only, not as pictures.
-- **Also missing:** plug-ins, control surfaces, output to a reference monitor, shared projects, macOS.
+- **Also missing:** plug-ins, control surfaces, output to a reference monitor, shared projects (the next version has them: [Working together](docs/working-together.md)), macOS.
 - **Not proven:** more than one real Windows desktop (one has been tried, with an NVIDIA card, where nobody could judge the sound; the automated tests run on a software one); AMD and Intel cards on Windows; Splice's AAF files in Pro Tools, Fairlight or Nuendo; a Premiere project saved back by the native editor, in Premiere; vendor camera RAW with real files.
 
 Known problems and what to do about them: [docs/known-issues.md](docs/known-issues.md).
@@ -238,6 +238,7 @@ The native editor:
 - [The editor, panel by panel](native/splice-app/README.md), [the workspace and how to build it](native/README.md), [packaging](native/packaging/README.md)
 - [Transcripts](docs/transcripts.md): editing by what is said, how good it is, what is kept and how to delete it
 - [The assistant](docs/assistant.md): setting it up, what it does, what is sent
+- [Working together](docs/working-together.md): sharing a project with people and AI agents, what happens when two change the same thing
 - [Known issues](docs/known-issues.md)
 - [Can it replace Premiere, Resolve or Final Cut Pro?](docs/can-it-replace-commercial-nles.md)
 - [Architecture and plan](docs/native/architecture.md)

@@ -156,7 +156,7 @@ fn only_the_host_has_people_leave_and_says_how_saving_went() {
     assert_eq!(h.take(a, Ask::Save, Instant::now()), vec![(To::One(HOST), Tell::Save(a))]);
     assert_eq!(h.take(HOST, Ask::Remove(HOST), Instant::now()), Say::new());
     let say = h.take(HOST, Ask::Remove(b), Instant::now());
-    assert!(matches!(&say[0], (To::Last(w), Tell::Over(_)) if *w == b));
+    assert!(matches!(&say[0], (To::Last(w), Tell::Removed) if *w == b));
     assert_eq!(h.members().count(), 2);
     assert_eq!(h.take(b, Ask::Again, Instant::now()), Say::new(), "they are gone");
 }

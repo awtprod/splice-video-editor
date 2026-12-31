@@ -839,6 +839,7 @@ mod tests {
                 "the user's own word that they looked at a clip; an export goes through without it by lost_agreed",
                 "throws away unsaved work of another session, which only the program's own question may",
                 "what the mouse or a key does on the way to an edit; the tools make the edit itself",
+                "who else may work in the project, and which one the user joins, is theirs to say",
             ]
         );
         // And the commands that are given one of the reasons with a name.

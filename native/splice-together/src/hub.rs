@@ -183,8 +183,7 @@ impl Hub {
                 here.map(|s| (To::One(s.member.id), Tell::File(self.file.clone()))).collect()
             }
             Ask::Remove(other) if who == HOST && other != HOST && self.member(other).is_some() => {
-                let bye = Tell::Over("You were asked to leave the project.".into());
-                let mut say = vec![(To::Last(other), bye)];
+                let mut say = vec![(To::Last(other), Tell::Removed)];
                 say.extend(self.leave(other));
                 say
             }
