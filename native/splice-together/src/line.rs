@@ -160,7 +160,7 @@ pub struct Key {
 pub(crate) enum Entry {
     /// Somebody with the invitation.
     New,
-    /// Who was this member, and lost the line.
+    /// Who came as this member, and lost the line.
     Back(Who),
 }
 
@@ -199,7 +199,7 @@ impl Key {
         mine.is_ok().then_some(Entry::Back(who))
     }
 
-    /// What member `who` comes back with after the line was lost, whatever the invitation is by
+    /// What who came as member `who` comes back with after the line was lost, whatever the invitation is by
     /// then. (Whether they still may is the hub's to say.)
     pub(crate) fn pass(&self, who: Who) -> String {
         format!("{who}-{}", hex(hmac::sign(&self.seals, &who.to_be_bytes()).as_ref()))

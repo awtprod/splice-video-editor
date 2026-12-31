@@ -16,6 +16,8 @@ use splice_together::words::{Ask, HOST, Tell, Who};
 struct Person {
     editor: Editor,
     seat: Seat,
+    /// The number they came in with.
+    first: Who,
     /// What is on its way to them, and from them.
     to: VecDeque<Tell>,
     from: VecDeque<Ask>,
@@ -37,6 +39,7 @@ impl Room {
             to: VecDeque::new(),
             from: VecDeque::new(),
             told: Vec::new(),
+            first: me,
         };
         let mut people = vec![person(HOST, "id-")];
         for i in 0..others {
@@ -105,16 +108,22 @@ impl Room {
 
     /// The line to somebody is cut, whatever was on it, and they come back. (The hub may not have
     /// noticed the one when it hears of the other.)
-    fn cut(&mut self, i: usize, noticed: bool) {
+    fn cut(&mut self, i: usize, noticed: bool, twice: bool) {
         let p = &mut self.people[i];
         (p.to, p.from) = Default::default();
-        let (was, now) = (p.seat.me, Instant::now());
+        let (was, first, now) = (p.seat.me, p.first, Instant::now());
         if noticed {
             let say = self.hub.lose(was, now);
             self.deliver(say);
             self.people[i].to.clear();
         }
-        let (me, say) = self.hub.come_back(was, now).expect("back");
+        if twice {
+            // (They do not hear that they are back: the new line is lost as well.)
+            let (_, say) = self.hub.come_back(first, now).expect("back");
+            self.deliver(say);
+            self.people[i].to.clear();
+        }
+        let (me, say) = self.hub.come_back(first, now).expect("back");
         self.people[i].seat.me = me;
         self.deliver(say);
         self.hears(i);
@@ -168,7 +177,7 @@ fn whatever_they_do_all_end_with_the_same() {
         for _ in 0..150 {
             let i = dice.below(n);
             if i > 0 && dice.below(30) == 0 {
-                room.cut(i, dice.below(2) == 0);
+                room.cut(i, dice.below(2) == 0, dice.below(3) == 0);
                 cuts += 1;
             }
             match dice.below(5) {
@@ -317,7 +326,7 @@ fn more_steps_than_can_be_on_their_way_all_arrive() {
 /// What somebody made had reached the hub, but not the word of it, when their line was cut.
 #[test]
 fn what_others_removed_since_does_not_come_back_with_who_was_cut_off() {
-    for noticed in [true, false] {
+    for (noticed, twice) in [(true, false), (false, false), (true, true), (false, true)] {
         let mut r = two();
         r.settle();
         assert!(title(&mut r.people[1].editor, 200));
@@ -330,7 +339,7 @@ fn what_others_removed_since_does_not_come_back_with_who_was_cut_off() {
         assert!(delete(&mut r.people[0].editor, &made, false));
         r.sends(0);
         r.hub_hears(0);
-        r.cut(1, noticed);
+        r.cut(1, noticed, twice);
         r.settle();
         r.all_alike();
         assert!(r.hub.state().clip(&made).is_none(), "it was removed");

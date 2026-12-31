@@ -138,16 +138,18 @@ impl Work {
     fn come(&mut self, greeting: Greeting, hello: &Hello, entry: Entry, now: Instant) -> Say {
         let mut come = match entry {
             Entry::New => self.hub.come(&hello.name, hello.agent, now),
-            Entry::Back(was) => {
-                let come = self.hub.come_back(was, now);
+            Entry::Back(first) => {
                 // (The line they have lost, if it is not known here yet.)
-                come.inspect(|_| drop(self.outs.remove(&was)))
+                let was = self.hub.is_now(first);
+                let come = self.hub.come_back(first, now);
+                come.inspect(|_| drop(was.and_then(|w| self.outs.remove(&w))))
             }
         };
         if let Ok((who, say)) = &mut come
             && let Some((_, Tell::Welcome(w))) = say.first_mut()
         {
-            w.pass = self.key.pass(*who);
+            // (The same one each time: they may never hear of this.)
+            w.pass = self.key.pass(if let Entry::Back(first) = entry { first } else { *who });
         }
         let who = come.as_ref().map_or(Who::MAX, |(who, _)| *who);
         let tx = self.tx.clone();

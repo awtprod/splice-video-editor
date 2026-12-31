@@ -194,9 +194,14 @@ fn who_is_asked_to_leave_stays_out() {
         a.frame();
         a.editor.project().clip("c1").and_then(|c| c.volume) == Some(0.5)
     });
-    // Not with the pass of who was sent away, nor one that is made up or was used.
-    let made_up = pass.replacen(&was.to_string(), &ben.seat.me.to_string(), 1);
-    for (pass, who) in [(&ann.pass, "Ann"), (&made_up, "Eve"), (&pass, "Ben")] {
+    // And again with the same pass: that they were back may never have reached them.
+    let before = ben.seat.me;
+    let again = come(&old, Some(&pass), "Ben", false).expect("back");
+    assert!(again.seat.me != before && again.pass == pass);
+    until("the line before is over", || ben.way.next() == Err(Ended));
+    // Not with the pass of who was sent away, nor one that is made up.
+    let made_up = pass.replacen(&was.to_string(), &again.seat.me.to_string(), 1);
+    for (pass, who) in [(&ann.pass, "Ann"), (&made_up, "Eve")] {
         assert!(come(&sharing.invitation(), Some(pass), who, false).is_err(), "{who} got in");
     }
     assert!(come(&old, Some(&format!("{HOST}-{}", &pass[2..])), "Eve", false).is_err());

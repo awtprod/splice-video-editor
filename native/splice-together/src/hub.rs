@@ -40,6 +40,8 @@ pub type Say = Vec<(To, Tell)>;
 
 struct Seated {
     member: Member,
+    /// The number they came in with, which their pass is for.
+    first: Who,
     /// When something was last heard of them.
     heard: Instant,
     /// The numbers of their latest changes that count.
@@ -50,7 +52,7 @@ struct Seated {
 
 impl Seated {
     fn new(member: Member, now: Instant) -> Seated {
-        Seated { member, heard: now, taken: VecDeque::new(), again: VecDeque::new() }
+        Seated { first: member.id, member, heard: now, taken: VecDeque::new(), again: VecDeque::new() }
     }
 }
 
@@ -120,16 +122,22 @@ impl Hub {
         self.seat(Seated::new(member, now), now)
     }
 
-    /// Lets back in who was member `was` until the line was lost. (That may not be known here yet.)
-    /// They have another number from then on, and what they have taken on is still theirs.
-    pub fn come_back(&mut self, was: Who, now: Instant) -> Result<(Who, Say), String> {
+    /// Lets back in who came as member `first` and lost the line. (That may not be known here yet;
+    /// and they may not know that they were let back in before, if that line was lost as well.) They
+    /// have another number from then on, and what they have taken on is still theirs.
+    pub fn come_back(&mut self, first: Who, now: Instant) -> Result<(Who, Say), String> {
         self.forget_lost(now);
-        let of = |all: &[Seated]| all.iter().position(|s| s.member.id == was && was != HOST);
+        let of = |all: &[Seated]| all.iter().position(|s| s.first == first && first != HOST);
         let (seated, lost) = (of(&self.members), of(&self.lost));
         let from = if seated.is_some() { &mut self.members } else { &mut self.lost };
         let i = seated.or(lost).ok_or("You are not a member of this project any more: ask for an invitation.")?;
         let s = from.remove(i);
         self.seat(s, now)
+    }
+
+    /// The number that who came as member `first` has now, unless it is known that their line is lost.
+    pub fn is_now(&self, first: Who) -> Option<Who> {
+        self.members.iter().find(|s| s.first == first).map(|s| s.member.id)
     }
 
     fn seat(&mut self, mut s: Seated, now: Instant) -> Result<(Who, Say), String> {

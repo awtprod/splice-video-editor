@@ -197,13 +197,13 @@ fn who_lost_the_line_comes_back_with_what_they_had() {
     // Back, under another number; and once more before the hub knows of the second loss.
     let mut was = a;
     for _ in 0..2 {
-        let (me, say) = h.come_back(was, now).expect("back");
+        let (me, say) = h.come_back(a, now).expect("back");
         let Tell::Welcome(w) = &say[0].1 else { panic!("no welcome") };
         assert!(me != was && w.you == me && w.ids.contains(&format!("-{me}-")));
         assert_eq!((w.taken.as_slice(), w.claims.len(), w.claims[0].who, w.claims[0].id), (&[1][..], 1, me, id));
         assert!(say.iter().any(|(to, t)| *to == To::Others(me) && matches!(t, Tell::Claims(c) if c[0].who == me)));
         assert_eq!(h.members().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Host", "Codex", "Claude"]);
-        assert!(h.come_back(was, now).is_err(), "once each");
+        assert!(h.is_now(a) == Some(me) && h.come_back(me, now).is_err(), "the pass is for the first one");
         assert_eq!(h.lose(was, now), Say::new(), "that was the old line");
         was = me;
     }
@@ -212,7 +212,7 @@ fn who_lost_the_line_comes_back_with_what_they_had() {
     // Not after they left, were sent away, or stayed away too long; and nobody is the host.
     h.lose(was, now);
     let late = now + Duration::from_secs(121);
-    assert!(h.come_back(was, late).is_err());
+    assert!(h.is_now(a).is_none() && h.come_back(a, late).is_err());
     let say = h.take(b, Ask::Place(Place::default()), late);
     assert!(say.contains(&(To::All, Tell::Claims(Vec::new()))), "{say:?}");
     let ann = come(&mut h, "Ann", false);
