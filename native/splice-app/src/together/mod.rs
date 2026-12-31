@@ -548,7 +548,9 @@ impl SpliceApp {
     /// The user goes for something for which the open project is given up: whatever they were asked, and
     /// said, about unsaved work was before.
     pub(crate) fn together_asks(&mut self) {
-        (self.together.asked, self.together.settled) = (self.together.came, None);
+        // (While there is none, what the files say meanwhile is no work of anybody's.)
+        let settled = (!self.doc.dirty()).then(|| self.mark());
+        (self.together.asked, self.together.settled) = (self.together.came, settled);
     }
 
     /// In somebody else's project that is given up for `then`: whether what was done here last did not
@@ -599,6 +601,7 @@ impl SpliceApp {
     fn keep_a_copy(&mut self) {
         if self.doc.is_shared() && self.together.agent.is_none() {
             self.doc.no_longer_shared();
+            self.together.settled = None;
         }
     }
 

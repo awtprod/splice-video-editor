@@ -265,16 +265,26 @@ fn what_is_done_after_the_answer_is_asked_about_in_ones_own_window_too() {
     let rate = splice_model::FrameRate::new(25, 1).unwrap();
     splice_app::document::Document::new("Other", 1920, 1080, rate).save(Some(&other)).expect("saved");
     with_clips(&dir).doc.save(Some(&film)).expect("saved");
-    for more in [false, true] {
+    for (unsaved, more) in [(true, false), (true, true), (false, false)] {
         let Some((mut app, rs)) = gpu_app(&dir) else { return };
         app.run(Command::Open(film.clone())).expect("opened");
         let mut h = harness(app, Some(rs), [1280.0, 800.0]);
-        delete_the_first(h.state_mut());
+        if unsaved {
+            delete_the_first(h.state_mut());
+        }
         h.state_mut().request_open(None);
         h.step();
         h.step();
-        click(&mut h, "Don't save");
+        if unsaved {
+            click(&mut h, "Don't save");
+        }
         choose(&mut h, &other);
+        // (What is only read from the files meanwhile is no reason to ask.)
+        h.state_mut()
+            .doc
+            .editor
+            .revise_media(&|m| Some(splice_model::schema::Media { audio_streams: Some(7), ..m.clone() }));
+        assert!(h.state().doc.dirty());
         if more {
             delete_the_first(h.state_mut());
         }
