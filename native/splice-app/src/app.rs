@@ -411,6 +411,11 @@ pub struct SpliceApp {
     pub log_dir: PathBuf,
     /// Failures to show in a dialog once no other dialog is open (title, reason).
     pub errors: std::collections::VecDeque<(String, String)>,
+    /// A save that found another version in the project's file: asked about as soon as no other
+    /// dialog is open.
+    pub changed_file: Option<crate::writer::ChangedFile>,
+    /// The project file marked as open in this window ([`crate::document::hold_open`]).
+    open_mark: Option<(PathBuf, Option<std::fs::File>)>,
     /// Tests: folders and addresses to open are recorded here instead of opened.
     pub record_opens: Option<Vec<String>>,
     /// Commands queued by panels this frame.
@@ -648,6 +653,8 @@ impl SpliceApp {
             recoveries: Vec::new(),
             log_dir,
             errors: std::collections::VecDeque::new(),
+            changed_file: None,
+            open_mark: None,
             record_opens: None,
             pending: Vec::new(),
             clips: Default::default(),
@@ -895,6 +902,8 @@ impl SpliceApp {
         // Only this run's own autosaves of the old document go (another run's recovered file
         // stays until saved or discarded).
         self.doc.discard_autosave();
+        self.changed_file = None;
+        self.open_mark = None;
         // Work queued for the old document (imports, listings) must not land in the new one,
         // nor a frame of its picture.
         self.prober.cancel_all();
@@ -1142,6 +1151,26 @@ impl SpliceApp {
         Ok(())
     }
 
+    /// Saves over what another window or program left in the project's file: the user has read that
+    /// it would be lost. (Only over that: a version saved there meanwhile is asked about again.)
+    pub fn replace_changed(&mut self, changed: crate::writer::ChangedFile) -> Result<(), String> {
+        self.doc.disk = Some(changed.found);
+        self.start_save(None, changed.then)
+    }
+
+    /// Marks the open project's file as open here, and says whether another window has it open.
+    pub fn mark_open(&mut self) -> bool {
+        if self.open_mark.as_ref().map(|m| &m.0) == self.doc.path.as_ref() {
+            return false;
+        }
+        // (The old mark goes first: it may be the same file by another name.)
+        self.open_mark = None;
+        let Some(path) = self.doc.path.clone() else { return false };
+        let (mark, elsewhere) = crate::document::hold_open(&self.doc.autosave_dir, &path);
+        self.open_mark = Some((path, mark));
+        elsewhere
+    }
+
     /// Writes an autosave of the current state through the writer, if one is needed.
     /// What a refusal says about the work it could not write: kept in recovery (written now and
     /// checked on disk), and what to do; or, if it could not be kept, that too.
@@ -1194,8 +1223,9 @@ impl SpliceApp {
         for done in self.writer.drain() {
             match done {
                 WriteDone::Saved { path, generation, project, result, then } => match result {
-                    Ok(()) => {
-                        self.doc.saved_as(&path, project, generation);
+                    Ok(disk) => {
+                        self.doc.saved_as(&path, project, generation, disk);
+                        self.mark_open();
                         self.prefs.add_recent(&path);
                         self.save_prefs();
                         self.notify(format!("Saved {}", path.display()));
@@ -1234,6 +1264,18 @@ impl SpliceApp {
                     self.doc.autosave_failed(generation);
                 }
                 WriteDone::Autosaved { generation, .. } => self.doc.autosave_answered(generation),
+                WriteDone::Changed(mut changed) => {
+                    self.doc.save_failed();
+                    let why = changed.why();
+                    self.notify_failure(format!("Could not save the project: {why}"));
+                    if let Some(then) = &changed.then {
+                        self.save_kept_it(then, &why);
+                        self.end_blocking_save();
+                    }
+                    // (Asked once for all: what an earlier save was to go on with still follows.)
+                    changed.then = changed.then.or(self.changed_file.take().and_then(|c| c.then));
+                    self.changed_file = Some(changed);
+                }
                 WriteDone::Superseded { .. } => {}
             }
         }

@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::curves::{self, clip_keyframe_window, source_delta};
 use super::{
-    Edge, Ids, clip_at, commit, following_transition, is_blend, is_still, linked_clips, media_duration_of,
+    Edge, Ids, clip_at, commit, following_transition, is_blend, is_endless, is_still, linked_clips, media_duration_of,
     partners_at_edge, partners_within, requested_transition_length, resolve, scale, transition_before,
     transition_length, unscale,
 };
@@ -1639,7 +1639,7 @@ pub fn trim_edge(p: &ValidProject, id: &str, edge: Edge, at: Time, ripple: bool,
     let (old_start, old_end) = (clip.start, clip.end());
     let boundary = snap(p, at);
     let speed = clip.speed();
-    let still = is_still(p, clip);
+    let still = is_endless(p, clip);
     let source_end = media_duration_of(p, clip);
     let (earliest, latest) = if still {
         (Time::ZERO, Time::MAX)
@@ -1726,7 +1726,8 @@ pub fn trim_edge(p: &ValidProject, id: &str, edge: Edge, at: Time, ripple: bool,
         } else {
             (Time::ZERO.min(member.source_in), source_limit(p, member))
         };
-        if next_duration < f - MS || (!is_still(p, member) && (next_in < early || late.is_some_and(|l| used_end > l))) {
+        if next_duration < f - MS || (!is_endless(p, member) && (next_in < early || late.is_some_and(|l| used_end > l)))
+        {
             return Err(ModelError::new(Code::BeyondSource, "Linked clip cannot be trimmed beyond its source.")
                 .at_clip(&member.id));
         }
@@ -1791,7 +1792,7 @@ pub const MINIMUM_LENGTH: &str =
 /// reads now when it already reads past it (an edit may not make that worse). `None`: a still or
 /// a clip without a source length. With the reference's rounding, its 10 ms allowance.
 pub fn source_limit(p: &Project, c: &Clip) -> Option<Time> {
-    if is_still(p, c) {
+    if is_endless(p, c) {
         return None;
     }
     let m = media_duration_of(p, c)?;
@@ -1865,7 +1866,7 @@ fn trim_fit(p: &Project, members: &[&Arc<Clip>], edge: Edge, shift: Time, ripple
             // The trimmed clip's own edge is what the drag moves.
             any_moved |= n == 0 && moved != Time::ZERO;
             let head = if edge == Edge::Start { candidate } else { Time::ZERO };
-            let inside = is_still(p, member)
+            let inside = is_endless(p, member)
                 || (source_in >= Time::ZERO.min(member.source_in)
                     && source_limit(p, member).is_none_or(|l| source_end_used(member, source_in, duration, head) <= l));
             let long = duration >= f;
@@ -2047,7 +2048,7 @@ fn source_room(c: &Clip, edge: Edge, requested: Time, source_end: Option<Time>) 
 }
 
 fn edit_room(p: &Project, c: &Clip, edge: Edge, requested: Time) -> Time {
-    if is_still(p, c) { Time::MAX } else { source_room(c, edge, requested, media_duration_of(p, c)) }
+    if is_endless(p, c) { Time::MAX } else { source_room(c, edge, requested, media_duration_of(p, c)) }
 }
 
 /// `Editor.slideClip(id, delta)`: move a clip between its neighbours, which give and take the

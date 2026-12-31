@@ -285,3 +285,41 @@ fn a_caption_ends_within_a_day() {
     assert!(update_caption(&late, "c", &patch(Some(86_200.0), None), ctx).is_err());
     assert!(add_caption(&p, "d".into(), secs(86_399.0), ctx).is_err());
 }
+
+/// A title has no footage before its start: its left edge goes wherever there is room, and what is
+/// keyframed on it stays where it was.
+#[test]
+fn a_title_can_begin_earlier() {
+    use splice_model::edit::Edge;
+    use splice_model::edit::ops::{roll_edit, slide_clip, trim_edge, with_reference_rounding};
+    let title = |id: &str, start: i64, duration: i64| {
+        json!({"id": id, "mediaId": null, "type": "title", "track": 1, "start": start, "duration": duration,
+            "in": 0, "title": id, "keyframes": {"opacity": [{"time": 0, "value": 0}, {"time": 1, "value": 100}]}})
+    };
+    let clips = [title("a", 0, 2), title("b", 5, 4), title("c", 9, 4)];
+    let p = json!({"name": "t", "width": 1920, "height": 1080, "fps": 25, "media": [], "clips": clips});
+    let p = ValidProject::check(open_any(&p.to_string()).unwrap().project).unwrap();
+    let s = Time::from_secs;
+    let is = |p: &ValidProject, id: &str| (p.clip(id).unwrap().start, p.clip(id).unwrap().duration);
+    let trim = |p: &ValidProject, at, ripple| trim_edge(p, "b", Edge::Start, at, ripple, CTX);
+
+    let q = trim(&p, s(3), false).unwrap().expect("longer");
+    assert_eq!((is(&q, "b"), is(&q, "c")), ((s(3), s(6)), (s(9), s(4))));
+    let up = |p: &ValidProject| {
+        let b = p.clip("b").unwrap();
+        let full = b.keyframes.as_ref().unwrap()["opacity"].iter().find(|k| k.value == 100.0);
+        b.start + full.unwrap().time
+    };
+    assert_eq!((up(&p), up(&q)), (s(6), s(6)), "the fade ends when it did");
+    // (Rippled: it keeps its place, and what follows moves on.)
+    let r = trim(&p, s(3), true).unwrap().expect("longer");
+    assert_eq!((is(&r, "b"), is(&r, "c")), ((s(5), s(6)), (s(11), s(4))));
+    assert!(trim(&p, s(1), false).is_err(), "not over the title before it");
+    // The cut between two titles, and a title between its neighbours, go both ways.
+    let rolled = roll_edit(&p, "b", "c", s(7), CTX).unwrap().expect("rolled");
+    assert_eq!((is(&rolled, "b"), is(&rolled, "c")), ((s(5), s(2)), (s(7), s(6))));
+    let slid = slide_clip(&p, "b", Time::ZERO - s(2), CTX).unwrap().expect("slid");
+    assert_eq!((is(&slid, "b"), is(&slid, "c")), ((s(3), s(4)), (s(7), s(6))));
+    // The reference application's own rule is untouched.
+    assert_eq!(with_reference_rounding(|| trim(&p, s(3), false)).unwrap(), None);
+}

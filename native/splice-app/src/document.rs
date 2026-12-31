@@ -15,6 +15,7 @@ use splice_model::edit::session::{Editor, renamed_files};
 use splice_model::migrate::{open_any, save_native};
 use splice_model::schema::{MediaKind, Project};
 use splice_model::{FrameRate, MediaId, ValidProject};
+use splice_nleprojects::cli::sha256_hex;
 
 /// The extension of native projects.
 pub const EXTENSION: &str = "splice";
@@ -45,6 +46,9 @@ pub struct Document {
     /// The reference project this was migrated from (never written to).
     pub source_path: Option<PathBuf>,
     saved: ValidProject,
+    /// What the project file held when this document last read or wrote it (the SHA-256 of its
+    /// bytes): a save replaces only that. `None`: no file yet, or not known.
+    pub disk: Option<String>,
     /// Media whose colour rule is still to be applied (reference imports, until probed).
     pub colour_pending: HashSet<MediaId>,
     autosave_key: String,
@@ -143,6 +147,7 @@ impl Document {
             notes,
             source_path: None,
             saved: project,
+            disk: None,
             colour_pending: HashSet::new(),
             autosave_key: key,
             autosave_dir: autosave_dir(),
@@ -179,7 +184,9 @@ impl Document {
         if reference {
             Ok(Document::migrated(project, path, notes))
         } else {
-            Ok(Document::from_project(project, Some(path.to_path_buf()), Origin::Native, notes))
+            let mut d = Document::from_project(project, Some(path.to_path_buf()), Origin::Native, notes);
+            d.disk = Some(sha256_hex(text.as_bytes()));
+            Ok(d)
         }
     }
 
@@ -326,8 +333,10 @@ impl Document {
         recovery.sort();
         recovery.dedup();
         let record = self.autosave_dir.join(format!("{key}.saved.json"));
+        // (Another file than its own was chosen just now, and what is there agreed to.)
+        let over = self.disk.clone().filter(|_| self.path.as_deref().is_some_and(|own| same_file(own, &target)));
         Ok(crate::writer::WriteJob {
-            kind: crate::writer::JobKind::Save { then, recovery, adopted: self.adopted.clone(), record },
+            kind: crate::writer::JobKind::Save { then, recovery, adopted: self.adopted.clone(), record, over },
             path: target,
             generation,
             project,
@@ -342,9 +351,12 @@ impl Document {
         w.send(job);
         match w.wait(Duration::from_secs(60)) {
             Some(crate::writer::WriteDone::Saved { path, generation, project, result, .. }) => {
-                result?;
-                self.saved_as(&path, project, generation);
+                self.saved_as(&path, project, generation, result?);
                 Ok(path)
+            }
+            Some(crate::writer::WriteDone::Changed(c)) => {
+                self.save_failed();
+                Err(c.why())
             }
             _ => Err(format!("Could not save {}", target.display())),
         }
@@ -352,12 +364,14 @@ impl Document {
 
     /// Records a finished save of `project` (the snapshot of `generation`) to `path`: the
     /// document is clean if nothing changed since and now belongs to that file. A result older
-    /// than one already recorded changes nothing.
-    pub fn saved_as(&mut self, path: &Path, project: ValidProject, generation: u64) {
+    /// than one already recorded changes nothing. `disk` is what the file holds now
+    /// ([`Document::disk`]).
+    pub fn saved_as(&mut self, path: &Path, project: ValidProject, generation: u64, disk: String) {
         if generation < self.saved_generation {
             return;
         }
         self.saved_generation = generation;
+        self.disk = Some(disk);
         // Now that the copy in the new folder exists, the open document takes its folder and
         // the media paths that resolve from it: in every state that undo and redo bring back, and
         // in the sequences around an open nest. Not an undo step: it is part of the save.
@@ -567,6 +581,7 @@ impl Document {
             session: session_id().to_string(),
             generation,
             level,
+            base: if level == 0 { self.disk.clone() } else { None },
             level_of: (level > 0).then(|| self.nests.first().map(|f| f.parent.project().name.clone())).flatten(),
         };
         crate::writer::WriteJob {
@@ -660,6 +675,7 @@ impl Document {
             d.autosave_dir = dir.to_path_buf();
         }
         d.source_path = entry.info.protected_original.clone();
+        d.disk = entry.info.base.clone();
         d.saved = ValidProject::check(Project::new("", 16, 16, FrameRate::whole(25).expect("25"))).expect("valid");
         // Autosaves go to a file of this run's own; the recovered file is kept as it is until
         // the recovered work has been saved.
@@ -843,6 +859,9 @@ pub struct Recovery {
     pub level: u32,
     /// For a nest level: the project it belongs to (its name).
     pub level_of: Option<String>,
+    /// What the project's own file held when the work was begun ([`Document::disk`]): saved since
+    /// by another window, it is not replaced unasked.
+    pub base: Option<String>,
 }
 
 /// An autosave found at startup.
@@ -970,6 +989,26 @@ pub(crate) fn is_live(dir: &Path, session: &str) -> bool {
             false
         }
         Err(_) => false,
+    }
+}
+
+/// Marks the project at `path` as open here for as long as the file returned is kept, and says
+/// whether another window has it open. (The mark is the first one's: a window that comes second has
+/// none, and is not seen by a third once the first is gone. It is for a notice; saving looks at the
+/// file itself.)
+pub(crate) fn hold_open(dir: &Path, path: &Path) -> (Option<std::fs::File>, bool) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).hash(&mut h);
+    let _ = std::fs::create_dir_all(dir);
+    let mut options = std::fs::File::options();
+    let file = live_file(dir, &format!("open{:016x}", h.finish()));
+    let Ok(f) = crate::prefs::private(options.write(true).create(true).truncate(false)).open(file) else {
+        return (None, false);
+    };
+    match f.try_lock() {
+        Ok(()) => (Some(f), false),
+        Err(e) => (None, matches!(e, std::fs::TryLockError::WouldBlock)),
     }
 }
 

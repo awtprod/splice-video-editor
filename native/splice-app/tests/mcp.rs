@@ -886,6 +886,36 @@ fn without_a_window_each_change_is_kept_at_once() {
     t.join().unwrap().expect("a clean end");
 }
 
+/// What a window has saved meanwhile is not replaced; the program is told, and can save beside it.
+#[test]
+fn without_a_window_a_newer_save_is_not_replaced() {
+    let dir = common::scratch("mcp-behind");
+    let (config, project) = (dir.join("config"), dir.join("p.splice"));
+    let (mut c, input, output) = Client::new();
+    let t = std::thread::spawn(move || {
+        let startup = Startup { config_dir: Some(config), ..Startup::default() };
+        alone::run(startup, None, false, input, output)
+    });
+    c.call("add_marker", marker("One")).expect("made");
+    c.call("save_project", json!({ "path": project.display().to_string() })).expect("saved");
+    let mut window = splice_app::document::Document::open(&project).expect("it opens");
+    window.editor.apply(splice_model::edit::ops::add_marker).expect("a second marker");
+    window.save(None).expect("its own file");
+    let theirs = std::fs::read(&project).unwrap();
+    c.call("add_marker", marker("Two")).expect("made");
+    for _ in 0..2 {
+        let why = c.call("save_project", json!({})).expect_err("it would be lost");
+        assert!(why.contains("changed by another window"), "{why}");
+        assert_eq!(std::fs::read(&project).unwrap(), theirs);
+    }
+    let copy = dir.join("copy.splice");
+    c.call("save_project", json!({ "path": copy.display().to_string() })).expect("saved beside it");
+    c.call("save_project", json!({})).expect("its own from then on");
+    assert_eq!(std::fs::read(&project).unwrap(), theirs);
+    drop(c);
+    t.join().unwrap().expect("a clean end");
+}
+
 /// What a call waits for is answered when it is done, also of a project that is not saved, for which nothing
 /// else happens before the next autosave.
 #[test]
