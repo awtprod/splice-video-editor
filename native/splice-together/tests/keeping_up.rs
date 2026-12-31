@@ -314,14 +314,14 @@ fn a_step_that_is_in_the_way_takes_no_other_with_it() {
 /// that the other has removed since. Whichever is first, and however far they have come by then.
 #[test]
 fn what_stays_of_a_step_is_what_is_undone() {
+    type Edit = dyn Fn(&mut Editor);
     let flags = |n: u32| (n & 1 > 0, n & 2 > 0, n & 4 > 0, n & 8 > 0, n & 16 > 0);
     for (n, (lost_first, one_sent, two_sent, heard, cut)) in (0..32).map(|n| (n, flags(n))) {
         let mut r = two();
         r.settle();
         let quieter = |e: &mut Editor| assert!(volume(e, "c1", 0.5));
         let gone = |e: &mut Editor| assert!(delete(e, "c3", false));
-        let (one, two): (&dyn Fn(&mut Editor), &dyn Fn(&mut Editor)) =
-            if lost_first { (&gone, &quieter) } else { (&quieter, &gone) };
+        let (one, two): (&Edit, &Edit) = if lost_first { (&gone, &quieter) } else { (&quieter, &gone) };
         r.people[1].editor.join(true);
         for (edit, sent) in [(one, one_sent), (two, two_sent)] {
             edit(&mut r.people[1].editor);
