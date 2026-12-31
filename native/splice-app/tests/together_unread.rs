@@ -104,6 +104,36 @@ fn an_agent_does_not_cut_away_what_was_just_done_inside_a_nest() {
     meanwhile(&mut [&mut host], move || t.join().unwrap()).expect("a clean end");
 }
 
+/// Nor is it by a step that the agent had taken back, and does again: there is more in the sequence by now.
+#[test]
+fn an_agent_does_not_do_again_what_would_take_away_what_was_just_done() {
+    let (mut host, nest) = with_a_nest("together-unread-redo");
+    let shows = showing(&root(&host), &nest)[0].id.to_string();
+    let (mut c, t) = agent(&host.config_dir, "Claude");
+    let undo = |what: &str| ("undo", json!({ "what": what }));
+    let c = meanwhile(&mut [&mut host], move || {
+        reads(&mut c);
+        for (tool, args) in
+            [("delete_clips", json!({ "clips": [shows], "ripple": false })), undo("undo"), undo("redo"), undo("undo")]
+        {
+            parts(c.call(tool, args));
+        }
+        c
+    });
+    host.enter_nest(&nest).expect("into it");
+    also(&mut host, "add_title", json!({ "text": "ANNA", "at": 0.5, "length": 0.5 }));
+    let mut c = hears(&mut host, c);
+    let before = root(&host);
+    let c = meanwhile(&mut [&mut host], move || {
+        let e = c.call("undo", undo("redo").1).expect_err("it is stopped");
+        assert!(e.contains("Nothing was done") && e.contains("ANNA"), "{e}");
+        c
+    });
+    assert!(root(&host) == before);
+    drop(c);
+    meanwhile(&mut [&mut host], move || t.join().unwrap()).expect("a clean end");
+}
+
 /// The colour of a file is changed wherever the file is, also in nested sequences. Who has read of it where
 /// they ask for it has read enough.
 #[test]

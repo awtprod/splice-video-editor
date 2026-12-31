@@ -364,7 +364,7 @@ impl Hub {
                 c.what
             )
         };
-        if let Some(c) = others.iter().find(|c| self.ends_claimed_nest(change, &c.nests)) {
+        if let Some(c) = others.iter().find(|c| self.ends_claimed_nest(change, next, &c.nests)) {
             return Some(not_yours("A nested sequence in it".into(), c));
         }
         let mut found = None;
@@ -388,30 +388,24 @@ impl Hub {
         Some(not_yours(if made { "The place of a new clip".into() } else { format!("Clip {id}") }, claim))
     }
 
-    /// Whether `change` takes away the sequence inside `nests`, or a clip that shows it.
-    fn ends_claimed_nest(&self, change: &Change, nests: &[String]) -> bool {
-        let mut ends = false;
-        for (depth, nest) in nests.iter().enumerate() {
+    /// Whether `change` takes away the sequence inside `nests`, or a clip that shows it (which can also be
+    /// there still, with something else in it), `next` being the project with it.
+    fn ends_claimed_nest(&self, change: &Change, next: &ValidProject, nests: &[String]) -> bool {
+        nests.iter().enumerate().any(|(depth, nest)| {
             let around = &nests[..depth];
-            let shows: HashSet<&str> = words::inside(&self.state, around)
-                .map(|p| words::showing(p, nest).into_iter().map(|c| &*c.id).collect())
-                .unwrap_or_default();
+            let shows = |p| {
+                let shows = words::inside(p, around).map(|p| words::showing(p, nest)).unwrap_or_default();
+                shows.into_iter().map(|c| &*c.id).collect::<HashSet<&str>>()
+            };
+            let mut ends = !shows(&self.state).is_subset(&shows(next));
             change.each(&mut |at, thing, does| {
-                if !around.iter().map(String::as_str).eq(at.iter().copied()) {
-                    return;
-                }
-                ends |= match thing {
-                    Thing::Media(id) if id == nest => match &does {
-                        Does::Changed(fields) => fields.contains(&"nestedProject"),
-                        does => *does == Does::Gone,
-                    },
-                    Thing::Media(_) => false,
-                    Thing::Clip(id) => does == Does::Gone && shows.contains(id),
-                    Thing::Field(_) => false,
-                };
+                let of = matches!(thing, Thing::Media(id) if id == nest)
+                    && around.iter().map(String::as_str).eq(at.iter().copied());
+                ends |= of && matches!(does, Does::Gone)
+                    || of && matches!(&does, Does::Changed(fields) if fields.contains(&"nestedProject"));
             });
-        }
-        ends
+            ends
+        })
     }
 
     fn claim(&mut self, who: Who, mut c: Claim) -> Say {

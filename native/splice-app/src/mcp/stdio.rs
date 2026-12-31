@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,8 @@ use super::{Access, Job, serve};
 
 /// How long calls under way are waited for after the client has said its last word.
 const LAST: Duration = Duration::from_secs(5);
+/// The most lines read ahead of the one that is being answered.
+const WAITING: usize = 100;
 
 /// The calls under way, by their ids.
 type Under = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
@@ -32,9 +35,23 @@ impl<R: Read> Read for Heard<R> {
     }
 }
 
+/// The lines that come in, each with when it did: also while one before it is still being answered.
+fn lines(input: impl Read + Send + 'static) -> Receiver<(Vec<u8>, Instant)> {
+    let (tx, rx) = sync_channel(WAITING);
+    std::thread::spawn(move || {
+        let mut input = BufReader::new(Heard(input, Instant::now()));
+        let mut line = Vec::new();
+        while matches!(input.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            if tx.send((std::mem::take(&mut line), input.get_ref().1)).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
 /// Answers what comes in until there is no more.
-pub fn talk(server: &Server, input: impl Read, output: impl Write + Send + 'static) {
-    let mut input = BufReader::new(Heard(input, Instant::now()));
+pub fn talk(server: &Server, input: impl Read + Send + 'static, output: impl Write + Send + 'static) {
     let output = Arc::new(Mutex::new(output));
     let say = move |v: &Value| {
         let mut o = output.lock().unwrap_or_else(|e| e.into_inner());
@@ -42,13 +59,7 @@ pub fn talk(server: &Server, input: impl Read, output: impl Write + Send + 'stat
         let _ = writeln!(o, "{v}").and_then(|()| o.flush());
     };
     let under = Under::default();
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        if !matches!(input.read_until(b'\n', &mut line), Ok(n) if n > 0) {
-            break;
-        }
-        let came = input.get_ref().1;
+    for (line, came) in lines(input) {
         if line.trim_ascii().is_empty() {
             continue;
         }

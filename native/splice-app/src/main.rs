@@ -306,7 +306,7 @@ fn main() {
     if args.mcp_window {
         let folder = args.config.unwrap_or_else(splice_app::prefs::config_dir);
         let server = splice_app::mcp::stdio::window(folder);
-        splice_app::mcp::stdio::talk(&server, std::io::stdin().lock(), std::io::stdout());
+        splice_app::mcp::stdio::talk(&server, std::io::stdin(), std::io::stdout());
         return;
     }
     // A panic that unwinds out of the editor ends it: then, on Windows (no console), a message

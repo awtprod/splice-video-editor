@@ -27,6 +27,12 @@ const SAVES: Duration = Duration::from_secs(40);
 /// The tools that are about nothing an agent could have read wrongly.
 const NOT_READ: [&str; 3] = ["undo", "release_work", "save_project"];
 
+/// Whether what a call does is about nothing the agent could have read wrongly. (What it does again can by now
+/// be about more than it was.)
+fn needs_no_reading(job: &Job) -> bool {
+    NOT_READ.contains(&job.tool.name) && job.args["what"] != "redo"
+}
+
 /// The answer to a call that is not done, as something `it` is about was changed: `what`, and `how` that is
 /// read again.
 fn unread(it: &str, (what, how): (String, String)) -> String {
@@ -390,7 +396,7 @@ impl SpliceApp {
         at.news.call(job.came, tool.name, &job.args, &nests);
         let changes = tool.kind == Kind::Change;
         if !looks
-            && !NOT_READ.contains(&tool.name)
+            && !needs_no_reading(job)
             && let Some(what) = at.news.concerns(tool.name, &job.args, &nests, changes)
         {
             return Some(unread("what this call is about", what));
@@ -407,7 +413,7 @@ impl SpliceApp {
     pub(crate) fn unread_together(&mut self, job: &Job) -> Option<String> {
         let here: Vec<String> = self.doc.nests.iter().map(|f| f.media.to_string()).collect();
         let a = self.together.agent.as_mut()?;
-        let at = self.together.at.as_deref().filter(|_| !NOT_READ.contains(&job.tool.name))?;
+        let at = self.together.at.as_deref().filter(|_| !needs_no_reading(job))?;
         // (What does not write back goes nowhere yet.)
         let (was, now) = (at.seat.seen(), self.doc.root_project().ok()?);
         let knew = a.knew.replace((now.clone(), at.news.all()));

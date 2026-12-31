@@ -727,6 +727,23 @@ fn an_agent_looks_again_before_it_changes_what_others_have_changed() {
         c
     });
 
+    // Nor to one that came right after such a list, before that was answered.
+    let n = also(&mut host, "set_track", json!({ "track": "V1", "locked": true }));
+    let mut c = meanwhile(&mut [&mut host], move || {
+        knows(&mut c, n);
+        let one = |id: u32, name: &str, args: Value| {
+            let params = json!({ "name": name, "arguments": args });
+            json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params })
+        };
+        c.say(&json!([one(9003, "get_project", json!({})), one(9004, "list_clips", json!({}))]));
+        c.say(&one(9005, "set_track", json!({ "track": "V1", "locked": false })));
+        let (first, then) = (c.hear(), c.hear());
+        assert!(first[0]["id"] == 9003 && then["id"] == 9005, "{first} {then}");
+        assert!(then.to_string().contains("Nothing was done"), "{then}");
+        assert!(c.call("set_track", json!({ "track": "V1", "locked": false })).is_ok());
+        c
+    });
+
     // What was done while the line was lost is news too.
     wire.deaf.store(true, Ordering::Release);
     wire.cut();

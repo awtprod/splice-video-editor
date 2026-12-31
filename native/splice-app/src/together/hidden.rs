@@ -1,10 +1,13 @@
 //! What of a nested sequence is not shown any more in the one around it, once something is done there.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use splice_model::Time;
 use splice_model::edit::curves::source_delta;
-use splice_model::schema::{Clip, ClipKind, Project};
+use splice_model::edit::resolve_subclip;
+use splice_model::editorial::{AngleSpan, angle, angles_of, is_multicam};
+use splice_model::schema::{Clip, ClipKind, Media, Project};
 use splice_together::words::{inside, showing};
 
 use super::news::What;
@@ -27,16 +30,38 @@ fn part((from, to): (Time, Time)) -> Part {
     (from, to.as_secs_f64().max(from + MOMENT))
 }
 
+/// Which parts of the sequence nested in `nest` a clip shows, in the time of that; or, of its `sound`, has heard.
+fn plays(p: &Project, c: &Clip, nest: &str, sound: bool) -> Vec<Part> {
+    let Some(media) = p.media_of(c) else { return Vec::new() };
+    let only_sound = c.kind == ClipKind::Audio;
+    let items = if !is_multicam(media) {
+        let whole = AngleSpan { offset: Time::ZERO, source_in: Time::ZERO, duration: None };
+        if only_sound == sound { vec![(media, whole)] } else { Vec::new() }
+    } else {
+        let Ok(chosen) = angles_of(c, media) else { return Vec::new() };
+        let heard = only_sound || c.embedded_audio != Some(false) && !chosen.picture_has_sound;
+        let angles = match sound {
+            true if heard => chosen.sound,
+            false if !only_sound => vec![chosen.picture],
+            _ => Vec::new(),
+        };
+        angles.into_iter().filter_map(|i| angle(p, media, i).ok()).collect()
+    };
+    let end = c.source_in + source_delta(c, Time::ZERO, c.duration);
+    let of = |(item, span): (&Arc<Media>, AngleSpan)| {
+        // (A subclip counts from its own first frame, and an angle from where it begins.)
+        let (file, shift) = resolve_subclip(p, Some(item));
+        let (from, to) = (c.source_in.max(span.offset), span.duration.map_or(end, |d| end.min(span.offset + d)));
+        let own = |t: Time| t - span.offset + span.source_in + shift;
+        (file.is_some_and(|f| f.id == *nest) && from <= to).then(|| part((own(from), own(to))))
+    };
+    items.into_iter().filter_map(of).collect()
+}
+
 /// Which parts of the sequence nested in `nest` are seen in `p`, in its own time; or, of its `sound`, heard.
 fn shown(p: Option<&Project>, nest: &str, sound: bool) -> Vec<Part> {
-    let of = |p: &Project, c: &Clip| {
-        // (An angle begins at a time of its own.)
-        let angle = p.media_of(c).is_some_and(|m| m.multicam.is_some());
-        let length = source_delta(c, Time::ZERO, c.duration);
-        if angle { (f64::MIN, f64::MAX) } else { part((c.source_in, c.source_in + length)) }
-    };
-    let plays = |c: &&Clip| c.enabled != Some(false) && (c.kind == ClipKind::Audio) == sound;
-    p.into_iter().flat_map(|p| showing(p, nest).into_iter().filter(plays).map(move |c| of(p, c))).collect()
+    let on = |c: &&Clip| c.enabled != Some(false);
+    p.into_iter().flat_map(|p| showing(p, nest).into_iter().filter(on).flat_map(|c| plays(p, c, nest, sound))).collect()
 }
 
 /// What of a nested sequence is not shown any more in the one around it.

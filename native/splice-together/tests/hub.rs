@@ -174,6 +174,13 @@ fn a_part_of_what_is_taken_on_in_a_nest_is_not_taken_away_either() {
     claim_in(&mut h, a, &[&nest.id], &[&clip], None).expect("free");
     let said = change(&mut h, b, |e| delete(e, &around, false));
     assert!(what_of(&said).contains("Claude"), "{}", what_of(&said));
+    // Nor by something else in that clip; the whole of it there is as good.
+    let with = |e: &mut Editor, media: &str| {
+        e.apply(|p, ctx, _| replace_clip(p, &around, &media.into(), ctx, &mut false)).unwrap_or(false)
+    };
+    let said = change(&mut h, b, |e| with(e, "m"));
+    assert!(what_of(&said).contains("Claude"), "{}", what_of(&said));
+    assert!(matches!(change(&mut h, b, |e| with(e, &nest.id)), Tell::Taken { .. }));
 }
 
 #[test]

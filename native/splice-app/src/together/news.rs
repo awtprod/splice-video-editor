@@ -992,8 +992,36 @@ mod tests {
         );
     }
 
-    /// Where it is one camera of a multicam clip, that is not in its own time: any of it is there for as long
-    /// as the clip is.
+    /// Where a subclip of it is in the film, what counts is what that shows, which counts from its own beginning.
+    #[test]
+    fn what_is_nested_is_shown_from_where_a_subclip_begins() {
+        let shot = |inner: &ValidProject| {
+            let part =
+                Subclip { of: "n".into(), range: (time(8.0), time(15.0)), name: None, bin: None, restricted: true };
+            let ctx = Ctx { time: Time::ZERO, selected: None, linking: true, block: None };
+            let made = add_subclip(inner, "s".into(), &part, ctx).expect("a subclip").expect("a change");
+            with(&made, |p| one(p, "n1", |c| (c.media_id, c.duration) = (Some("s".into()), time(7.0))))
+        };
+        // (One title is there from the beginning on, the other from 10 to 15.)
+        let a = clips(["One", "Two"], "Hi");
+        for (which, is) in [("a", false), ("b", true)] {
+            let b = shot(&inside_of(&a, |p| one(p, which, |c| c.title = Some("Due".into()))));
+            let mut news = News::default();
+            news.add(&Change::between(&shot(&a), &b), &note(1), &shot(&a), &b);
+            let met = |f: &dyn Fn(&mut Project)| {
+                let now = with(&b, f);
+                news.met_by(&Change::between(&b, &now), &b, &now, &[], 1).is_some()
+            };
+            assert_eq!(met(&|p| p.clips.retain(|c| c.id != *"n1")), is, "{which}");
+            assert_eq!(met(&|p| one(p, "n1", |c| c.duration = time(6.0))), is, "{which}");
+            let begins = |at: f64| {
+                move |c: &mut splice_model::schema::Clip| (c.source_in, c.duration) = (time(at), time(7.0 - at))
+            };
+            assert!(!met(&|p| one(p, "n1", begins(1.0))) && met(&|p| one(p, "n1", begins(3.0))) == is, "{which}");
+        }
+    }
+
+    /// Where it is one camera of a multicam clip, what counts is what the clip shows and has heard of that.
     #[test]
     fn what_is_nested_is_shown_by_a_multicam_clip_too() {
         let shot = |inner: &ValidProject| {
@@ -1002,10 +1030,10 @@ mod tests {
                 (item.id, item.name, item.nested_project, item.nested_sequence) =
                     ("cams".into(), "Cameras".into(), None, None);
                 item.multicam = serde_json::from_value(json!({ "angles": [
-                    { "mediaId": "m", "name": "A" }, { "mediaId": "n", "name": "B", "offset": "3" }] }))
+                    { "mediaId": "m", "name": "A" }, { "mediaId": "n", "name": "B", "offset": "4", "in": "1" }] }))
                 .unwrap();
                 p.media.push(Arc::new(item));
-                one(p, "n1", |c| c.media_id = Some("cams".into()));
+                one(p, "n1", |c| (c.media_id, c.multicam_angle) = (Some("cams".into()), Some(1)));
             })
         };
         let a = clips(["One", "Two"], "Hi");
@@ -1013,12 +1041,41 @@ mod tests {
         let a = shot(&a);
         let mut news = News::default();
         news.add(&Change::between(&a, &b), &note(1), &a, &b);
-        let met = |f: &dyn Fn(&mut Project)| {
-            let now = with(&b, f);
-            news.met_by(&Change::between(&b, &now), &b, &now, &[], 1).is_some()
+        let met = |b: &ValidProject, f: &dyn Fn(&mut Project)| {
+            let now = with(b, f);
+            news.met_by(&Change::between(b, &now), b, &now, &[], 1).is_some()
         };
-        assert!(met(&|p| p.clips.retain(|c| c.id != *"n1")));
-        assert!(!met(&|p| one(p, "n1", |c| c.duration = time(11.0))));
+        let gone = |p: &mut Project| p.clips.retain(|c| c.id != *"n1");
+        assert!(met(&b, &gone));
+        // (It begins 3 s into the clip, so that the title in it is there from 13 s on.)
+        let from =
+            |at: f64| move |c: &mut splice_model::schema::Clip| (c.source_in, c.duration) = (time(at), time(15.0 - at));
+        assert!(met(&b, &|p| one(p, "n1", |c| c.duration = time(14.0))) && !met(&b, &|p| one(p, "n1", from(12.0))));
+        assert!(met(&b, &|p| one(p, "n1", from(14.0))));
+        // (Nor is there more of it than that camera has.)
+        let short = with(&b, |p| {
+            let item = p.media.iter_mut().find(|m| m.id == *"cams").unwrap();
+            Arc::make_mut(item).multicam.as_mut().unwrap().angles[1].duration = Some(time(9.0));
+        });
+        assert!(!met(&short, &gone));
+        // The other camera instead; and what is only one of its cameras is not in the film.
+        let other = |p: &mut Project| one(p, "n1", |c| c.multicam_angle = Some(0));
+        let away = with(&b, other);
+        assert!(met(&b, &other) && !met(&away, &gone));
+        // But it can still be heard: with the clip, or by one of its own.
+        let hears = |p: &mut Project| one(p, "n1", |c| c.multicam_audio_angle = Some(1));
+        let heard = with(&away, hears);
+        assert!(met(&heard, &gone) && met(&heard, &|p| one(p, "n1", |c| c.multicam_audio_angle = None)));
+        assert!(met(&heard, &|p| one(p, "n1", |c| c.embedded_audio = Some(false))));
+        let sound = with(&heard, |p| {
+            one(p, "n1", |c| {
+                (c.kind, c.track) = (splice_model::schema::ClipKind::Audio, serde_json::from_value(json!(-1)).unwrap());
+            });
+        });
+        assert!(met(&sound, &gone));
+        // (Which camera would be seen is nothing to a clip of sound.)
+        let other = with(&sound, |p| one(p, "n1", |c| (c.multicam_angle, c.multicam_audio_angle) = (Some(1), None)));
+        assert!(!met(&other, &gone));
     }
 
     /// What is changed of a file wherever it is, is about the item it is asked for: the others are as that
