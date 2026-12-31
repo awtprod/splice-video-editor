@@ -484,8 +484,8 @@ fn resolve_luts(project: &mut splice_model::schema::Project, folders: &[PathBuf]
         for i in clips {
             let mut clip = project.clips.make_mut(i);
             clip.color.get_or_insert_default().lut = Some(lut.clone());
-            // (So that a save back knows it from one that never opened, once it is taken off.)
-            clip.extra.insert("resolveLutLoaded".into(), Json::Bool(true));
+            // (By its name a save back knows it, and once it is taken off, that it was there.)
+            clip.extra.insert("resolveLutLoaded".into(), crate::grade::lut_title(&lut).into());
         }
     }
     notes
@@ -914,7 +914,7 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&first, &of(3).unwrap()));
         assert_eq!(
             (p.clips[1].extra.get("resolveLutLoaded"), p.clips[4].extra.get("resolveLutLoaded")),
-            (Some(&Json::Bool(true)), None)
+            (Some(&Json::from("Warm")), None)
         );
         assert!((4..9).all(|i| of(i).is_none()));
         assert_eq!(notes.len(), 5, "{notes:?}");

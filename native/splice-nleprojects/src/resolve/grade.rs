@@ -236,6 +236,8 @@ impl Notes {
     fn add(&mut self, node: usize, one: impl Into<String>, several: impl Into<String>) {
         let one = one.into();
         match self.0.iter_mut().find(|n| n.0 == one) {
+            // (Two effects of a node may have one name.)
+            Some(n) if n.2.last() == Some(&node) => {}
             Some(n) => n.2.push(node),
             None => self.0.push((one, several.into(), vec![node])),
         }
@@ -327,7 +329,7 @@ pub fn read(message: &[u8], budget: &mut Budget) -> BResult<Shown> {
         }
         last = number;
         if out.color.is_empty() {
-            out.approximate |= set.approximate() || !set.tone.is_empty();
+            out.approximate |= set.approximate() || set.near_curves || !set.tone.is_empty();
             out.color = set.primary();
         } else {
             let approximate = set.approximate();
@@ -400,6 +402,8 @@ struct Settings {
     wheels: Option<[[f64; 4]; 4]>,
     /// The wheels are only close to Resolve's.
     near: bool,
+    /// So are the curves.
+    near_curves: bool,
     /// Highlights, shadows and vibrance, by their field.
     tone: Vec<(&'static str, f64)>,
     curves: Map<String, Json>,
@@ -534,12 +538,12 @@ fn settings(node: &Node) -> Read {
     }
     let mix = node.number(LUMA_MIX, 1.0).clamp(0.0, 1.0);
     out.wheels = wheels(node, mix, &mut out.near, &mut beyond);
-    out.curves = curves(node, mix);
+    out.curves = curves(node, mix, &mut out.near_curves);
     if node.primary.values().any(|p| matches!(p, Param::Curve(c) if c.len() > MAX_CURVE_POINTS)) {
         missing.push(format!("a curve of more than {MAX_CURVE_POINTS} points"));
     }
     for (id, field) in [(HUE_SAT, "hueSat"), (LUMA_SAT, "brightnessSat"), (SAT_SAT, "satSat")] {
-        if let Some(points) = colour_curve(node.primary.get(&id), id == HUE_SAT) {
+        if let Some(points) = colour_curve(node.primary.get(&id), id == HUE_SAT, &mut out.near_curves) {
             out.by_colour.push((field, points));
         }
     }
@@ -561,7 +565,10 @@ fn settings(node: &Node) -> Read {
     if node.differs(MIDTONE_DETAIL, 0.0) {
         missing.push("midtone detail".into());
     }
-    if [HUE_HUE, HUE_LUMA, SAT_LUMA].iter().any(|id| colour_curve(node.primary.get(id), *id != SAT_LUMA).is_some()) {
+    if [HUE_HUE, HUE_LUMA, SAT_LUMA]
+        .iter()
+        .any(|id| colour_curve(node.primary.get(id), *id != SAT_LUMA, &mut false).is_some())
+    {
         missing.push("a curve of hue against hue or luma".into());
     }
     if node.old_curves {
@@ -695,26 +702,41 @@ impl Path<'_> {
 }
 
 /// At most [`model::MAX_POINTS`] points that follow `f` from 0 to `end`, more where it bends.
-fn sampled(f: &dyn Fn(f64) -> f64, end: f64) -> Json {
+/// `straight`: Splice draws lines between them, else [`model::smooth`]. `near`: set where that is
+/// not within two code values of eight bits.
+fn sampled(f: &dyn Fn(f64) -> f64, end: f64, straight: bool, near: &mut bool) -> Json {
     const STEPS: usize = 256;
     let all: Vec<[f64; 2]> = (0..=STEPS).map(|i| end * i as f64 / STEPS as f64).map(|x| [x, f(x)]).collect();
-    // How far a point is from the line between two others.
-    let off = |i: usize, (a, b): (usize, usize)| {
-        let line = all[a][1] + (all[b][1] - all[a][1]) * (i - a) as f64 / (b - a) as f64;
-        (all[i][1] - line).abs()
-    };
     let mut kept = vec![0, STEPS];
-    while kept.len() < model::MAX_POINTS {
-        let between = kept.windows(2).flat_map(|w| (w[0] + 1..w[1]).map(|i| (i, off(i, (w[0], w[1])))));
-        let worst = between.max_by(|a, b| a.1.total_cmp(&b.1));
-        let Some((i, _)) = worst.filter(|w| w.1 > 1e-3) else { break };
+    let mut best = (f64::INFINITY, Vec::new());
+    loop {
+        let points: Vec<[f64; 2]> = kept.iter().map(|i| all[*i]).collect();
+        let smooth = if straight { None } else { model::smooth(&points) };
+        let drawn = |x: f64| match &smooth {
+            Some(curve) => curve(x),
+            None => {
+                let i = points.partition_point(|p| p[0] < x).clamp(1, points.len() - 1);
+                let (a, b) = (points[i - 1], points[i]);
+                a[1] + (b[1] - a[1]) * (x - a[0]) / (b[0] - a[0])
+            }
+        };
+        let between = all.iter().enumerate().filter(|(i, _)| kept.binary_search(i).is_err());
+        let worst = between.map(|(i, p)| (i, (p[1] - drawn(p[0])).abs())).max_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((i, off)) = worst else { break };
+        if off < best.0 {
+            best = (off, points);
+        }
+        if off <= 1e-3 || kept.len() == model::MAX_POINTS {
+            break;
+        }
         kept.insert(kept.partition_point(|k| *k < i), i);
     }
-    Json::Array(kept.into_iter().map(|i| json!(all[i].map(round))).collect())
+    *near |= best.0 > 0.008;
+    Json::Array(best.1.into_iter().map(|p| json!(p.map(round))).collect())
 }
 
 /// The custom curves as Splice's, with the luma mix as the wheels have it.
-fn curves(node: &Node, mix: f64) -> Map<String, Json> {
+fn curves(node: &Node, mix: f64, near: &mut bool) -> Map<String, Json> {
     let paths = CURVES.map(|id| match node.primary.get(&id) {
         // (In code values of ten bits, after a point that is none of the curve's.)
         Some(Param::Curve(p)) if p.len() <= MAX_CURVE_POINTS => {
@@ -733,25 +755,25 @@ fn curves(node: &Node, mix: f64) -> Map<String, Json> {
         return out;
     }
     if (1..3).all(|c| most(&|x| curve(c, x) - curve(0, x)) < 2e-3) {
-        out.insert("master".into(), sampled(&|x| curve(0, x), 1.0));
+        out.insert("master".into(), sampled(&|x| curve(0, x), 1.0, false, near));
         return out;
     }
     for (c, name) in ["red", "green", "blue"].into_iter().enumerate() {
-        out.insert(name.into(), sampled(&|x| curve(c, x), 1.0));
+        out.insert(name.into(), sampled(&|x| curve(c, x), 1.0, false, near));
     }
     out
 }
 
 /// A curve over hue, luma or saturation as Splice's points, whose y is a factor (`None`: it changes
 /// nothing). `round`: over the hues, which go round.
-fn colour_curve(p: Option<&Param>, round: bool) -> Option<Json> {
+fn colour_curve(p: Option<&Param>, round: bool, near: &mut bool) -> Option<Json> {
     let Some(Param::Curve(points)) = p else { return None };
     if points.len() < 2 || points.len() > MAX_CURVE_POINTS || points.iter().all(|p| (p[1] - 0.5).abs() < 1e-3) {
         return None;
     }
     // (0.5 changes nothing, 0 doubles.)
     let f = |x: f64| (2.0 * (1.0 - Path(points).at(x))).clamp(0.0, 2.0);
-    Some(sampled(&f, if round { 63.0 / 64.0 } else { 1.0 }))
+    Some(sampled(&f, if round { 63.0 / 64.0 } else { 1.0 }, round, near))
 }
 
 /// Whether an HDR zone is moved: each is its name, then exposure, balance, temperature and tint,
@@ -985,6 +1007,13 @@ mod tests {
         assert_eq!(shown.left_out.len(), 2, "{:?}", shown.left_out);
         assert!(shown.left_out[0].starts_with("nodes 1, 3 and 4 of its Color page grade correct a part"));
         assert_eq!(shown.left_out[1], "node 2 of its Color page grade has a hue rotation (not imported).");
+        let mut notes = Notes::default();
+        notes.has(1, "an effect (Glow)");
+        notes.has(1, "an effect (Glow)");
+        assert_eq!(
+            notes.lines().collect::<Vec<_>>(),
+            ["node 1 of its Color page grade has an effect (Glow) (not imported)."]
+        );
     }
 
     #[test]
@@ -1003,6 +1032,33 @@ mod tests {
         let long: Vec<[f64; 2]> = (0..=MAX_CURVE_POINTS).map(|i| [i as f64, 5.0]).collect();
         let shown = chained(&[node("", vec![primary(&[curve(CURVES[0], &long)])])]);
         assert!(shown.left_out[0].contains("a curve of more than 1000 points"), "{:?}", shown.left_out);
+    }
+
+    /// What Splice draws through the points is the curve: also one of straight pieces, whose
+    /// corners a smooth line cuts.
+    #[test]
+    fn curves_are_followed_as_splice_draws_them() {
+        for i in 0..60 {
+            let at = |n: u32| f64::from((i * 37 + n * 53) % 100) / 100.0;
+            let (x1, x2) = (0.15 + 0.3 * at(1), 0.55 + 0.3 * at(2));
+            let (y1, y2) = (0.05 + 0.4 * at(3), 0.5 + 0.45 * at(4));
+            let knots = [[0.0, 0.0], [x1, y1], [x2, y2], [1.0, 1.0]];
+            let mut list = vec![knots[0]];
+            for w in knots.windows(2) {
+                let along = |t: f64| [0, 1].map(|a| w[0][a] + (w[1][a] - w[0][a]) * t);
+                list.extend([along(1.0 / 3.0), along(2.0 / 3.0), w[1]]);
+            }
+            let raw: Vec<[f64; 2]> = list.iter().map(|p| p.map(|v| v * 1023.0)).collect();
+            let shown = chained(&[node("", vec![primary(&CURVES.map(|id| curve(id, &raw)))])]);
+            let points: Vec<[f64; 2]> =
+                serde_json::from_value(shown.color["grade"]["curves"]["master"].clone()).unwrap();
+            let drawn = model::smooth(&points).unwrap();
+            let off = (0..=1000)
+                .map(|i| f64::from(i) / 1000.0)
+                .map(|x| (drawn(x) - Path(&list).at(x)).abs())
+                .fold(0.0, f64::max);
+            assert!(off < 0.012, "{i}: {off} {points:?}");
+        }
     }
 
     /// A narrow change is there, wherever it is.

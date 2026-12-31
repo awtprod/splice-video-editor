@@ -427,7 +427,7 @@ pub fn read(b: &[u8], tracks: usize) -> BResult<Mixer> {
             let Some(c) = usize::try_from(bus).ok().filter(|c| *c < t.names.len()) else { break };
             gain += tenths(t.get(PRE_GAIN, c)) + tenths(t.get(FADER, c));
             muted |= t.get(MUTE, c) != 0;
-            bus = t.get(BUS, c);
+            bus = if t.items.contains_key(&BUS) { t.get(BUS, c) } else { -1 };
         }
         (gain, muted)
     };

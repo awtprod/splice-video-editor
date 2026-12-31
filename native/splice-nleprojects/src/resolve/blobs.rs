@@ -570,10 +570,11 @@ pub fn qcompressed(data: &[u8], budget: &mut Budget, max_output: usize) -> BResu
     let limit = max_output.min(budget.limit.saturating_sub(budget.used));
     let mut out = Vec::new();
     let read = flate2::read::ZlibDecoder::new(stream).take(limit as u64 + 1).read_to_end(&mut out);
+    // (Of data that is too much, too: it took the time.)
+    budget.charge(out.len().min(limit))?;
     if out.len() > limit {
         return bad("compressed data holds more than Splice reads");
     }
-    budget.charge(out.len())?;
     match read {
         Ok(_) => Ok(out),
         Err(_) => bad("compressed data is damaged"),

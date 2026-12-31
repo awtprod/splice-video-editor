@@ -2486,8 +2486,10 @@ impl<'w, 's> Writer<'w, 's> {
         }
         // (The LUT its grade ends in is read from Resolve's folder, and is known by its name.)
         let lut = shown_grade.get("resolveLut").and_then(Json::as_str).map(super::grade::lut_name);
-        let its_own =
-            lut.is_some_and(|l| color.get("lut").and_then(|c| c.get("title")).and_then(Json::as_str) == Some(l));
+        // (Its file's own name may differ: the case of its letters, a link.)
+        let loaded = clip.get("resolveLutLoaded").and_then(Json::as_str);
+        let title = color.get("lut").and_then(|c| c.get("title")).and_then(Json::as_str);
+        let its_own = lut.is_some() && title.is_some() && (title == lut || title == loaded);
         let what = "Splice LUTs (Resolve grades are not written)";
         if truthy(color.get("lut")) && !its_own {
             add(what, place.into());

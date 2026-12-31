@@ -1819,7 +1819,7 @@ mod work {
             let (first, title) = (at(&pictures[0]), at(&pictures[1]));
             let mut graded = clips[first].clone();
             graded["color"]["lut"] = json!({"title": "Warm"});
-            graded["resolveLutLoaded"] = json!(true);
+            graded["resolveLutLoaded"] = json!("Warm");
             change(&mut graded, &mut clips[title]);
             clips[first] = graded;
             fx.save(&fx.payload(&project, name, true), Hooks::default()).unwrap()
@@ -1833,6 +1833,12 @@ mod work {
         ] {
             assert_eq!(not_written(&saved(name, &change)), ["Splice LUTs (Resolve grades are not written)"], "{name}");
         }
+        // (The file has another name than the grade gives it: a link.)
+        let report = saved("Linked", &|c, _| {
+            c["color"]["lut"]["title"] = json!("warm-v2");
+            c["resolveLutLoaded"] = json!("warm-v2");
+        });
+        assert_eq!(not_written(&report), Vec::<String>::new(), "{report}");
         let report = saved("Moved", &|_, title| title["transform"]["x"] = json!(20));
         assert!(not_written(&report)[0].starts_with("The text, look and place of Fusion titles changed"), "{report}");
     }
