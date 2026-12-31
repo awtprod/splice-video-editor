@@ -778,6 +778,30 @@ fn a_number_typed_is_one_step() {
     }
 }
 
+/// Those of a correction too, its wheels' among them.
+#[test]
+fn a_number_typed_in_a_correction_is_one_step() {
+    let (mut h, one, _) = two_titles("typing-correction-numbers", Tab::Colour);
+    let mut with = h.state().doc.project().clip(&one).unwrap().as_ref().clone();
+    let named = splice_model::secondary::Secondary { name: Some("Skin".into()), ..Default::default() };
+    splice_model::secondary::add(&mut with, named).unwrap();
+    let grade = Box::new(splice_app::grade::copy_grade(&with));
+    h.state_mut().run(Command::SetGrade(one.clone(), grade)).unwrap();
+    steps(&mut h, 3);
+    for group in ["Basic", "Wheels", "Curves", "Look LUT"] {
+        h.get_by_label(group).click();
+        steps(&mut h, 4);
+    }
+    if h.query_by_label("Name").is_none() {
+        h.get_by_label("Skin").click();
+        steps(&mut h, 4);
+    }
+    let of_it = h.get_all_by_role(Role::SpinButton).filter_map(|n| n.accesskit_node().label());
+    assert_eq!(of_it.filter(|l| l.starts_with("Skin lift ")).count(), 4, "its wheels are there");
+    let (all, fields) = type_in_all(&mut h, &one, Tab::Colour);
+    assert!(fields > 25 && all >= fields - 3, "{all} of {fields}");
+}
+
 #[test]
 fn a_number_typed_in_the_effects_is_one_step() {
     let dir = common::scratch("typing-effects");
@@ -805,6 +829,49 @@ fn a_number_typed_in_the_effects_is_one_step() {
     }
     let (all, fields) = type_in_all(&mut h, &id, Tab::Effects);
     assert!(fields >= before + 12 && all >= fields - 2, "{all} of {fields}, {before} before");
+}
+
+/// Another control of the same clip, used without leaving the field first: a tap, whose press and
+/// release come in one redraw, and a screen reader's click.
+#[test]
+fn what_is_done_beside_a_field_is_a_step_of_its_own() {
+    for tap in [true, false] {
+        let (mut h, one, _) = two_titles("typing-beside", Tab::Effects);
+        let mut fx = splice_app::effects::ClipFx::of(h.state().doc.project().clip(&one).unwrap());
+        fx.effects.get_or_insert_with(Default::default).crop = Some(Default::default());
+        h.state_mut().run(Command::SetFx(one.clone(), Box::new(fx))).unwrap();
+        steps(&mut h, 3);
+        let others = h.get_all_by_role(Role::SpinButton).count();
+        let group = h.get_all_by_label_contains("Crop").next().unwrap().rect().center();
+        click_at(&mut h, group);
+        let fields = h.get_all_by_role(Role::SpinButton).count();
+        assert!(fields > others, "its numbers are there");
+        let before = depth(&h);
+        let at = number_at(&mut h, others);
+        click_at(&mut h, at);
+        press(&mut h, Modifiers::COMMAND, Key::A);
+        type_text(&mut h, "1");
+        type_text(&mut h, "2");
+        assert_eq!(depth(&h), before + 1);
+        let typed = h.state().doc.project().clone();
+        let switch = h.get_by_role_and_label(Role::CheckBox, "Crop");
+        if tap {
+            let pos = switch.rect().center();
+            h.event(Event::PointerMoved(pos));
+            steps(&mut h, 2);
+            for pressed in [true, false] {
+                let button = PointerButton::Primary;
+                let event = Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+                h.input_mut().events.push(event);
+            }
+        } else {
+            switch.click_accesskit();
+        }
+        steps(&mut h, 3);
+        assert_eq!(depth(&h), before + 2, "tap {tap}: a step of its own");
+        h.state_mut().run(Command::Action(Action::Undo)).unwrap();
+        assert_eq!(**h.state().doc.project(), *typed, "tap {tap}: the number is still there");
+    }
 }
 
 /// On the ruler, at `secs`.
@@ -928,4 +995,23 @@ fn escape_closes_the_window_in_front() {
     assert!(h.state().trim.is_none() && open(&h, "Proxies"));
     escape(&mut h);
     assert!(!open(&h, "Proxies") && h.state().selection.contains(&one));
+
+    // A list that is open in it closes first, and the clip stays selected.
+    let level = splice_app::sound_jobs::Do::Show(splice_app::sound_jobs::Window::Normalise);
+    h.state_mut().run(Command::Sound(level)).unwrap();
+    steps(&mut h, 3);
+    let list = h.get_by_role_and_label(Role::ComboBox, "as for").rect().center();
+    click_at(&mut h, list);
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    escape(&mut h);
+    assert!(!egui::Popup::is_any_open(&h.ctx) && open(&h, "Normalise volume"));
+    assert!(h.state().selection.contains(&one), "still selected");
+    // So does the key's eyedropper.
+    h.state_mut().effects.picking = true;
+    steps(&mut h, 2);
+    escape(&mut h);
+    assert!(!h.state().effects.picking && open(&h, "Normalise volume"));
+    assert!(h.state().selection.contains(&one), "still selected");
+    escape(&mut h);
+    assert!(!open(&h, "Normalise volume"));
 }

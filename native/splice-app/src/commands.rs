@@ -471,6 +471,7 @@ impl SpliceApp {
             Command::SetLook(clip, _) => format!("look {clip}"),
             Command::SetColour(clip, _) => format!("colour {clip}"),
             Command::SetFx(clip, _) => format!("effects {clip}"),
+            Command::SetGrade(clip, _) => format!("corrections {clip}"),
             Command::TrackGain(track, _) => format!("gain {track}"),
             Command::TrackPan(track, _) => format!("pan {track}"),
             Command::EditMarker(id, Some(patch)) if patch.duration.is_some() => format!("length {id}"),
@@ -1366,6 +1367,7 @@ impl SpliceApp {
                 self.select(ids, SelectMode::Replace);
             }
             // (Escape puts an eyedropper away before anything else.)
+            Action::Deselect if self.effects.picking => self.effects.picking = false,
             Action::Deselect if self.depth_picking() => self.depth.picking = false,
             Action::Deselect if self.subject.in_hand().is_some() => {
                 self.run(Command::Subject(SubjectEdit::Tool(None)))?

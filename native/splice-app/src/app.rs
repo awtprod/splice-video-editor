@@ -1851,8 +1851,8 @@ impl SpliceApp {
         }
         // (Escape that gives up a drag is not for deselecting as well.)
         let gave_up = self.cancel_timeline_drag(ctx);
-        // (Nor is Escape that closes a window.)
-        let gave_up = gave_up || self.escape_closes(ctx);
+        // (Nor is Escape that closes a list, or a window.)
+        let gave_up = gave_up || egui::Popup::is_any_open(ctx) || self.escape_closes(ctx);
         let mut full = self.full_screen.take_keys();
         let dialog = self.dialog.is_some();
         if dialog {

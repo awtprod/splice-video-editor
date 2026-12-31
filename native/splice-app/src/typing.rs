@@ -25,12 +25,15 @@ pub struct Typing {
     /// again is another.
     field: Option<Id>,
     fields: u64,
+    /// Something was clicked in this frame, or chosen by a screen reader: what changes now need not
+    /// come from that field.
+    elsewhere: bool,
 }
 
 impl Typing {
-    /// Which visit to a field this is, while one is typed in.
+    /// Which visit to a field this is, while nothing but it is used.
     pub(crate) fn visit(&self) -> Option<u64> {
-        self.field.map(|_| self.fields)
+        self.field.filter(|_| !self.elsewhere).map(|_| self.fields)
     }
 }
 
@@ -61,6 +64,10 @@ impl SpliceApp {
     /// of this frame come back in the next one.
     pub(crate) fn hold_keys(&mut self, ctx: &egui::Context) -> bool {
         let t = &mut self.typing;
+        t.elsewhere = ctx.input(|i| {
+            let other = |e: &Event| matches!(e, Event::PointerButton { .. } | Event::AccessKitActionRequest(_));
+            i.events.iter().any(other)
+        });
         let key = |e: &Event| {
             matches!(e, Event::Key { .. } | Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut | Event::Ime(_))
         };
