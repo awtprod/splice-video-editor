@@ -257,6 +257,8 @@ impl News {
     pub fn add(&mut self, change: &Change, did: &Did, was: &ValidProject, now: &ValidProject) {
         let said = self.say(format!("{}: {}", super::who(did), did.what));
         let by = self.all;
+        // (What was on the next page may be on the last one now, or on none that will be given.)
+        self.page = None;
         change.each(&mut |nests, thing, does| {
             let mut touch = |what: What, id: String, span: Option<Span>| {
                 let nests = nests.iter().map(|n| n.to_string()).collect();
@@ -314,8 +316,8 @@ impl News {
         let skip = args["skip"].as_u64().unwrap_or(0);
         let asked = args.as_object().into_iter().flatten().filter(|(k, v)| *k != "skip" && !v.is_null());
         let of = (tool.to_string(), asked.map(|(k, v)| (k.clone(), v.clone())).collect());
-        // (With its last page a list has been seen as it was at the first.)
-        let goes_on = self.page.take_if(|(l, next)| *next == skip && l.of == of && l.nests == nests);
+        // (With its last page all of a list has been seen, if nothing was done in between, also not here.)
+        let goes_on = self.page.take().filter(|(l, next)| *next == skip && l.of == of && l.nests == nests);
         let begins = || Look {
             upto: self.all,
             nests: nests.to_vec(),
@@ -579,42 +581,48 @@ mod tests {
         assert!(news.touched.is_empty());
     }
 
-    /// A long list comes in pages. With the last of them all of it has been seen, as it was when the
-    /// first was given.
+    /// A long list comes in pages. With the last of them all of it has been read, if nobody has done
+    /// anything in between: what was on the next page may be on none then.
     #[test]
     fn a_list_in_pages_is_read_with_its_last_page() {
         let (a, b) = (clips(["One", "Two"], "Hi"), clips(["Uno", "Due"], "Ho"));
         let mut news = News::default();
         let done = |news: &mut News, n| news.add(&Change::between(&a, &b), &note(n), &a, &b);
-        done(&mut news, 1);
-        let about = |news: &News, id: &str| news.concerns("set", &json!({ "clip": id }), &[], true).is_some();
-        let page = |next: Option<u64>| {
+        let give = |news: &mut News, args: Value, next: Option<u64>| {
             let mut v = json!({ "clips": [{ "id": "other" }] });
             if let Some(n) = next {
                 v["goOnWith"] = json!({ "skip": n });
             }
-            v
+            news.call(Instant::now(), "list_clips", &args, &[]);
+            news.looked(&v.to_string());
         };
-        let clips = |news: &mut News, args: Value, next| look(news, "list_clips", args, &[], page(next));
-        clips(&mut news, json!({}), Some(100));
-        clips(&mut news, json!({ "skip": 100, "track": null }), Some(200));
-        assert!(about(&news, "a"));
-        // (Something else may be asked in between; but this is not how that list goes on.)
-        look(&mut news, "get_project", json!({}), &[], json!({}));
-        clips(&mut news, json!({ "skip": 200, "track": "V1" }), None);
-        assert!(about(&news, "a"));
-        clips(&mut news, json!({ "skip": 200 }), None);
-        assert!(!about(&news, "a") && !about(&news, "b") && about(&news, "t"));
-
-        // What has been done since the first page is news after the last.
-        clips(&mut news, json!({}), Some(100));
-        done(&mut news, 2);
-        clips(&mut news, json!({ "skip": 100 }), None);
-        assert!(about(&news, "a"));
-        clips(&mut news, json!({ "skip": 100 }), None);
-        assert!(about(&news, "a"), "the last page alone");
-        clips(&mut news, json!({}), None);
-        assert!(!about(&news, "a"));
+        let read = |news: &mut News| {
+            std::thread::sleep(TICK);
+            news.call(Instant::now(), "rename", &json!({}), &[]);
+            news.concerns("set", &json!({ "clip": "a" }), &[], true).is_none()
+        };
+        let (first, second, last) = (json!({}), json!({ "skip": 100, "track": null }), json!({ "skip": 200 }));
+        done(&mut news, 1);
+        give(&mut news, first.clone(), Some(100));
+        give(&mut news, second.clone(), Some(200));
+        give(&mut news, json!({ "skip": 200, "track": "V1" }), None);
+        assert!(!read(&mut news), "that is not how that list goes on");
+        give(&mut news, last.clone(), None);
+        assert!(!read(&mut news), "the last page alone");
+        for others in [true, false] {
+            give(&mut news, first.clone(), Some(100));
+            if others {
+                done(&mut news, 2);
+            } else {
+                news.call(Instant::now(), "delete_clips", &json!({ "clips": ["other"] }), &[]);
+            }
+            give(&mut news, second.clone(), None);
+            assert!(!read(&mut news), "something was done in between");
+        }
+        give(&mut news, first, Some(100));
+        give(&mut news, second, Some(200));
+        give(&mut news, last, None);
+        assert!(read(&mut news));
     }
 
     /// What there is one of in a sequence has the name of the tool for it, and a clip's markers their own.
