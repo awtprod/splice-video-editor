@@ -474,6 +474,29 @@ fn a_selected_clip_that_others_take_away() {
     }
 }
 
+/// An id that somebody else made to be a very long one does not have all that come after it be long.
+#[test]
+fn ids_stay_short() {
+    let p = base();
+    let mut anna = session(&p, "x");
+    let mut theirs = p.to_project();
+    let mut c = (**p.clip("over").unwrap()).clone();
+    for (hyphens, start) in [(1_000_000, 100), (2, 200)] {
+        (c.id, c.start) = (id(&format!("x{}7", "-".repeat(hyphens))), Time::from_secs(start));
+        theirs.clips.push(std::sync::Arc::new(c.clone()));
+    }
+    anna.absorb(&Change::between(&p, &ValidProject::check(theirs).unwrap())).unwrap();
+    assert!(anna.apply(|p, ctx, ids| ops::add_to_timeline(p, "m", ctx, ids)).unwrap());
+    assert!(anna.project().clip("x--8").is_some());
+}
+
+/// Takes in what the hub has made of it, `next`, with which something done here is lost.
+fn lose(e: &mut Editor, next: &ValidProject) {
+    let was = e.project().clone();
+    e.absorb(&Change::between(&was, next)).unwrap();
+    e.forget_lost(&was);
+}
+
 /// A step that was not kept is none to undo, also when others change the same thing later on. Those
 /// before and after it are.
 #[test]
@@ -489,8 +512,8 @@ fn a_step_that_was_not_kept_is_forgotten() {
         // The hub refuses that while the next step is on its way.
         let without = anna.project().clone();
         opacity(&mut anna, "c", 50.0);
-        anna.absorb(&Change::between(&without, &before)).unwrap();
-        anna.forget_lost();
+        let next = Change::between(&without, &before).on(anna.project()).unwrap();
+        lose(&mut anna, &next);
         assert_eq!(anna.undo_depth(), 2);
         let mut ben = session(anna.project(), "y");
         change(&mut ben, "a", volume(0.75));
@@ -504,4 +527,74 @@ fn a_step_that_was_not_kept_is_forgotten() {
         assert!(anna.try_redo().unwrap() && anna.try_redo().unwrap() && !anna.try_redo().unwrap());
         assert_eq!(names(anna.project()), ["a", "b", "c", "over"]);
     }
+}
+
+/// Two change the same thing at once, and the other was first: the step here never was. So what
+/// others do to that thing later is not undone with it.
+#[test]
+fn a_step_that_somebody_forestalled_is_forgotten() {
+    let p = base();
+    let gone: fn(&mut Editor) = |e| delete(e, "a", false);
+    let quiet: fn(&mut Editor) = |e| change(e, "a", volume(0.5));
+    for (mine, later) in [(gone, gone), (quiet, quiet), (quiet, gone)] {
+        let (mut anna, mut ben) = (session(&p, "x"), session(&p, "y"));
+        change(&mut anna, "b", volume(0.25));
+        ben.absorb(&Change::between(&p, anna.project())).unwrap();
+        mine(&mut anna);
+        change(&mut ben, "a", volume(0.75));
+        lose(&mut anna, ben.project());
+        assert_eq!((anna.undo_depth(), anna.project()), (1, ben.project()));
+        later(&mut ben);
+        anna.absorb(&Change::between(anna.project(), ben.project())).unwrap();
+        assert!(anna.try_undo().unwrap());
+        assert_eq!(anna.project().clip("a"), ben.project().clip("a"), "that is Ben's");
+        assert_eq!(anna.project().clip("b").unwrap().volume, p.clip("b").unwrap().volume);
+        assert!(!anna.try_undo().unwrap());
+    }
+    // Two steps of which the later one lies on the earlier: somebody else was before both.
+    let (mut anna, mut ben) = (session(&p, "x"), session(&p, "y"));
+    change(&mut anna, "a", volume(0.5));
+    change(&mut anna, "a", volume(0.25));
+    change(&mut ben, "a", volume(0.75));
+    lose(&mut anna, ben.project());
+    assert_eq!(anna.undo_depth(), 0);
+    // Or both hold, and one after them does not.
+    let mut anna = session(&p, "x");
+    change(&mut anna, "a", volume(0.5));
+    change(&mut anna, "a", volume(0.25));
+    let before = anna.project().clone();
+    change(&mut anna, "c", volume(0.1));
+    lose(&mut anna, &before);
+    assert_eq!(anna.undo_depth(), 2);
+    assert!(anna.try_undo().unwrap() && anna.try_undo().unwrap());
+    assert_eq!(anna.project().clip("a"), p.clip("a"));
+    // Or the later one does not hold, and the earlier does; and one that is undone.
+    let (mut anna, mut ben) = (session(&p, "x"), session(&p, "y"));
+    change(&mut anna, "a", volume(0.5));
+    let first = anna.project().clone();
+    change(&mut anna, "a", volume(0.25));
+    lose(&mut anna, &first);
+    assert_eq!(anna.undo_depth(), 1);
+    ben.absorb(&Change::between(&p, &first)).unwrap();
+    assert!(anna.try_undo().unwrap());
+    change(&mut ben, "a", volume(0.75));
+    lose(&mut anna, ben.project());
+    assert_eq!((anna.undo_depth(), anna.redo_depth()), (0, 0), "it was not undone, and cannot be done again");
+}
+
+/// What others took back may come to stand again: that is not lost with something else.
+#[test]
+fn a_step_that_others_took_back_is_not_forgotten_with_another() {
+    let p = base();
+    let mut anna = session(&p, "x");
+    change(&mut anna, "a", volume(0.5));
+    let done = anna.project().clone();
+    anna.absorb(&Change::between(&done, &p)).unwrap();
+    let before = anna.project().clone();
+    change(&mut anna, "c", volume(0.1));
+    lose(&mut anna, &before);
+    anna.absorb(&Change::between(&p, &done)).unwrap();
+    assert_eq!((anna.undo_depth(), anna.project()), (1, &done));
+    assert!(anna.try_undo().unwrap());
+    assert!(Change::between(anna.project(), &p).is_empty());
 }

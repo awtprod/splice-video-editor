@@ -31,8 +31,10 @@ use crate::valid::ValidProject;
 /// `.001` s, the reference's overlap tolerance.
 pub const OVERLAP_EPS: Time = Time::MILLISECOND;
 
-/// A small, fast, non-cryptographic hasher for pointers and ids (FxHash's mixing step). The
-/// keys are the program's own pointers and clip ids, not attacker-chosen.
+/// A small, fast, non-cryptographic hasher for pointers and numbers (FxHash's mixing step), which
+/// are the program's own. Text goes through SipHash first: ids may be somebody else's, made to have
+/// one hash and so to be looked through one by one. (With a key that is always the same: what an
+/// edit says must not change from run to run.)
 #[derive(Default, Clone, Copy)]
 pub struct FastHasher(u64);
 impl Hasher for FastHasher {
@@ -40,11 +42,15 @@ impl Hasher for FastHasher {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
-            let mut word = [0u8; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            self.write_u64(u64::from_le_bytes(word));
-        }
+        let mut text = std::hash::DefaultHasher::new();
+        text.write(bytes);
+        self.write_u64(text.finish());
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(u64::from(n));
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
     }
     fn write_u64(&mut self, n: u64) {
         self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);

@@ -204,6 +204,29 @@ fn one_thing_is_told_of_once() {
     assert_eq!(read(list).on(&p).unwrap_err().why, Why::There);
 }
 
+/// Something new that is there already, just as it is, is in nobody's way.
+#[test]
+fn what_is_there_already_is_no_clash() {
+    let mut p = base().to_project();
+    p.extra.insert("shots".into(), json!([{"id": "k", "name": "x"}]));
+    let p = ValidProject::check(p).unwrap();
+    let all = written(&p);
+    for (list, in_fields) in [("clips", false), ("media", false), ("shots", true)] {
+        let added = |field: &str, v: Value| {
+            let mut new = all[list][0].clone();
+            new[field] = v;
+            let items = json!({"added": [[null, new]]});
+            read(if in_fields { json!({"fields": {list: {"items": items}}}) } else { json!({list: items}) })
+        };
+        // (Also with a field that is `null`, which is not there.)
+        for (field, v) in [("name", all[list][0]["name"].clone()), ("zz", Value::Null)] {
+            let next = added(field, v).on(&p).unwrap_or_else(|e| panic!("{list}, {field}: {e}"));
+            assert!(between(&p, &next).is_empty(), "{list}, {field}");
+        }
+        assert_eq!(added("zz", json!(1)).on(&p).unwrap_err().why, Why::There, "{list}");
+    }
+}
+
 /// A nest that an item gets, loses, or has another of is told of, and clashes as other fields do.
 #[test]
 fn a_nest_comes_and_goes() {
@@ -279,6 +302,54 @@ fn two_people_change_the_length_of_a_nest() {
     Arc::make_mut(&mut own.media[i]).duration = Time::from_secs(300);
     let own = ValidProject::check(own).unwrap();
     assert_eq!(says(&between(&long, &own).on(&long).unwrap()), Time::from_secs(300));
+}
+
+/// How long a nest is follows from what is in it. Two may have it otherwise all the same (a step that
+/// is taken back brings back the old one): that is no difference, and in nobody's way.
+#[test]
+fn a_nest_has_no_length_to_differ_in() {
+    let (p, m) = with_a_nest();
+    let i = p.media.iter().position(|x| x.id == m).unwrap();
+    let edit = |f: &dyn Fn(&mut Project)| {
+        let mut q = p.to_project();
+        f(&mut q);
+        ValidProject::check(q).unwrap()
+    };
+    let nest = |q: &mut Project, i: usize, f: &dyn Fn(&mut Project)| {
+        f(Arc::make_mut(&mut q.media[i]).nested_project.as_deref_mut().expect("a nest"));
+    };
+    // With another nest in it.
+    let of_length = |length: Option<Time>| {
+        edit(&|q| {
+            let mut deep = (*p.media[i]).clone();
+            (deep.id, deep.nested_sequence) = ("deep".into(), Some("sequence-deep".into()));
+            nest(q, i, &|n| {
+                n.media.push(Arc::new(deep.clone()));
+                n.duration = length;
+                let last = n.media.len() - 1;
+                nest(n, last, &|n| n.duration = length);
+            });
+        })
+    };
+    let here = of_length(Some(Time::from_secs(20)));
+    let gone = edit(&|q| {
+        q.clips.retain(|c| c.media_id.as_ref() != Some(&m));
+        q.media.remove(i);
+    });
+    let rendered = edit(&|q| {
+        let item = Arc::make_mut(&mut q.media[i]);
+        (item.nested_project, item.src) = (None, "/rendered.mov".into());
+    });
+    for length in [None, Some(Time::from_secs(7))] {
+        let there = of_length(length);
+        assert!(between(&here, &there).is_empty());
+        for (a, b) in [(&here, &there), (&there, &here)] {
+            for next in [&gone, &rendered] {
+                assert_eq!(written(&between(a, next).on(b).expect("it is the same")), written(next));
+            }
+            assert!(between(b, &between(&gone, a).on(b).expect("it is there already")).is_empty());
+        }
+    }
 }
 
 fn lut(seed: usize) -> Arc<Lut> {
@@ -427,6 +498,10 @@ fn luts_that_are_not_what_they_are_called() {
         assert_eq!(read(c).on(&p).unwrap_err().why, Why::Impossible, "case {i}");
         assert!(open(&w).is_err(), "case {i}");
     }
+    // How long it is follows from what is in it, whatever they say.
+    let mut long = whole.clone();
+    long["project"]["duration"] = json!("7");
+    assert_eq!(open(&long).unwrap().duration, Some(with.timeline_end()));
     // Something that is of the wrong version, or not a project that can be.
     for (at, bad) in [("/project/schemaVersion", json!(1)), ("/project/clips/0/duration", json!("-1"))] {
         let mut w = whole.clone();
@@ -501,9 +576,38 @@ fn bulk_edits_stay_quick() {
         let many = read(json!({"clips": {"added": new.collect::<Vec<_>>()}}));
         Box::new(move || assert_eq!(many.on(&p).unwrap().clips.len(), 2_000 + n))
     };
-    for (what, by) in
-        [("unlinked", grows(unlinked, 1_000)), ("captions", grows(captions, 500)), ("first", grows(first, 1_000))]
-    {
+    // Fields that this Splice does not know, all taken away; and a great many nests, all changed.
+    let fields = |n: usize| -> Box<dyn Fn()> {
+        let p = base();
+        let mut with = p.to_project();
+        with.extra = (0..n).map(|i| (format!("x{i}"), json!(1))).collect();
+        let with = ValidProject::check(with).unwrap();
+        let away = between(&with, &p);
+        Box::new(move || assert!(away.on(&with).unwrap().extra.is_empty()))
+    };
+    let nests = |n: usize| -> Box<dyn Fn()> {
+        let (p, m) = with_a_nest();
+        let called = |name: &str| {
+            let mut q = p.to_project();
+            let mut item = (**p.media_by_id(&m).unwrap()).clone();
+            item.nested_project.as_mut().unwrap().name = name.into();
+            for i in 0..n {
+                (item.id, item.nested_sequence) = (format!("many{i}").into(), Some(format!("sequence-{i}").into()));
+                q.media.push(Arc::new(item.clone()));
+            }
+            ValidProject::check(q).unwrap()
+        };
+        let (a, b) = (called("One"), called("Two"));
+        let c = between(&a, &b);
+        Box::new(move || assert!(between(&c.on(&a).unwrap(), &b).is_empty()))
+    };
+    for (what, by) in [
+        ("unlinked", grows(unlinked, 1_000)),
+        ("captions", grows(captions, 500)),
+        ("first", grows(first, 1_000)),
+        ("fields", grows(fields, 1_500)),
+        ("nests", grows(nests, 1_500)),
+    ] {
         assert!(by < FEW, "{what}: eight times as much takes {by:.0} times as long");
     }
 }
