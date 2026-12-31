@@ -159,7 +159,7 @@ The native editor opens these as its own settings, which you can change. The Res
 - **Fusion compositions on clips** are listed with the names of their tools and their text. Splice shows the clip without them.
 - **Splice projects made from a Resolve project by an earlier version** stay as they are: open the Resolve project again to have its grades, mixer and titles.
 
-**File → Resolve compatibility details…** shows what an import left out, clip by clip.
+**File → Resolve compatibility details…** shows what an import left out, clip by clip. The native editor shows that list when it opens the project.
 
 ## Saving to a Resolve library
 

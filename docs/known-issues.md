@@ -17,6 +17,9 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
 - **Escape does not close the small windows** (Models, Proxies and others); it takes the selection away. Meanwhile, use their
   close button.
 - **The status line can go on naming something the assistant has put right.** Meanwhile, go by the clip's own row.
+- **Resolve projects open without their Color page grades, Fairlight mixer and Fusion titles**, and when a clip is cut in
+  Splice, only its first piece has the grade and the Fusion composition in a project saved to a Resolve library. Projects
+  opened from Resolve in an older version stay that way: open the Resolve project again in 0.2.0-alpha.4.
 
 ### In 0.2.0-alpha.2 and older (fixed in 0.2.0-alpha.3)
 
@@ -69,11 +72,22 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
   wrong places.
 - **0.2.0-alpha.3 saves over what a window of 0.2.0-alpha.4 has saved**, without asking. The other way round it asks.
 - **Exports waiting in the render queue of 0.2.0-alpha.4 are not made there.** They stay for the newer Splice.
+- **A project opened from Resolve with its grades and titles, saved to a Resolve library from there**, keeps Resolve's
+  originals, but later pieces of a cut clip have no grade, and a trimmed Fusion title keeps its old length. The report
+  names both as not written. Meanwhile, save it to the library from 0.2.0-alpha.4.
 
 ### In 0.2.0-alpha.4 (some in older ones too)
 
 - **Two windows that save the same project in the same instant can still replace each other's work**: Splice looks at the
   file right before it replaces it, but those are two steps. Meanwhile, keep a project open in one window.
+- **Grades and mixer settings from Resolve are close, not exact**, and have not been compared with Resolve on the same
+  picture. Meanwhile, finish the grade in Resolve: a save to a Resolve library keeps the original
+  ([what comes in](interchange.md#color-page-fairlight-and-fusion)).
+- **The copies of a grade and a Fusion composition that cut and copied clips get have not been opened in Resolve yet.**
+  Meanwhile, look at each piece there, and at the timing of a composition that moves.
+- **A save to a Resolve library can be refused after you cut a clip that has a transition**: the check before the save finds
+  another number of transitions than was meant. Nothing is written. Meanwhile, make that cut in Resolve. (Older
+  versions do the same.)
 - **Depth drifts in long shots, and the magic mask can go over to the wrong thing** without knowing it. Meanwhile, watch the
   whole shot, and keyframe **Far** or click again where it goes wrong ([Effects](effects.md#depth-masks-native-application)).
 - **The 3D camera can take something large that moves by itself for the scene.** Meanwhile, look at the last frame, and put
