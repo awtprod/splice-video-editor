@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 2,
+  "name": "Untitled",
+  "width": 1920,
+  "height": 1080,
+  "frameRate": "24000/1001",
+  "startTimecode": 86400,
+  "trackCounts": {
+    "video": 4,
+    "audio": 3
+  },
+  "media": [
+    {
+      "id": "id-3",
+      "name": "Inside",
+      "src": "",
+      "type": "video",
+      "duration": "1001/250",
+      "audioChannels": 0,
+      "fps": 23.976023976023978,
+      "nestedProject": {
+        "schemaVersion": 2,
+        "name": "Inside",
+        "width": 1920,
+        "height": 1080,
+        "frameRate": "24000/1001",
+        "startTimecode": 86400,
+        "trackCounts": {
+          "video": 4,
+          "audio": 3
+        },
+        "media": [],
+        "clips": [
+          {
+            "id": "id-2",
+            "type": "title",
+            "track": 4,
+            "start": "0",
+            "duration": "1001/250",
+            "in": "0",
+            "title": "SAVED",
+            "color": {
+              "brightness": 100.0,
+              "contrast": 100.0,
+              "saturation": 100.0
+            },
+            "volume": 100.0,
+            "transition": "none"
+          }
+        ],
+        "duration": "1001/250"
+      },
+      "nestedSequence": "nest-id-5",
+      "width": 1920,
+      "height": 1080
+    }
+  ],
+  "clips": [
+    {
+      "id": "id-1",
+      "type": "title",
+      "track": 4,
+      "start": "1001/125",
+      "duration": "1001/250",
+      "in": "0",
+      "title": "Your title",
+      "color": {
+        "brightness": 100.0,
+        "contrast": 100.0,
+        "saturation": 100.0
+      },
+      "volume": 100.0,
+      "transition": "none"
+    },
+    {
+      "id": "id-4",
+      "mediaId": "id-3",
+      "type": "video",
+      "track": 4,
+      "start": "0",
+      "duration": "1001/250",
+      "in": "0",
+      "title": "",
+      "color": {
+        "brightness": 100.0,
+        "contrast": 100.0,
+        "saturation": 100.0
+      },
+      "volume": 100.0,
+      "transition": "none",
+      "embeddedAudio": false,
+      "nestedSequence": "nest-id-5"
+    }
+  ],
+  "duration": "3003/250"
+}

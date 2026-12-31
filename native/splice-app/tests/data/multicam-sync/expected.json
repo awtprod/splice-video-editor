@@ -1,0 +1,197 @@
+{
+  "timecode_text": {
+    "angles": [
+      {
+        "mediaId": "a",
+        "offset": 0.5,
+        "in": 0,
+        "duration": 4
+      },
+      {
+        "mediaId": "b",
+        "offset": 0,
+        "in": 0,
+        "duration": 4
+      }
+    ]
+  },
+  "timecode_frames": {
+    "angles": [
+      {
+        "mediaId": "a",
+        "offset": 0.5,
+        "in": 0,
+        "duration": 4
+      },
+      {
+        "mediaId": "b",
+        "offset": 0,
+        "in": 0,
+        "duration": 4
+      }
+    ]
+  },
+  "timecode_frames_at_the_items_rate": {
+    "angles": [
+      {
+        "mediaId": "a",
+        "offset": 1,
+        "in": 0,
+        "duration": 4
+      },
+      {
+        "mediaId": "b",
+        "offset": 0,
+        "in": 0,
+        "duration": 4
+      }
+    ]
+  },
+  "source_start_timecode_text": {
+    "angles": [
+      {
+        "mediaId": "a",
+        "offset": 0.5,
+        "in": 0,
+        "duration": 4
+      },
+      {
+        "mediaId": "b",
+        "offset": 0,
+        "in": 0,
+        "duration": 4
+      }
+    ]
+  },
+  "source_start_timecode_frames": {
+    "angles": [
+      {
+        "mediaId": "a",
+        "offset": 0,
+        "in": 0,
+        "duration": 4
+      },
+      {
+        "mediaId": "b",
+        "offset": 0.5,
+        "in": 0,
+        "duration": 4
+      }
+    ]
+  },
+  "null_timecode_falls_to_source_start": {
+    "angles": [
+      {
+        "mediaId": "a",
+        "offset": 1,
+        "in": 0,
+        "duration": 4
+      },
+      {
+        "mediaId": "b",
+        "offset": 0,
+        "in": 0,
+        "duration": 4
+      }
+    ]
+  },
+  "unreadable_timecode_is_not_replaced": {
+    "error": "\"A\" has no valid source timecode. Set Start TC or choose Start / Marker sync."
+  },
+  "drop_frame_timecode": {
+    "angles": [
+      {
+        "mediaId": "a",
+        "offset": 0.33366700033366703,
+        "in": 0,
+        "duration": 4
+      },
+      {
+        "mediaId": "b",
+        "offset": 0,
+        "in": 0,
+        "duration": 4
+      }
+    ]
+  },
+  "marker_numbers": {
+    "angles": [
+      {
+        "mediaId": "a",
+        "offset": 0,
+        "in": 0,
+        "duration": 4
+      },
+      {
+        "mediaId": "b",
+        "offset": 0.5,
+        "in": 0,
+        "duration": 4
+      }
+    ]
+  },
+  "marker_numeric_text": {
+    "angles": [
+      {
+        "mediaId": "a",
+        "offset": 0,
+        "in": 0,
+        "duration": 4
+      },
+      {
+        "mediaId": "b",
+        "offset": 0.5,
+        "in": 0,
+        "duration": 4
+      }
+    ]
+  },
+  "marker_text_forms": {
+    "angles": [
+      {
+        "mediaId": "a",
+        "offset": 0,
+        "in": 0,
+        "duration": 4
+      },
+      {
+        "mediaId": "b",
+        "offset": 0.75,
+        "in": 0,
+        "duration": 4
+      }
+    ]
+  },
+  "marker_null_and_negative": {
+    "angles": [
+      {
+        "mediaId": "a",
+        "offset": 0,
+        "in": 0,
+        "duration": 4
+      },
+      {
+        "mediaId": "b",
+        "offset": 1,
+        "in": 0,
+        "duration": 4
+      }
+    ]
+  },
+  "unreadable_markers_fall_to_the_sequence": {
+    "angles": [
+      {
+        "mediaId": "a",
+        "offset": 0,
+        "in": 0,
+        "duration": 6
+      },
+      {
+        "mediaId": "b",
+        "offset": 0.5,
+        "in": 0,
+        "duration": 4
+      }
+    ]
+  }
+}

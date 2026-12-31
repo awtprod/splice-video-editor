@@ -1,0 +1,71 @@
+name: Splice FFmpeg SDK
+description: Build or restore the exact x64 SDK and extract it under runner.temp/lgpl
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: cache
+      with:
+        path: ${{ runner.temp }}/splice-ffmpeg.tar.gz
+        key: splice-sdk-1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/ffmpeg/**', 'native/ci/check_ffmpeg_licence.py') }}
+    - if: runner.os == 'Linux' && steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        docker run --rm -v "$GITHUB_ACTION_PATH:/recipe:ro" -v "$GITHUB_ACTION_PATH/../ci/apt_install.sh:/apt_install.sh:ro" -v "$RUNNER_TEMP:/result" -v /etc/ssl/certs/ca-certificates.crt:/bootstrap-ca.pem:ro debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e bash -euo pipefail -c '
+          cp /recipe/debian.sources /etc/apt/sources.list.d/debian.sources
+          export APT_CONFIG=/tmp/bootstrap-apt.conf
+          echo "Acquire::https::CaInfo \"/bootstrap-ca.pem\";" > "$APT_CONFIG"
+          /apt_install.sh --no-install-recommends build-essential ca-certificates cmake curl gpg gpgv meson nasm ninja-build pkg-config xz-utils
+          mkdir /build && cd /build
+          /recipe/build.sh linux
+          tar czf /result/splice-ffmpeg.tar.gz -C sdk .'
+    - if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true'
+      # The MSYS2 base comes from setup-msys2's pinned installer (checked by SHA-256 in the action);
+      # nothing is installed from the rolling repositories (no `install:`, no update).
+      uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+      with:
+        msystem: UCRT64
+        update: false
+    - if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true'
+      shell: msys2 {0}
+      run: |
+        set -euo pipefail
+        # The compiler and build tools: exact package files from msys2-packages.lock, each checked
+        # by SHA-256 before pacman installs them (msys2-lock.py regenerates the lock).
+        lock="$(cygpath -u "$GITHUB_ACTION_PATH")/msys2-packages.lock"
+        dir=/tmp/splice-msys2-packages; mkdir -p "$dir"
+        grep -v '^#' "$lock" | while read -r repo file sha url; do
+          curl -sSfL --retry 3 -o "$dir/$file" "$url"
+          echo "$sha  $dir/$file" | sha256sum -c --quiet -
+        done
+        pacman -U --noconfirm --needed "$dir"/*.pkg.tar.zst
+        pacman -Q > "$(cygpath -u "$RUNNER_TEMP")/msys2-installed.txt"
+        gcc --version | head -1; meson --version; nasm --version | head -1
+    - if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true'
+      shell: msys2 {0}
+      run: |
+        set -euo pipefail
+        mkdir /tmp/splice-build && cd /tmp/splice-build
+        "$(cygpath -u "$GITHUB_ACTION_PATH")/build.sh" windows
+        tar czf "$(cygpath -u "$RUNNER_TEMP")/splice-ffmpeg.tar.gz" -C sdk .
+    - shell: bash
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        mkdir lgpl
+        tar xzf splice-ffmpeg.tar.gz -C lgpl
+        platform=linux
+        if [[ $RUNNER_OS == Windows ]]; then
+          platform=windows
+          bash "$GITHUB_ACTION_PATH/check-imports.sh" lgpl
+        fi
+        awk -v os="$platform" '$1=="all" || $1==os {print $3 "  " $2}' "$GITHUB_ACTION_PATH/sources.lock" > inputs.sha256
+        (cd lgpl/source && sha256sum -c ../../inputs.sha256)
+        python "$GITHUB_ACTION_PATH/../ci/check_ffmpeg_licence.py" lgpl
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+      with:
+        name: splice-ffmpeg-${{ runner.os }}-x64
+        path: ${{ runner.temp }}/splice-ffmpeg.tar.gz
+        if-no-files-found: error

@@ -1,0 +1,23 @@
+Third-party Rust crates in Splice
+=================================
+
+Splice is built from the Rust crates listed below. Each licence text is followed by the crates
+it covers. Generated with cargo-about from native/Cargo.lock; FFmpeg's notices are in the
+ffmpeg folder beside this file and the fonts' licences in the fonts folder.
+
+Licences used:
+{{#each overview}}
+  {{{name}}} ({{{id}}}): {{count}} crate(s)
+{{/each}}
+
+{{#each licenses}}
+--------------------------------------------------------------------------------
+{{{name}}} ({{{id}}})
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} <{{{crate.repository}}}>{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

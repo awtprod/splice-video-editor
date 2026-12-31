@@ -1,0 +1,58 @@
+# cargo-deny: licences, bans and sources for the native workspace (run in CI).
+# Only permissive licences are allowed. No GPL/LGPL/AGPL/MPL crates. FFmpeg itself is not a
+# crate: CI checks separately that the linked libraries are an LGPL build.
+
+[graph]
+all-features = true
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "WTFPL",
+    "Unicode-3.0",
+]
+
+# egui's bundled interface fonts (splice-app): Ubuntu Light under the Ubuntu Font Licence and
+# Hack/Noto under the SIL Open Font License, both of which allow bundling the fonts with any
+# program. Allowed for this crate only; it goes away if Splice ships its own fonts.
+# The Windows clipboard (arboard's) is under the Boost Software License 1.0, a permissive licence
+# that asks for nothing in binaries; its text is in the packages' notices all the same.
+exceptions = [
+    { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+    { crate = "clipboard-win", allow = ["BSL-1.0"] },
+    { crate = "error-code", allow = ["BSL-1.0"] },
+    # Named by rustls-platform-verifier for WebAssembly only: in none of Splice's programs.
+    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+    # The bindings to whisper.cpp (splice-speech): given to the public domain, which asks for nothing.
+    # whisper.cpp itself is MIT; packaging/stage.py puts its text among the notices.
+    { crate = "whisper-rs", allow = ["Unlicense"] },
+    { crate = "whisper-rs-sys", allow = ["Unlicense"] },
+]
+
+# Splice's own crates (Apache-2.0, unpublished) are not checked here; every dependency is checked
+# against the allow list above.
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[advisories]
+yanked = "deny"
+# An exception that is no longer needed fails the check, so that it is taken out.
+unused-ignored-advisory = "deny"
+ignore = []

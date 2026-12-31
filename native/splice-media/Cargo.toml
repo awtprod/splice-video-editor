@@ -1,0 +1,35 @@
+[package]
+name = "splice-media"
+description = "Open, probe, seek and decode media through FFmpeg's libraries, linked in-process."
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ffmpeg-next.workspace = true
+# Only for the `DEP_FFMPEG_*` version flags its build script reports (see build.rs); the
+# bindings themselves are used through `ffmpeg_next::ffi`.
+ffmpeg-sys-next = { version = "9.1", default-features = false }
+log.workspace = true
+# Project time (`Time`, `FrameRate`): the stream/project conversions live in `time.rs`.
+splice-model.workspace = true
+serde.workspace = true
+# Sample-rate conversion to the output device's rate (MIT OR Apache-2.0).
+rubato = { version = "5.1", default-features = false, features = ["fft_resampler"] }
+audioadapter-buffers = "5.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+splice-testmedia.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,6 @@
+# whisper.cpp (splice-speech) is built for any processor with AVX2, FMA, F16C and BMI2, and not for the
+# one it is built on: the packages would end with an illegal instruction elsewhere. (Its build
+# script hands these to CMake; a test of splice-speech checks that the first came through.)
+[env]
+GGML_NATIVE = { value = "OFF", force = true }
+CMAKE_PROJECT_INCLUDE = { value = "splice-speech/msvc.cmake", relative = true, force = true }

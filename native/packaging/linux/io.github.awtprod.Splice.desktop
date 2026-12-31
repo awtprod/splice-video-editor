@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Splice
+GenericName=Video Editor
+Comment=Edit video on a timeline
+Exec=splice-app %f
+Icon=io.github.awtprod.Splice
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+MimeType=application/x-splice-project;
+Keywords=video;editor;timeline;nle;
+StartupWMClass=io.github.awtprod.Splice

@@ -1,0 +1,220 @@
+{
+ "captions": [],
+ "clips": [
+  {
+   "color": {},
+   "duration": 1.0,
+   "embeddedAudio": false,
+   "id": "c1",
+   "in": 1.0,
+   "linkGroup": "resolve-link-1",
+   "mediaId": "m1",
+   "opacity": 80.0,
+   "resolveFlags": 0,
+   "resolveFrames": [
+    0,
+    24,
+    24
+   ],
+   "resolveItemId": "i-v1",
+   "reverse": false,
+   "speed": 1,
+   "start": 0.0,
+   "title": "A001.mp4",
+   "track": 1,
+   "transform": {
+    "rotation": 0,
+    "scale": 125.0,
+    "x": 10.0,
+    "y": 5.0
+   },
+   "transition": "none",
+   "type": "video",
+   "volume": 100
+  },
+  {
+   "color": {},
+   "duration": 1.0,
+   "embeddedAudio": false,
+   "id": "c2",
+   "in": 3.0,
+   "mediaId": "m1",
+   "resolveFlags": 0,
+   "resolveFrames": [
+    24,
+    24,
+    72
+   ],
+   "resolveItemId": "i-v2",
+   "resolveTransitionId": "i-tr",
+   "reverse": false,
+   "speed": 2.0,
+   "start": 1.0,
+   "title": "A001.mp4",
+   "track": 1,
+   "transition": "dissolve",
+   "transitionBefore": 0.25,
+   "transitionDuration": 0.5,
+   "type": "video",
+   "volume": 100
+  },
+  {
+   "color": {},
+   "duration": 0.25,
+   "embeddedAudio": false,
+   "id": "c3",
+   "in": 0.0,
+   "mediaId": "m2",
+   "nativeUnsupported": "Resolve generator (Solid Color)",
+   "resolveFlags": 0,
+   "resolveFrames": [
+    0,
+    6,
+    0
+   ],
+   "resolveItemId": "i-gen",
+   "reverse": false,
+   "speed": 1,
+   "start": 0.0,
+   "title": "Solid Color",
+   "track": 2,
+   "transition": "none",
+   "type": "video",
+   "volume": 100
+  },
+  {
+   "color": {},
+   "duration": 1.0,
+   "id": "c4",
+   "in": 1.0,
+   "linkGroup": "resolve-link-1",
+   "mediaId": "m1",
+   "resolveFlags": 0,
+   "resolveFrames": [
+    0,
+    24,
+    24
+   ],
+   "resolveItemId": "i-a1",
+   "reverse": false,
+   "speed": 1,
+   "start": 0.0,
+   "title": "A001.mp4",
+   "track": -1,
+   "transition": "none",
+   "type": "audio",
+   "volume": 100
+  },
+  {
+   "color": {},
+   "duration": 1.0,
+   "id": "c5",
+   "in": 0.0,
+   "mediaId": "m3",
+   "resolveFlags": 0,
+   "resolveFrames": [
+    24,
+    24,
+    0
+   ],
+   "resolveItemId": "i-a2",
+   "reverse": false,
+   "speed": 1,
+   "start": 1.0,
+   "title": "A002.wav",
+   "track": -1,
+   "transition": "none",
+   "type": "audio",
+   "volume": 100
+  }
+ ],
+ "compatibilityDetails": {},
+ "compatibilityWarnings": [
+  "Harbor cut \u00b7 Picture \u00b7 A001.mp4 at 01:00:00:00: its zoom (125 %) and vertical position (5 %) are approximate: Resolve\u2019s units for them are inferred, not measured. Check the picture.",
+  "Harbor cut \u00b7 Picture \u00b7 A001.mp4 at 01:00:00:00: its opacity (80 %) is approximate: Resolve\u2019s unit for it is inferred, not measured.",
+  "Harbor cut \u00b7 Picture \u00b7 A001.mp4 at 01:00:00:00: its Color page grade (nodes and versions) is not imported.",
+  "Harbor cut \u00b7 Picture \u00b7 A001.mp4 at 01:00:01:00: its speed (200 %) is approximate: it is read from Resolve\u2019s retime curve, which has not been measured against Resolve\u2019s own speed setting.",
+  "Harbor cut \u00b7 Video 2 \u00b7 Solid Color at 01:00:00:00: the Resolve generator (Solid Color) is not imported (a placeholder keeps its place).",
+  "Harbor cut \u00b7 Dialogue \u00b7 A002.wav at 01:00:01:00: its Fusion composition is not imported.",
+  "Harbor cut: timeline markers are placed as frames from the timeline start, as Resolve 19 stores them; this is not yet confirmed for projects saved by later versions of Resolve.",
+  "2 media file(s) are offline: Splice did not look for them on this computer. Relink them without copying with File \u2192 Link media in place \u2192 Relink offline from folder; Windows and Mac paths are matched by folder and file name."
+ ],
+ "duration": 2.0,
+ "fps": 24.0,
+ "frameRate": "24/1",
+ "height": 720,
+ "markers": [
+  {
+   "color": "Green",
+   "duration": 0.041666666666666664,
+   "id": "marker-1",
+   "name": "Wide shot",
+   "note": "Check focus",
+   "time": 0.5
+  }
+ ],
+ "media": [
+  {
+   "bin": "Day 1",
+   "duration": 10.0,
+   "id": "m1",
+   "name": "A001.mp4",
+   "offline": true,
+   "path": "/footage/Day 1/A001.mp4",
+   "resolveMediaId": "m-video",
+   "src": "",
+   "thumb": "",
+   "type": "video"
+  },
+  {
+   "duration": 0,
+   "id": "m2",
+   "name": "Resolve generator (Solid Color)",
+   "nativeUnsupported": "Resolve media without a file path",
+   "src": "",
+   "thumb": "",
+   "type": "video"
+  },
+  {
+   "bin": "Day 1",
+   "duration": 10.0,
+   "id": "m3",
+   "name": "A002.wav",
+   "offline": true,
+   "path": "E:\\Shoot\\Day 1\\A002.wav",
+   "resolveAudioTracks": 1,
+   "resolveMediaId": "m-audio",
+   "src": "",
+   "thumb": "",
+   "type": "audio"
+  }
+ ],
+ "name": "Harbor cut",
+ "resolveTimeline": 0,
+ "resolveTimelineIds": [
+  "tl-1",
+  "tl-2"
+ ],
+ "resolveTimelines": [
+  "Harbor cut",
+  "Harbor alt"
+ ],
+ "resolveTrackFlags": {
+  "audio:-1": 0,
+  "video:1": 0,
+  "video:2": 0
+ },
+ "startFrame": 86400,
+ "startTimecode": 86400,
+ "trackCounts": {
+  "audio": 1,
+  "video": 2
+ },
+ "trackNames": {
+  "audio:-1": "Dialogue",
+  "video:1": "Picture",
+  "video:2": "Video 2"
+ },
+ "trackState": {},
+ "width": 1280
+}

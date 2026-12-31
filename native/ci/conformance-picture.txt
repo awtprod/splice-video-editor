@@ -1,0 +1,143 @@
+# The reference application's render tests the native engine passes (tests/renderer_under_test.py,
+# SPLICE_RENDERER=native). CI runs them with ci/conformance.py; the ones that cannot pass yet are
+# listed with their reasons in docs/native/architecture.md ("Phase 2 conformance").
+# "parity:" runs a test in parity mode; "unix:" skips it on Windows (test_render_scale imports
+# the Unix-only `resource` module); "sound:" mixes the export's sound with splice-audio
+# (SPLICE_AUDIO_RENDERER), for tests that check picture and sound together.
+
+# Which source frame each timeline frame shows.
+test_render_exactness.FrameSampling.test_coarse_time_base_does_not_move_the_cut
+test_render_exactness.FrameSampling.test_container_start_that_is_not_on_the_picture_time_base
+test_render_exactness.FrameSampling.test_media_linked_in_place_renders_frame_exact
+test_render_exactness.FrameSampling.test_reversed_cut_on_source_frames_matches_the_monitor
+test_render_exactness.FrameSampling.test_reversed_cuts_on_frame_boundaries_at_other_rates
+test_render_exactness.FrameSampling.test_transport_stream_seek_keeps_the_frame_before_a_keyframe
+test_render_exactness.FrameSampling.test_variable_frame_rate_with_a_600_tick_time_base
+test_render_correctness.PictureSampling.test_variable_frame_rate_cut_shows_the_frame_on_screen_at_its_in_point
+test_render_correctness.PictureSampling.test_25p_clip_in_23976_sequence_uses_the_frame_a_player_shows
+test_stream_seek.StreamSeek.test_a_stream_whose_metadata_reads_like_a_frame_time_exports_its_own_frames
+
+# Transitions, keyframes and window seams. These tests compare two renders with each other; the
+# native engine has no windows, so they run in parity mode: each native render must also match
+# the reference export's (tests/renderer_under_test.py, SPLICE_PARITY). Not listed:
+# test_animated_scale_with_opacity_wipe_or_dip and test_rotation_keyframes_with_a_lead_in_on_a_seam,
+# whose wipe on a scaled or rotated layer differs from the reference by 2.07 and 2.04 codes on
+# average on one frame each (the parity limit is 2).
+parity: test_render_exactness.WindowSeams.test_clip_overlapping_a_window_by_one_frame
+parity: test_render_exactness.WindowSeams.test_keyframes_across_a_seam_read_the_clip_clock
+parity: test_render_exactness.WindowSeams.test_transition_ending_at_the_cut_on_a_window_seam
+parity: test_render_exactness.WindowSeams.test_transition_starting_one_frame_after_a_seam
+parity: test_render_exactness.WindowSeams.test_wipe_is_fully_revealed_on_its_last_frame
+
+# Reverse and disabled clips.
+test_render_correctness.ReversedSeam.test_reversed_clip_keyframes_past_the_seam_are_sliced
+test_render_correctness.ReversedSeam.test_reversed_clip_with_centered_transition_spans_window_seams
+test_render_enabled.DisabledClips.test_disabled_clip_across_a_window_seam_and_in_a_range
+test_render_enabled.DisabledClips.test_disabled_clip_with_opacity_keyframes
+test_render_enabled.TransitionsAgainstNothing.test_dip_next_to_a_disabled_clip_dips_the_enabled_side
+test_render_enabled.TransitionsAgainstNothing.test_wipe_from_a_disabled_clip_wipes_the_incoming_clip_on_over_black
+test_render_enabled.TransitionsAgainstNothing.test_wipe_to_a_disabled_clip_uncovers_black_from_the_left
+
+# Sequence settings and the export's refusals.
+unix: test_render_scale.FrameSizes.test_frame_size_errors_name_the_limit
+
+# Delivery: dissolves at boundaries, ranges, stills, scaled and rotated layers, titles.
+test_delivery.MovieDelivery.test_dissolve_adjacent_to_segment_boundary_keeps_outgoing_picture
+test_delivery.MovieDelivery.test_dissolve_requires_the_full_outgoing_handle
+test_delivery.MovieDelivery.test_export_range_retains_frames_inside_long_dissolve
+test_delivery.MovieDelivery.test_final_render_uses_original_still
+test_delivery.MovieDelivery.test_growing_rotated_clip_keeps_picture_at_the_edges
+test_delivery.MovieDelivery.test_narrow_upper_picture_preserves_lower_layer_at_edges
+test_delivery.MovieDelivery.test_overlapping_titles_render_in_track_order
+test_delivery.MovieDelivery.test_title_lines_center_independently_and_end_on_out_frame
+test_delivery.MovieDelivery.test_video_covers_lower_title_only_where_picture_is_opaque
+
+# Speed ramps and disabled clips in the effects suite.
+test_effects.EffectRenders.test_speed_ramp_samples_exact_source_frames_in_prores_and_h264
+test_effects.EffectRenders.test_disabled_clips_and_bypassed_effects
+test_effects_regressions.WindowsAndKeys.test_export_windows_that_start_inside_a_ramp_show_the_curves_frames
+
+# Titles follow their video track's visibility; opacity over a transparent background (ProRes
+# 4444 alpha) stores straight colour.
+test_render_jobs.Delivery.test_title_track_follows_its_video_track_visibility
+test_effects_regressions.AlphaDelivery.test_opacity_alone_keeps_the_source_colour
+
+# Ranges and timecode.
+test_delivery_hdr_timecode.Timecode.test_start_timecode_at_every_broadcast_rate
+unix: test_render_scale.Limits.test_one_frame_range_from_a_large_long_timeline_reads_only_what_it_needs
+test_delivery_hdr_timecode.Timecode.test_timecode_track_can_be_left_out
+
+# Colour (phase 3a): the grade and its keyframes, LUTs (input and look), adjustment layers, blend
+# modes, HDR tone mapping, HDR masters (PQ and HLG, SDR conformed to PQ) and their refusals. The
+# reasons the others in these modules do not pass yet are in docs/native/architecture.md
+# ("Phase 3a conformance"). Parity where the native and reference encodes are comparable. Where a
+# test asks for H.264 or HEVC, CI writes ProRes instead (no hardware encoder on the runners) with
+# the colour programme of the requested format (tests/renderer_under_test.py); those tests are
+# also run against the real VAAPI encoders on a GPU host (the architecture document).
+parity: test_color_grade.ColorRenderParityTests.test_adjustment_clip_input_lut_export
+parity: test_color_grade.ColorRenderParityTests.test_bypassed_sdr_grade_in_pq_master
+parity: test_color_grade.ColorRenderParityTests.test_hdr_bypass_preserves_tone_mapping
+parity: test_color_grade.ColorRenderParityTests.test_still_exposure_ramp_keeps_transparent_pixels
+test_color_grade.ColorRenderParityTests.test_hdr_animated_primaries_in_rec709_export
+test_color_grade.ColorRenderParityTests.test_ordinary_tv_and_pc_ranges_and_internal_key_stripping
+parity: test_h264_color_conform.H264MatchesProRes.test_untagged_and_rec601_sources
+parity: test_h264_color_conform.H264MatchesProRes.test_graded_over_ungraded_untagged_stack
+parity: test_effects_regressions.AlphaDelivery.test_blend_modes_keep_their_precision_with_alpha
+test_delivery.MovieDelivery.test_graded_outgoing_handle_keeps_its_grade
+test_delivery.MovieDelivery.test_hdr_mp4_tone_maps_and_sets_rec709_signaling
+parity: test_delivery.MovieDelivery.test_pq_master_exposure_and_combined_grades_round_trip
+parity: test_delivery.MovieDelivery.test_prores_preserves_ungraded_ten_bit_luma
+test_delivery_hdr_timecode.HDR.test_hlg_passthrough_is_tagged_hlg
+test_delivery_hdr_timecode.HDR.test_hlg_output_refuses_material_it_would_have_to_convert
+# Plain, not parity: with CI's FFmpeg (8.1.3) the reference export fails these tests' own
+# expectations (its blend expressions; a still's half alpha in an HDR master: 446 for 318.5), so
+# parity would compare with a wrong picture. They pass in parity with FFmpeg 8.0; their own
+# expectations (the shared blend formula, BT.2408 codes) are independent of the reference.
+test_effects.EffectRenders.test_every_blend_mode_matches_the_shared_formula
+test_delivery.MovieDelivery.test_hdr_master_preserves_still_alpha_and_graphics_white
+
+# The adapter's own colour decisions for the stand-in (no render).
+test_renderer_under_test.StandInColour
+
+# Nested sequences, multicam clips and subclips, picture and sound (phase 3b). Each starts both
+# splice and splice-audio. The module's other tests check interchange and the reference's own
+# functions and never start a native binary; see docs/native/architecture.md ("Phase 3b").
+sound: test_multicam_nested.MulticamNestedExportTests.test_reversed_trimmed_dip_matches_decomposed_picture_and_pcm
+sound: test_multicam_nested.MulticamNestedExportTests.test_native_nested_sequence_trim_edit_and_disabled_clip
+sound: test_multicam_nested.MulticamNestedExportTests.test_shortened_nest_keeps_black_and_silence_through_parent_out
+sound: test_multicam_nested.MulticamNestedExportTests.test_depth_two_nesting_and_depth_limit_and_cycle_guard
+sound: test_multicam_nested.MulticamNestedExportTests.test_retimed_fades_reopen_as_native_automation
+sound: test_multicam_nested.MulticamNestedExportTests.test_late_angle_keeps_picture_and_sound_ramps
+sound: test_multicam_nested.MulticamNestedExportTests.test_linked_multicam_audio_can_select_a_silent_angle
+sound: test_multicam_nested.MulticamNestedExportTests.test_multicam_outlasts_selected_angle
+sound: test_multicam_nested.MulticamNestedExportTests.test_multicam_follow_vs_camera1_and_parity_with_flattened
+sound: test_multicam_nested.MulticamNestedExportTests.test_multicam_timecode_sync_offsets_and_validation
+sound: test_multicam_nested.MulticamNestedExportTests.test_subclip_export_uses_parent_at_exact_offset
+sound: test_render_enabled.DisabledClips.test_disabled_clips_inside_nested_material
+sound: test_effects.QueueAndMulticam.test_effects_on_a_multicam_clip_apply_to_the_shown_camera
+
+# Effects (phase 3c): masks (keyframed, on adjustment clips, on a nest), the chroma key (spill,
+# choke, soft edges), the refusals' wording, and stabilisation (the stabilised clip shows the
+# plain clip's frames on MP4, MOV, MPEG-TS, variable frame rate and MXF; shake reduced; tripod;
+# the clip's own sound through dissolves and dips). The stabilisation tests make their analysis
+# with the reference's analyser, which needs an FFmpeg with libvidstab (they skip without it);
+# the native engine analyses the range that analysis names itself. Parity where the reference's
+# picture is comparable; not for the key (its matte edge follows swscale's chroma upsampling,
+# 2.27 codes on average on its frames) or nests (the reference renders the nest's intermediate
+# through the switched module). See docs/native/architecture.md ("Phase 3c").
+parity: test_effects.EffectRenders.test_crop_masks_and_a_masked_adjustment_clip
+test_effects.EffectRenders.test_chroma_key_with_spill_and_real_alpha_in_prores_4444
+test_effects.EffectRenders.test_nested_sequences_apply_outer_effects_to_the_composite
+test_effects.EffectRenders.test_stabilization_reduces_shake_and_honours_the_trim
+parity: test_effects_regressions.AlphaDelivery.test_a_soft_key_edge_keeps_the_source_colour
+parity: test_effects_regressions.WindowsAndKeys.test_the_export_honours_the_keys_choke
+parity: test_effects_regressions.WindowsAndKeys.test_a_mask_switched_off_draws_nothing
+test_effects_regressions.ExportRefusals.test_refusals_match_the_editor
+test_effects_regressions.StabilizedFrames.test_the_stabilized_clip_shows_the_plain_clips_frames
+test_effects_regressions.StabilizedTiming.test_a_variable_frame_rate_clip_keeps_every_frame_time
+test_effects_regressions.StabilizedTiming.test_a_long_gop_transport_stream_stabilizes_the_range_asked_for
+test_effects_regressions.StabilizedTiming.test_a_mxf_whose_time_base_is_the_frame_duration_keeps_its_last_analyzed_frame
+sound: test_effects_regressions.StabilizedSound.test_a_dissolve_crossfades_the_stabilized_clips_sound
+sound: test_effects_regressions.StabilizedSound.test_a_dip_fades_the_stabilized_clips_sound_out
+sound: test_effects.EffectRenders.test_speed_ramp_sound_follows_the_same_curve
+test_color_240m.TaggedMatrixTests  # 240M/FCC read by tag ungraded, as BT.601 on the grade path

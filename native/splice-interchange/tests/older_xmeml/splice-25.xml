@@ -1,0 +1,675 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE xmeml>
+<xmeml version="5">
+	<sequence id="sequence-1">
+		<duration>418</duration>
+		<rate>
+			<timebase>25</timebase>
+			<ntsc>FALSE</ntsc>
+		</rate>
+		<name>Markers</name>
+		<media>
+			<video>
+				<format>
+					<samplecharacteristics>
+						<rate>
+							<timebase>25</timebase>
+							<ntsc>FALSE</ntsc>
+						</rate>
+						<width>640</width>
+						<height>360</height>
+						<anamorphic>FALSE</anamorphic>
+						<pixelaspectratio>square</pixelaspectratio>
+						<fielddominance>none</fielddominance>
+					</samplecharacteristics>
+				</format>
+				<track MZ.TrackName="V1">
+					<clipitem id="clipitem-1">
+						<masterclipid>masterclip-1</masterclipid>
+						<name>I.mov</name>
+						<enabled>TRUE</enabled>
+						<duration>2500</duration>
+						<rate>
+							<timebase>25</timebase>
+							<ntsc>FALSE</ntsc>
+						</rate>
+						<start>10</start>
+						<end>58</end>
+						<in>50</in>
+						<out>98</out>
+						<pproTicksIn>508032000000</pproTicksIn>
+						<pproTicksOut>995742720000</pproTicksOut>
+						<alphatype>none</alphatype>
+						<pixelaspectratio>square</pixelaspectratio>
+						<anamorphic>FALSE</anamorphic>
+						<file id="file-1">
+							<name>I.mov</name>
+							<pathurl>file://localhost/card/I.mov</pathurl>
+							<rate>
+								<timebase>25</timebase>
+								<ntsc>FALSE</ntsc>
+							</rate>
+							<duration>2500</duration>
+							<timecode>
+								<rate>
+									<timebase>25</timebase>
+									<ntsc>FALSE</ntsc>
+								</rate>
+								<string>00:00:00:00</string>
+								<frame>0</frame>
+								<displayformat>NDF</displayformat>
+							</timecode>
+							<media>
+								<video>
+									<samplecharacteristics>
+										<rate>
+											<timebase>25</timebase>
+											<ntsc>FALSE</ntsc>
+										</rate>
+										<width>640</width>
+										<height>360</height>
+										<anamorphic>FALSE</anamorphic>
+										<pixelaspectratio>square</pixelaspectratio>
+										<fielddominance>none</fielddominance>
+									</samplecharacteristics>
+								</video>
+							</media>
+						</file>
+						<marker>
+							<comment />
+							<name>plain at 10</name>
+							<in>50</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>plain at 11</name>
+							<in>51</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>plain at 33</name>
+							<in>73</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>plain at 41</name>
+							<in>81</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>plain at 56</name>
+							<in>96</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>plain at 57</name>
+							<in>97</in>
+							<out>-1</out>
+						</marker>
+					</clipitem>
+					<clipitem id="clipitem-2">
+						<masterclipid>masterclip-1</masterclipid>
+						<name>I.mov</name>
+						<enabled>TRUE</enabled>
+						<duration>1667</duration>
+						<rate>
+							<timebase>25</timebase>
+							<ntsc>FALSE</ntsc>
+						</rate>
+						<start>70</start>
+						<end>118</end>
+						<in>33</in>
+						<out>81</out>
+						<pproTicksIn>508032000000</pproTicksIn>
+						<pproTicksOut>1239598080000</pproTicksOut>
+						<alphatype>none</alphatype>
+						<pixelaspectratio>square</pixelaspectratio>
+						<anamorphic>FALSE</anamorphic>
+						<file id="file-1" />
+						<filter>
+							<effect>
+								<name>Time Remap</name>
+								<effectid>timeremap</effectid>
+								<effectcategory>motion</effectcategory>
+								<effecttype>motion</effecttype>
+								<mediatype>video</mediatype>
+								<parameter authoringApp="PremierePro">
+									<parameterid>variablespeed</parameterid>
+									<name>variablespeed</name>
+									<valuemin>0</valuemin>
+									<valuemax>1</valuemax>
+									<value>0</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>speed</parameterid>
+									<name>speed</name>
+									<valuemin>-100000</valuemin>
+									<valuemax>100000</valuemax>
+									<value>150</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>reverse</parameterid>
+									<name>reverse</name>
+									<value>FALSE</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>frameblending</parameterid>
+									<name>frameblending</name>
+									<value>FALSE</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>graphdict</parameterid>
+									<name>graphdict</name>
+									<valuemin>0</valuemin>
+									<valuemax>2500</valuemax>
+									<value>0</value>
+									<keyframe>
+										<when>0</when>
+										<value>0</value>
+									</keyframe>
+									<keyframe>
+										<when>33</when>
+										<value>50</value>
+									</keyframe>
+									<keyframe>
+										<when>81</when>
+										<value>122</value>
+									</keyframe>
+									<keyframe>
+										<when>1667</when>
+										<value>2500</value>
+									</keyframe>
+								</parameter>
+							</effect>
+						</filter>
+						<marker>
+							<comment />
+							<name>x1.5 at 70</name>
+							<in>33</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>x1.5 at 71</name>
+							<in>34</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>x1.5 at 93</name>
+							<in>56</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>x1.5 at 101</name>
+							<in>64</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>x1.5 at 116</name>
+							<in>79</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>x1.5 at 117</name>
+							<in>80</in>
+							<out>-1</out>
+						</marker>
+					</clipitem>
+					<clipitem id="clipitem-3">
+						<masterclipid>masterclip-1</masterclipid>
+						<name>I.mov</name>
+						<enabled>TRUE</enabled>
+						<duration>6250</duration>
+						<rate>
+							<timebase>25</timebase>
+							<ntsc>FALSE</ntsc>
+						</rate>
+						<start>130</start>
+						<end>178</end>
+						<in>125</in>
+						<out>173</out>
+						<pproTicksIn>508032000000</pproTicksIn>
+						<pproTicksOut>703116288000</pproTicksOut>
+						<alphatype>none</alphatype>
+						<pixelaspectratio>square</pixelaspectratio>
+						<anamorphic>FALSE</anamorphic>
+						<file id="file-1" />
+						<filter>
+							<effect>
+								<name>Time Remap</name>
+								<effectid>timeremap</effectid>
+								<effectcategory>motion</effectcategory>
+								<effecttype>motion</effecttype>
+								<mediatype>video</mediatype>
+								<parameter authoringApp="PremierePro">
+									<parameterid>variablespeed</parameterid>
+									<name>variablespeed</name>
+									<valuemin>0</valuemin>
+									<valuemax>1</valuemax>
+									<value>0</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>speed</parameterid>
+									<name>speed</name>
+									<valuemin>-100000</valuemin>
+									<valuemax>100000</valuemax>
+									<value>40</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>reverse</parameterid>
+									<name>reverse</name>
+									<value>FALSE</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>frameblending</parameterid>
+									<name>frameblending</name>
+									<value>FALSE</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>graphdict</parameterid>
+									<name>graphdict</name>
+									<valuemin>0</valuemin>
+									<valuemax>2500</valuemax>
+									<value>0</value>
+									<keyframe>
+										<when>0</when>
+										<value>0</value>
+									</keyframe>
+									<keyframe>
+										<when>125</when>
+										<value>50</value>
+									</keyframe>
+									<keyframe>
+										<when>173</when>
+										<value>69</value>
+									</keyframe>
+									<keyframe>
+										<when>6250</when>
+										<value>2500</value>
+									</keyframe>
+								</parameter>
+							</effect>
+						</filter>
+						<marker>
+							<comment />
+							<name>x0.4 at 130</name>
+							<in>125</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>x0.4 at 153</name>
+							<in>147</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>x0.4 at 161</name>
+							<in>155</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>x0.4 at 176</name>
+							<in>170</in>
+							<out>-1</out>
+						</marker>
+					</clipitem>
+					<clipitem id="clipitem-4">
+						<masterclipid>masterclip-1</masterclipid>
+						<name>I.mov</name>
+						<enabled>TRUE</enabled>
+						<duration>2500</duration>
+						<rate>
+							<timebase>25</timebase>
+							<ntsc>FALSE</ntsc>
+						</rate>
+						<start>250</start>
+						<end>298</end>
+						<in>2402</in>
+						<out>2450</out>
+						<pproTicksIn>24405857280000</pproTicksIn>
+						<pproTicksOut>24893568000000</pproTicksOut>
+						<alphatype>none</alphatype>
+						<pixelaspectratio>square</pixelaspectratio>
+						<anamorphic>FALSE</anamorphic>
+						<file id="file-1" />
+						<filter>
+							<effect>
+								<name>Time Remap</name>
+								<effectid>timeremap</effectid>
+								<effectcategory>motion</effectcategory>
+								<effecttype>motion</effecttype>
+								<mediatype>video</mediatype>
+								<parameter authoringApp="PremierePro">
+									<parameterid>variablespeed</parameterid>
+									<name>variablespeed</name>
+									<valuemin>0</valuemin>
+									<valuemax>1</valuemax>
+									<value>0</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>speed</parameterid>
+									<name>speed</name>
+									<valuemin>-100000</valuemin>
+									<valuemax>100000</valuemax>
+									<value>100</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>reverse</parameterid>
+									<name>reverse</name>
+									<value>TRUE</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>frameblending</parameterid>
+									<name>frameblending</name>
+									<value>FALSE</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>graphdict</parameterid>
+									<name>graphdict</name>
+									<valuemin>0</valuemin>
+									<valuemax>2500</valuemax>
+									<value>0</value>
+									<keyframe>
+										<when>0</when>
+										<value>2500</value>
+									</keyframe>
+									<keyframe>
+										<when>2402</when>
+										<value>98</value>
+									</keyframe>
+									<keyframe>
+										<when>2450</when>
+										<value>50</value>
+									</keyframe>
+									<keyframe>
+										<when>2500</when>
+										<value>1</value>
+									</keyframe>
+								</parameter>
+							</effect>
+						</filter>
+						<marker>
+							<comment />
+							<name>rev at 250</name>
+							<in>97</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>rev at 251</name>
+							<in>96</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>rev at 273</name>
+							<in>74</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>rev at 281</name>
+							<in>66</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>rev at 296</name>
+							<in>51</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>rev at 297</name>
+							<in>50</in>
+							<out>-1</out>
+						</marker>
+					</clipitem>
+					<clipitem id="clipitem-5">
+						<masterclipid>masterclip-1</masterclipid>
+						<name>I.mov</name>
+						<enabled>TRUE</enabled>
+						<duration>1825</duration>
+						<rate>
+							<timebase>25</timebase>
+							<ntsc>FALSE</ntsc>
+						</rate>
+						<start>310</start>
+						<end>358</end>
+						<in>1740</in>
+						<out>1788</out>
+						<pproTicksIn>24225404313600</pproTicksIn>
+						<pproTicksOut>24893568000000</pproTicksOut>
+						<alphatype>none</alphatype>
+						<pixelaspectratio>square</pixelaspectratio>
+						<anamorphic>FALSE</anamorphic>
+						<file id="file-1" />
+						<filter>
+							<effect>
+								<name>Time Remap</name>
+								<effectid>timeremap</effectid>
+								<effectcategory>motion</effectcategory>
+								<effecttype>motion</effecttype>
+								<mediatype>video</mediatype>
+								<parameter authoringApp="PremierePro">
+									<parameterid>variablespeed</parameterid>
+									<name>variablespeed</name>
+									<valuemin>0</valuemin>
+									<valuemax>1</valuemax>
+									<value>0</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>speed</parameterid>
+									<name>speed</name>
+									<valuemin>-100000</valuemin>
+									<valuemax>100000</valuemax>
+									<value>137</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>reverse</parameterid>
+									<name>reverse</name>
+									<value>TRUE</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>frameblending</parameterid>
+									<name>frameblending</name>
+									<value>FALSE</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>graphdict</parameterid>
+									<name>graphdict</name>
+									<valuemin>0</valuemin>
+									<valuemax>2500</valuemax>
+									<value>0</value>
+									<keyframe>
+										<when>0</when>
+										<value>2500</value>
+									</keyframe>
+									<keyframe>
+										<when>1740</when>
+										<value>116</value>
+									</keyframe>
+									<keyframe>
+										<when>1788</when>
+										<value>50</value>
+									</keyframe>
+									<keyframe>
+										<when>1825</when>
+										<value>1</value>
+									</keyframe>
+								</parameter>
+							</effect>
+						</filter>
+						<marker>
+							<comment />
+							<name>rev1.37 at 311</name>
+							<in>83</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>rev1.37 at 333</name>
+							<in>61</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>rev1.37 at 341</name>
+							<in>53</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>rev1.37 at 356</name>
+							<in>38</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>rev1.37 at 357</name>
+							<in>37</in>
+							<out>-1</out>
+						</marker>
+					</clipitem>
+					<clipitem id="clipitem-6">
+						<masterclipid>masterclip-1</masterclipid>
+						<name>I.mov</name>
+						<enabled>TRUE</enabled>
+						<duration>5000</duration>
+						<rate>
+							<timebase>25</timebase>
+							<ntsc>FALSE</ntsc>
+						</rate>
+						<start>370</start>
+						<end>418</end>
+						<in>4852</in>
+						<out>4900</out>
+						<pproTicksIn>24649712640000</pproTicksIn>
+						<pproTicksOut>24893568000000</pproTicksOut>
+						<alphatype>none</alphatype>
+						<pixelaspectratio>square</pixelaspectratio>
+						<anamorphic>FALSE</anamorphic>
+						<file id="file-1" />
+						<filter>
+							<effect>
+								<name>Time Remap</name>
+								<effectid>timeremap</effectid>
+								<effectcategory>motion</effectcategory>
+								<effecttype>motion</effecttype>
+								<mediatype>video</mediatype>
+								<parameter authoringApp="PremierePro">
+									<parameterid>variablespeed</parameterid>
+									<name>variablespeed</name>
+									<valuemin>0</valuemin>
+									<valuemax>1</valuemax>
+									<value>0</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>speed</parameterid>
+									<name>speed</name>
+									<valuemin>-100000</valuemin>
+									<valuemax>100000</valuemax>
+									<value>50</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>reverse</parameterid>
+									<name>reverse</name>
+									<value>TRUE</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>frameblending</parameterid>
+									<name>frameblending</name>
+									<value>FALSE</value>
+								</parameter>
+								<parameter authoringApp="PremierePro">
+									<parameterid>graphdict</parameterid>
+									<name>graphdict</name>
+									<valuemin>0</valuemin>
+									<valuemax>2500</valuemax>
+									<value>0</value>
+									<keyframe>
+										<when>0</when>
+										<value>2500</value>
+									</keyframe>
+									<keyframe>
+										<when>4852</when>
+										<value>74</value>
+									</keyframe>
+									<keyframe>
+										<when>4900</when>
+										<value>50</value>
+									</keyframe>
+									<keyframe>
+										<when>5000</when>
+										<value>1</value>
+									</keyframe>
+								</parameter>
+							</effect>
+						</filter>
+						<marker>
+							<comment />
+							<name>rev0.5 at 371</name>
+							<in>146</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>rev0.5 at 393</name>
+							<in>124</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>rev0.5 at 401</name>
+							<in>116</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>rev0.5 at 416</name>
+							<in>102</in>
+							<out>-1</out>
+						</marker>
+						<marker>
+							<comment />
+							<name>rev0.5 at 417</name>
+							<in>100</in>
+							<out>-1</out>
+						</marker>
+					</clipitem>
+					<enabled>TRUE</enabled>
+					<locked>FALSE</locked>
+				</track>
+			</video>
+			<audio>
+				<numOutputChannels>2</numOutputChannels>
+				<format>
+					<samplecharacteristics>
+						<depth>16</depth>
+						<samplerate>48000</samplerate>
+					</samplecharacteristics>
+				</format>
+			</audio>
+		</media>
+		<timecode>
+			<rate>
+				<timebase>25</timebase>
+				<ntsc>FALSE</ntsc>
+			</rate>
+			<string>00:00:00:00</string>
+			<frame>0</frame>
+			<displayformat>NDF</displayformat>
+		</timecode>
+	</sequence>
+</xmeml>

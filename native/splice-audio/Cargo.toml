@@ -1,0 +1,51 @@
+[package]
+name = "splice-audio"
+description = "Splice's sound: the mix graph from a splice-model sequence, effects, loudness, time-stretch, offline render and realtime device output."
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version = "1.94"
+repository.workspace = true
+publish.workspace = true
+# FFMPEG_DIR before the sound device's library folder.
+build = "../link_ffmpeg.rs"
+
+[dependencies]
+splice-model = { path = "../splice-model" }
+# Decoding sources (FFmpeg). Off, the mixer takes sources from any `SourceProvider`.
+splice-media = { workspace = true, optional = true }
+# How the nets that take sound apart divide a file, and what tells files apart (not the nets).
+splice-models = { path = "../splice-models", default-features = false, optional = true }
+sha2 = { version = "0.11", optional = true }
+# Reads a source's speaker layout (splice-media reports only a channel count).
+ffmpeg-next = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+# The command's logger (device and source warnings go through `log`).
+env_logger.workspace = true
+# BS.1770 / EBU R128 loudness (MIT).
+ebur128 = "0.1"
+# Lock-free single-producer single-consumer ring for the device thread (MIT OR Apache-2.0).
+rtrb = "0.3"
+# Device output: WASAPI/ASIO on Windows, ALSA/PipeWire/JACK on Linux (Apache-2.0).
+cpal = { version = "0.18", optional = true }
+
+[features]
+default = ["media", "device"]
+media = ["dep:splice-media", "dep:ffmpeg-next", "dep:splice-models", "dep:sha2"]
+device = ["dep:cpal"]
+# Test-only hooks (`Engine::hold_pickups`). Off by default, so they never ship; this crate's own
+# tests turn them on through the dev-dependency below.
+test-hooks = []
+
+[dev-dependencies]
+splice-testmedia.workspace = true
+splice-audio = { path = ".", features = ["test-hooks"] }
+
+[[bin]]
+name = "splice-audio"
+required-features = ["media", "device"]
+
+[lints]
+workspace = true

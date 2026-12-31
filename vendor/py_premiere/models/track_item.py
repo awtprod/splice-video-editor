@@ -139,7 +139,7 @@ def _carry_sequence_length(item: TrackItem) -> None:
     # Moving or trimming a clip past where the sequence used to end makes
     # the sequence longer, and the length it reports as a source has to
     # follow.
-    item.track.sequence._grow_source_duration()
+    item.track.sequence._grow_source_duration(item)
 
 
 class TrackItem:

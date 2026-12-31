@@ -814,7 +814,7 @@ class Track:
         self._clips.remove(clip)
         target_track._clips.append(clip)
         clip.track = target_track
-        target_track.sequence._grow_source_duration()
+        target_track.sequence._grow_source_duration(clip)
 
     def _clips_within(self, start: int, end: int) -> list[TrackItem]:
         # The clips an overwrite over this span would erase. A clip the
@@ -944,7 +944,7 @@ class Track:
         self._add_track_item_ref(item_object_id)
         placed = TrackItem(item, subclip, clip, self)
         self._clips.append(placed)
-        self.sequence._grow_source_duration()
+        self.sequence._grow_source_duration(placed)
         return placed
 
     def add_graphic(
@@ -1044,7 +1044,7 @@ class Track:
             _build_component_model(document, component_id, param_ids, placed)
         ]
         self._clips.append(placed)
-        self.sequence._grow_source_duration()
+        self.sequence._grow_source_duration(placed)
         return placed
 
     def add_mgt(self, path: str | Path, start: Time | None = None) -> TrackItem:

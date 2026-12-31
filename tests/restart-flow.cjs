@@ -18,6 +18,11 @@ async function stop(child){if(child.exitCode!==null||child.signalCode)return;con
  assert.ok(executable,'Install Chromium or set SPLICE_CHROME');
  const profile=fs.mkdtempSync(path.join(os.tmpdir(),'splice-persistent-profile-'));
  const file=path.join(profile,'DevToolsActivePort');
+ // Chrome is killed, so it never removes its own temporary files: keep them in the profile,
+ // which is removed at the end (as tests/browser-harness.cjs does). The singleton socket path
+ // has to stay short (about 100 bytes).
+ const chromeTemp=path.join(profile,'tmp');fs.mkdirSync(chromeTemp);
+ const chromeEnv=chromeTemp.length<=64?{...process.env,TMPDIR:chromeTemp}:process.env;
  let p,url,server,chrome;
  async function startServer(port) {
    server=run('python3',['-u','server.py','--port',String(port)],{stdio:['ignore','pipe','ignore']});
@@ -25,13 +30,15 @@ async function stop(child){if(child.exitCode!==null||child.signalCode)return;con
  }
  async function app(u) {
    fs.rmSync(file,{force:true});
-   chrome=run(executable,[...(process.env.SPLICE_VISIBLE_BROWSER?[]:['--headless=new']),'--no-sandbox','--no-first-run','--disable-sync','--remote-debugging-port=0','--user-data-dir='+profile,'--app='+u],{stdio:'ignore'});
+   chrome=run(executable,[...(process.env.SPLICE_VISIBLE_BROWSER?[]:['--headless=new']),'--no-sandbox','--no-first-run','--disable-sync','--remote-debugging-port=0','--user-data-dir='+profile,'--app='+u],{stdio:'ignore',env:chromeEnv});
    for(let i=0;i<75&&!fs.existsSync(file);i++)await delay(100);
    const [port]=fs.readFileSync(file,'utf8').split('\n');
    const browser=await chromium.connectOverCDP('http://127.0.0.1:'+port,{timeout:8000});
    const context=browser.contexts()[0];
    const page=context.pages()[0]||await context.newPage();
-   if(page.url()!==u+'/')await page.goto(u);
+   // The launch link's page stores the page secret and continues to / by itself.
+   await page.waitForURL(new URL(u).origin+'/',{timeout:8000}).catch(()=>{});
+   if(page.url()!==new URL(u).origin+'/')await page.goto(u);
    await page.waitForFunction(()=>window.SpliceSession);
    await page.evaluate(()=>SpliceSession.ready);
    return page;
@@ -49,8 +56,10 @@ async function stop(child){if(child.exitCode!==null||child.signalCode)return;con
   await bounded(pending,'Save request was not sent');
   await stop(chrome);
   await stop(server);
-  assert.equal(await startServer(new URL(url).port),url);
-  p=await app(url);
+  // A new launch on the same port (and so the same browser storage origin).
+  const relaunch=await startServer(new URL(url).port);
+  assert.equal(new URL(relaunch).origin,new URL(url).origin);
+  p=await app(url=relaunch);
   const recovered=await p.evaluate(()=>Editor.get().project.name);
   assert.equal(recovered,name);
   if (process.env.SPLICE_PROOF_DIR) {

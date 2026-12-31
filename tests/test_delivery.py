@@ -8,7 +8,7 @@ import tempfile
 import unittest
 import wave
 
-from render_movie import render_to_file
+from renderer_under_test import render_to_file
 
 
 class MovieDelivery(unittest.TestCase):

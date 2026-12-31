@@ -1,0 +1,121 @@
+[package]
+name = "splice-app"
+description = "The Splice editor: docked bins, source and program monitors, timeline and inspector (egui on wgpu)."
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version = "1.94"
+repository.workspace = true
+publish.workspace = true
+# The stack of the main thread on Windows.
+build = "../windows_stack.rs"
+
+[[bin]]
+name = "splice-app"
+path = "src/main.rs"
+
+[dependencies]
+splice-model = { path = "../splice-model" }
+splice-media.workspace = true
+splice-render.workspace = true
+splice-player = { path = "../splice-player" }
+# The render graph (program monitor and export), the mixer and realtime sound, interchange.
+splice-engine = { path = "../splice-engine" }
+splice-audio = { path = "../splice-audio" }
+splice-aaf = { path = "../splice-aaf" }
+splice-nleprojects = { path = "../splice-nleprojects" }
+splice-interchange = { path = "../splice-interchange" }
+splice-raw.workspace = true
+# Speech to text on the user's own computer (src/speech).
+splice-speech.workspace = true
+# The nets that isolate, separate, measure and follow, and their files (src/models_ui.rs).
+splice-models = { path = "../splice-models" }
+# File identity (symbolic and hard links, letter case) for the write rule.
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+env_logger.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+png.workspace = true
+# The interface toolkit chosen by the spike (docs/native/ui-toolkit-spike.md), pinned exactly:
+# egui releases break their API every few months.
+eframe = { version = "=0.37.0", default-features = false, features = ["wgpu", "wayland", "x11", "accesskit", "default_fonts"] }
+egui = "=0.37.0"
+egui-wgpu = "=0.37.0"
+egui_dock = { version = "=0.22.0", features = ["serde"] }
+# egui_dock's state holds NaN rectangles, which JSON cannot read back; RON keeps them.
+ron = "0.12"
+
+# The system clipboard, read on threads of Splice's own (src/system_clipboard.rs) and not with
+# eframe's `clipboard` feature, which freezes the interface while another program hangs. Text
+# only.
+arboard = { version = "3.7", default-features = false }
+raw-window-handle = "0.6"
+
+# The assistant's requests to the model the user chose (src/agent/http.rs), checked against the
+# system's own certificates; and its key, kept in the system's keychain (src/agent/keys.rs).
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+keyring = "4.2"
+ring = "0.17"
+
+# eframe runs on the editor's own event loop, so surface reconfigures can be guarded
+# (src/surface_guard.rs); the same winit eframe uses.
+winit = { version = "0.30", default-features = false }
+
+# The editor is a GUI-subsystem program on Windows; started from a console it attaches to it.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    # The session's end (src/session_end.rs); the crash message box, opening folders and links,
+    # the Windows version and the drive list (src/crashlog.rs, src/places.rs).
+    "Win32_System_Shutdown",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
+    # Where files are dropped (src/drops.rs).
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+[target.'cfg(unix)'.dependencies]
+# _exit(2), should speech still be listened to when the program ends (MIT OR Apache-2.0).
+libc = "0.2"
+
+# The clipboard on Wayland, on the connection of the editor's own window (winit's crate for it).
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = { version = "0.31", features = ["system"] }
+# Where files are dropped on X11 (src/drops.rs): the crate winit and arboard use (MIT OR Apache-2.0).
+x11rb = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+# (examples/clipboard_peer.rs copies a picture.)
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+egui_kittest = { version = "=0.37.0", features = ["wgpu"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+splice-testmedia.workspace = true
+# A test program that is the bridge itself, and the library it loads in Blackmagic's place
+# (tests/raw_bridge.rs).
+splice-braw = { path = "../splice-braw" }
+splice-braw-standin = { path = "../splice-braw-standin" }
+
+[[test]]
+name = "raw_bridge"
+harness = false
+
+[target.'cfg(unix)'.dev-dependencies]
+# umask(2) in the kept-copies permission test, and the mock RAW decoder (MIT OR Apache-2.0).
+libc = "0.2"
+# The mock RAW decoder's process checks (tests/camera_raw_vendor.rs).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+
+[[test]]
+name = "camera_raw_vendor"
+harness = false
+
+[lints]
+workspace = true
