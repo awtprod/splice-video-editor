@@ -20,6 +20,9 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
 - **Resolve projects open without their Color page grades, Fairlight mixer and Fusion titles**, and when a clip is cut in
   Splice, only its first piece has the grade and the Fusion composition in a project saved to a Resolve library. Projects
   opened from Resolve in an older version stay that way: open the Resolve project again in 0.2.0-alpha.5.
+- **On Linux, a library with a known fault is inside** (`zbus`,
+  [RUSTSEC-2026-0752](https://rustsec.org/advisories/RUSTSEC-2026-0752)): Splice could stop answering a screen reader or
+  another program on the same computer. This has not been seen. Meanwhile, start Splice again if it happens.
 
 ### In 0.2.0-alpha.2 and older (fixed in 0.2.0-alpha.3)
 
