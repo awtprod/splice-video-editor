@@ -28,6 +28,7 @@ splice-interchange = { path = "../splice-interchange" }
 splice-raw.workspace = true
 # Speech to text on the user's own computer (src/speech).
 splice-speech.workspace = true
+splice-together.workspace = true
 # The nets that isolate, separate, measure and follow, and their files (src/models_ui.rs).
 splice-models = { path = "../splice-models" }
 # File identity (symbolic and hard links, letter case) for the write rule.

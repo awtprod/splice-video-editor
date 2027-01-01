@@ -383,6 +383,8 @@ pub struct SpliceApp {
     pub sound_jobs: crate::sound_jobs::State,
     pub speech: Box<crate::speech::State>,
     pub models: crate::models_ui::State,
+    /// Others who work in the same project.
+    pub together: Box<crate::together::State>,
     pub separate: Box<crate::separate::State>,
     /// A multicam sound sync being listened to.
     pub multicam_listening: Option<crate::multicam::Listening>,
@@ -636,6 +638,7 @@ impl SpliceApp {
             sound_jobs: Default::default(),
             speech: Box::new(speech),
             models,
+            together: Default::default(),
             separate: Box::new(separate),
             multicam_listening: None,
             voice: Default::default(),
@@ -900,6 +903,7 @@ impl SpliceApp {
     /// Makes `d` the open document (the caller has dealt with unsaved changes).
     pub fn replace_document(&mut self, d: Document) {
         remember_document_paths(&d);
+        self.together_ends();
         self.upright_anew();
         self.stop_program();
         // Only this run's own autosaves of the old document go (another run's recovered file
@@ -1138,12 +1142,17 @@ impl SpliceApp {
         let target = match self.guard().check(&target, self.doc.path.as_deref())? {
             crate::guard::Dest::New(p) | crate::guard::Dest::Replaces(p) => p,
         };
+        if let Some(then) = &then {
+            // (What others do while it is written would be lost with what is left. Until now it is in it.)
+            self.together_waits(then);
+        }
         // Made before anything else: work that cannot be written back is refused, never
         // replaced by an older state.
         if let Err(e) = self.doc.root_project() {
             return Err(format!("{e} {}", self.recovery_note()));
         }
         if then.is_some() {
+            self.together_settled();
             self.doc.editor.edit_block = Some("Saving before continuing…".into());
             self.start_autosave();
             self.dialog = Some(Dialog::Saving(target.clone()));
@@ -1243,6 +1252,7 @@ impl SpliceApp {
                         self.prefs.add_recent(&path);
                         self.save_prefs();
                         self.notify(format!("Saved {}", path.display()));
+                        self.together_saved(Ok(()));
                         if let Some(then) = then {
                             self.end_blocking_save();
                             self.continue_with(then);
@@ -1251,6 +1261,7 @@ impl SpliceApp {
                     Err(e) => {
                         self.show_error("Could not save the project", e.clone());
                         self.unsaved = Some(e.clone());
+                        self.together_saved(Err(e.clone()));
                         self.doc.save_failed();
                         if let Some(then) = then {
                             self.save_kept_it(&then, &e);
@@ -1284,6 +1295,7 @@ impl SpliceApp {
                     let why = changed.why();
                     self.notify_failure(format!("Could not save the project: {why}"));
                     self.unsaved = Some(why.clone());
+                    self.together_saved(Err(why.clone()));
                     if let Some(then) = changed.then.take() {
                         // (What was called off while the save was on its way does not follow a later one.)
                         let off = self.agent.called_off.take().is_some_and(|c| c == then);
@@ -1665,6 +1677,13 @@ impl SpliceApp {
         }
     }
 
+    /// What comes before each frame, also before one that is not drawn.
+    pub fn logic(&mut self, ctx: &egui::Context) {
+        // (Of a hidden window the pointer is as it was when it was last shown.)
+        let hands_off = ctx.input(|i| i.viewport().visible() != Some(false) && hands_on(i));
+        self.unseen_frame(ctx, hands_off);
+    }
+
     /// One frame of the interface.
     pub fn frame(&mut self, ui: &mut Ui) {
         let started = Instant::now();
@@ -1682,7 +1701,8 @@ impl SpliceApp {
         self.take_writes();
         self.take_export();
         self.take_interchange();
-        let hands_off = ctx.input(|i| i.pointer.any_down());
+        let hands_off = ctx.input(hands_on);
+        self.together_frame(Some(&ctx), hands_off);
         self.take_assistant(Some(&ctx), hands_off);
         self.take_outside(hands_off);
         phases.mark("background results");
@@ -1731,6 +1751,7 @@ impl SpliceApp {
         self.sound_jobs_frame(&ctx);
         self.speech_frame(&ctx);
         self.models_frame(&ctx);
+        self.together_window(&ctx);
         self.separate_frame(&ctx);
         self.multicam_frame(&ctx);
         self.voice_frame(&ctx);
@@ -1852,7 +1873,7 @@ impl SpliceApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.typing.after.push(Command::Quit);
                 ctx.request_repaint();
-            } else if self.doc.dirty() || self.voice.recording() {
+            } else if self.doc.dirty() || self.voice.recording() || self.shares() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.request_quit();
             } else if self.queue_holds_quit() {
@@ -1877,6 +1898,7 @@ impl SpliceApp {
         if let Some(s) = self.system.take() {
             s.close();
         }
+        self.together_exit();
         self.shut_outside();
         self.end_speech();
         // An export still running is stopped: its temporary file is removed and the destination
@@ -2188,6 +2210,10 @@ impl SpliceApp {
                     self.pending.push(Command::Models(crate::models_ui::Do::Show));
                     ui.close();
                 }
+                if ui.button("Work together…").clicked() {
+                    self.pending.push(Command::Together(crate::together::Do::Show));
+                    ui.close();
+                }
                 self.menu_item(ui, "Zoom in", Action::ZoomIn);
                 self.menu_item(ui, "Zoom out", Action::ZoomOut);
                 self.menu_item(ui, "Zoom to fit", Action::ZoomFit);
@@ -2214,6 +2240,7 @@ impl SpliceApp {
                     ui.close();
                 }
             });
+            self.together_chips(ui);
         });
     }
 
@@ -2283,6 +2310,12 @@ impl SpliceApp {
         };
         self.leave_for(then);
     }
+}
+
+/// Whether the user is in the middle of something with the pointer: nobody else changes anything then.
+/// (A button that was let go now is so too: what it drops is still to be done.)
+fn hands_on(i: &egui::InputState) -> bool {
+    i.pointer.any_down() || i.pointer.any_released()
 }
 
 /// A media item for a probed file.

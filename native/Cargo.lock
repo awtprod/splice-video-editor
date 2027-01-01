@@ -4282,6 +4282,7 @@ dependencies = [
  "splice-render",
  "splice-speech",
  "splice-testmedia",
+ "splice-together",
  "ureq",
  "wayland-client",
  "windows-sys 0.61.2",
@@ -4426,6 +4427,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -4517,6 +4519,19 @@ name = "splice-testmedia"
 version = "0.2.0-alpha.5"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "splice-together"
+version = "0.2.0-alpha.5"
+dependencies = [
+ "log",
+ "proptest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "splice-model",
 ]
 
 [[package]]

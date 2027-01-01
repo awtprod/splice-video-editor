@@ -6,12 +6,14 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
 use super::Job;
 use crate::agent::eyes::Seen;
 use crate::agent::tools::{self, Kind, Tool};
+use crate::together::tools::NOT_THERE;
 
 /// The version in which every request stands by itself.
 pub const VERSION: &str = "2026-07-28";
@@ -20,6 +22,7 @@ const EARLIER: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-0
 
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 const SERVER_KEY: &str = "io.modelcontextprotocol/serverInfo";
+const CLIENT_KEY: &str = "io.modelcontextprotocol/clientInfo";
 
 const INVALID_REQUEST: i64 = -32600;
 const NO_METHOD: i64 = -32601;
@@ -58,17 +61,41 @@ const ALONE: &str = "\
 - There is no window. The project is empty until open_project opens one; nothing is on disk before \
 save_project, and an export runs only while you are connected: call wait_for_exports until it is done.";
 
+const JOINED: &str = "\
+- There is no window: this is your own copy of a project that other people and AI agents work in at the same \
+time. Every change of yours is in theirs as soon as the call is answered, and theirs are in yours. Call \
+work_together first: it says who is here and which work is taken on.
+- Before a longer piece of work take it on with claim_work, and release it as soon as you are done. Leave \
+alone what others have taken on, and what a person has selected or is working at, unless you were asked to \
+change it.
+- An answer ends with what others changed since your last call: times you read before may no longer hold \
+then. A call about something that has changed meanwhile is refused, with nothing done, until you have read it again.
+- undo takes back only your own changes. Never undo or redo to get at somebody else's: ask your user.
+- save_project has the project saved by the Splice that shares it. An export runs here and only while you are \
+connected: call wait_for_exports until it is done.";
+
 /// The tools only a Splice without a window has.
-static MORE: LazyLock<[Tool; 2]> = LazyLock::new(super::alone::tools);
+static MORE: LazyLock<Vec<Tool>> = LazyLock::new(|| super::alone::tools().into());
+/// And those it has in a project that others work in.
+static WITH_OTHERS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
+    let mut all = crate::together::tools::tools();
+    all.extend(super::alone::tools().into_iter().filter(|t| !NOT_THERE.contains(&t.name)));
+    all
+});
 
 pub struct Server {
     /// Has a call done.
     pub send: Box<dyn Fn(Job) + Send + Sync>,
     /// Without a window.
     pub alone: bool,
+    /// In a project that others work in too: takes what the client calls itself.
+    pub joined: Option<Named>,
     /// Its calls are no longer to be done.
     pub shut: Arc<AtomicBool>,
 }
+
+/// Hears a client's name.
+pub type Named = Box<dyn Fn(&str) + Send + Sync>;
 
 /// What a message calls for.
 pub enum Reaction {
@@ -166,16 +193,26 @@ const DESTROYS: [&str; 10] = [
 
 impl Server {
     fn tools(&self) -> impl Iterator<Item = &'static Tool> {
-        let more = || self.alone.then(|| &*MORE).into_iter().flatten();
+        let more: &[Tool] = match (&self.joined, self.alone) {
+            (Some(_), _) => &WITH_OTHERS,
+            (None, true) => &MORE,
+            (None, false) => &[],
+        };
         let own = tools::tools()
             .iter()
-            .filter(move |t| !tools::HERE_ONLY.contains(&t.name) && !more().any(|m| m.name == t.name))
-            .filter(|t| !(self.alone && tools::WINDOW_ONLY.contains(&t.name)));
-        own.chain(more())
+            .filter(move |t| !tools::HERE_ONLY.contains(&t.name) && !more.iter().any(|m| m.name == t.name))
+            .filter(|t| !(self.alone && tools::WINDOW_ONLY.contains(&t.name)))
+            .filter(|t| !(self.joined.is_some() && NOT_THERE.contains(&t.name)));
+        own.chain(more)
     }
 
     fn about(&self) -> String {
-        format!("{ABOUT}{}", if self.alone { ALONE } else { IN_WINDOW })
+        let here = match (&self.joined, self.alone) {
+            (Some(_), _) => JOINED,
+            (None, true) => ALONE,
+            (None, false) => IN_WINDOW,
+        };
+        format!("{ABOUT}{here}")
     }
 
     fn told(&self) -> Vec<Value> {
@@ -209,8 +246,8 @@ impl Server {
         self.tools().map(row).collect()
     }
 
-    /// Takes a client's message.
-    pub fn take(&self, m: &Value) -> Reaction {
+    /// Takes a client's message, which came at `came`.
+    pub fn take(&self, m: &Value, came: Instant) -> Reaction {
         let Some(method) = m["method"].as_str().filter(|_| m["jsonrpc"] == "2.0") else {
             // (An answer to a question; none is ever asked.)
             let answers = m.get("result").is_some() || m.get("error").is_some();
@@ -225,6 +262,13 @@ impl Server {
                 return Reaction::Say(e);
             }
         };
+        let client =
+            [&m["params"]["clientInfo"], &m["params"]["_meta"][CLIENT_KEY]].into_iter().find(|c| c.is_object());
+        if let (Some(named), Some(c)) = (&self.joined, client)
+            && let Some(name) = c["title"].as_str().or(c["name"].as_str())
+        {
+            named(name);
+        }
         let modern = match version_of(m) {
             Some(VERSION) => true,
             Some(other) => return Reaction::Say(unknown_version(id, other)),
@@ -255,13 +299,13 @@ impl Server {
             }
             "tools/list" if modern => json!({ "tools": self.told(), "ttlMs": 0, "cacheScope": "private" }),
             "tools/list" => json!({ "tools": self.told() }),
-            "tools/call" => return self.call(id, &m["params"], modern),
+            "tools/call" => return self.call(id, &m["params"], modern, came),
             _ => return Reaction::Say(refuse(id, NO_METHOD, format!("Method not found: {method}"))),
         };
         Reaction::Say(respond(id, result, modern))
     }
 
-    fn call(&self, id: &Value, params: &Value, modern: bool) -> Reaction {
+    fn call(&self, id: &Value, params: &Value, modern: bool, came: Instant) -> Reaction {
         let name = params["name"].as_str().unwrap_or_default();
         let Some(tool) = self.tools().find(|t| t.name == name) else {
             return Reaction::Say(refuse(id, INVALID_PARAMS, format!("Unknown tool: {name}")));
@@ -274,7 +318,8 @@ impl Server {
         };
         let (tx, rx) = channel();
         let gone = Arc::new(AtomicBool::new(false));
-        (self.send)(Job { tool, args, says: String::new(), answer: tx, gone: gone.clone(), shut: self.shut.clone() });
+        let (says, shut) = (String::new(), self.shut.clone());
+        (self.send)(Job { tool, args, says, came, answer: tx, gone: gone.clone(), shut });
         Reaction::Later(Pending { id: id.clone(), modern, answer: rx, gone })
     }
 }

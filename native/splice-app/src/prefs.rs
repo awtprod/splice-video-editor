@@ -73,6 +73,9 @@ pub struct Prefs {
     /// The speech model and the language spoken.
     #[serde(deserialize_with = "crate::speech::read")]
     pub speech: crate::speech::Settings,
+    /// Working on one project with others.
+    #[serde(deserialize_with = "crate::together::read")]
+    pub together: crate::together::Settings,
 }
 
 impl Default for Prefs {
@@ -107,6 +110,7 @@ impl Default for Prefs {
             classic: false,
             assistant: Default::default(),
             speech: Default::default(),
+            together: Default::default(),
         }
     }
 }

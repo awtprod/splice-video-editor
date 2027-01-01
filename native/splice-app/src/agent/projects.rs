@@ -394,6 +394,8 @@ impl SpliceApp {
     /// program's own question. (Another program that was refused, or said that the work may go,
     /// is not asked here.)
     fn leave_as_asked(&mut self, then: Then, asked: &mut Asked) -> Result<(), String> {
+        // (What has not reached somebody else's project is unsaved work from here on.)
+        self.work_stays_behind(&then);
         if self.doc.dirty() && !self.agent.outside.acts() {
             asked.told = "The user was asked about unsaved work.".into();
             asked.question = Some(then.clone());
@@ -403,6 +405,14 @@ impl SpliceApp {
         }
         // (Changed by the user while the other file was read.)
         if self.doc.dirty() && !asked.discard {
+            return Err(UNSAVED.into());
+        }
+        if asked.discard {
+            // (That was said of all of it, also of what others have done until now.)
+            self.together_waits(&then);
+            self.together_settled();
+        }
+        if !self.together_lets_go(&then) && !asked.discard {
             return Err(UNSAVED.into());
         }
         let was = self.generation;

@@ -3,9 +3,10 @@
 //! the open window.
 
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,12 +17,41 @@ use super::{Access, Job, serve};
 
 /// How long calls under way are waited for after the client has said its last word.
 const LAST: Duration = Duration::from_secs(5);
+/// The most lines read ahead of the one that is being answered.
+const WAITING: usize = 100;
 
 /// The calls under way, by their ids.
 type Under = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
 
+/// What comes in, and when the last of it did. Calls that are sent at once are taken one after another:
+/// none of them was thought of with the answer to another.
+struct Heard<R>(R, Instant);
+
+impl<R: Read> Read for Heard<R> {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(to);
+        self.1 = Instant::now();
+        n
+    }
+}
+
+/// The lines that come in, each with when it did: also while one before it is still being answered.
+fn lines(input: impl Read + Send + 'static) -> Receiver<(Vec<u8>, Instant)> {
+    let (tx, rx) = sync_channel(WAITING);
+    std::thread::spawn(move || {
+        let mut input = BufReader::new(Heard(input, Instant::now()));
+        let mut line = Vec::new();
+        while matches!(input.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            if tx.send((std::mem::take(&mut line), input.get_ref().1)).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
 /// Answers what comes in until there is no more.
-pub fn talk(server: &Server, mut input: impl BufRead, output: impl Write + Send + 'static) {
+pub fn talk(server: &Server, input: impl Read + Send + 'static, output: impl Write + Send + 'static) {
     let output = Arc::new(Mutex::new(output));
     let say = move |v: &Value| {
         let mut o = output.lock().unwrap_or_else(|e| e.into_inner());
@@ -29,12 +59,7 @@ pub fn talk(server: &Server, mut input: impl BufRead, output: impl Write + Send 
         let _ = writeln!(o, "{v}").and_then(|()| o.flush());
     };
     let under = Under::default();
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        if !matches!(input.read_until(b'\n', &mut line), Ok(n) if n > 0) {
-            break;
-        }
+    for (line, came) in lines(input) {
         if line.trim_ascii().is_empty() {
             continue;
         }
@@ -56,7 +81,7 @@ pub fn talk(server: &Server, mut input: impl BufRead, output: impl Write + Send 
                 }
                 continue;
             }
-            match server.take(m) {
+            match server.take(m, came) {
                 Reaction::Nothing => {}
                 Reaction::Say(v) => said.push(v),
                 Reaction::Later(p) if batch => said.push(p.response(p.answer.recv().ok())),
@@ -91,7 +116,7 @@ pub fn talk(server: &Server, mut input: impl BufRead, output: impl Write + Send 
 
 /// A server whose calls are done by the window that is open, found by its settings folder.
 pub fn window(folder: PathBuf) -> Server {
-    Server { send: Box::new(move |job| hand_on(job, folder.clone())), alone: false, shut: Arc::default() }
+    Server { send: Box::new(move |job| hand_on(job, folder.clone())), alone: false, joined: None, shut: Arc::default() }
 }
 
 fn hand_on(job: Job, folder: PathBuf) {

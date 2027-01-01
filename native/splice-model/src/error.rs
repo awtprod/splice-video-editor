@@ -155,6 +155,8 @@ codes! {
     UnsupportedTrack = "clip.track-range",
     /// A clip's volume is not a number.
     InvalidVolume = "clip.volume",
+    /// A step cannot be undone or redone: somebody else has changed the same thing since.
+    Overtaken = "edit.overtaken",
 }
 
 /// Where a refusal is: the clip or media item, and the field, when one is known.

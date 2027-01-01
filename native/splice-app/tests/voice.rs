@@ -18,6 +18,7 @@ use splice_app::app::SpliceApp;
 use splice_app::commands::{Command, SoundTarget};
 use splice_app::keymap::Action;
 use splice_app::sound::MixAudio;
+use splice_app::together::Do as Together;
 use splice_app::voice::Do;
 use splice_audio::Error;
 use splice_audio::realtime::{Callback, Device};
@@ -299,14 +300,20 @@ fn it_goes_on_past_the_end_and_ends_when_playback_is_stopped_or_the_device_goes(
     assert!(clip.end() > secs(3.9), "goes on past the 3 s there are");
     let lag = later(&clip, &wav(&dir.join("Voice-over 1.wav")), &noise, 1.5);
     assert!(lag.abs() <= 96, "{lag} samples");
-    // Playback stopped, as with the space bar.
+    // Playback stopped, as with the space bar. (A project that others work in goes on being shared
+    // until then: what they did last could not come in.)
+    h.state_mut().run(Command::Together(Together::Share)).unwrap();
     h.state_mut().run(Command::Seek(secs(0.0))).unwrap();
     h.state_mut().run(Command::Voice(Do::Record { count_in: 0.0, track: Some(2) })).unwrap();
     step_until(&mut h, "the start", |a| a.voice.rolling());
     run_for(&mut h, 1.0);
+    let e = h.state_mut().run(Command::Together(Together::Leave)).unwrap_err();
+    assert_eq!(e, "A voice-over is being recorded. Stop it first.");
+    assert!(h.state().together.at.is_some());
     h.state_mut().stop_program();
     step_until(&mut h, "the clip", |a| !a.voice.recording());
     assert_eq!(status(&h), "Voice-over 2.wav is on A2.");
+    h.state_mut().run(Command::Together(Together::Leave)).unwrap();
     assert_eq!(clip_on(&h, -2).start, Time::ZERO);
     // The plug pulled: what was said until then is there, and it is said.
     h.state_mut().run(Command::Seek(secs(0.0))).unwrap();

@@ -180,6 +180,8 @@ pub(crate) enum Later {
     Once(Receiver<Result<(), String>>, tools::Then),
     /// A project being opened, or handed over to another program.
     Converting(Box<projects::Asked>),
+    /// What was done, on its way into the project that others work in too ([`crate::together`]).
+    Shared(Result<Seen, String>),
 }
 
 /// The calls of one answer, run in their order.
@@ -333,6 +335,12 @@ impl Agent {
     pub(crate) fn steps_here(&self) -> (usize, bool) {
         let (here, around) = self.parts.split_last().unwrap_or((&0, &[]));
         (*here, around.iter().any(|n| *n > 0))
+    }
+
+    /// Others have changed the shared project, which has `nests` open now: no doing of its own.
+    pub(crate) fn others_did(&mut self, nests: usize) {
+        self.theirs = true;
+        self.parts.truncate(nests + 1);
     }
 
     /// Whether this is being measured for it: what is found is its to put in.
@@ -1204,7 +1212,10 @@ impl SpliceApp {
                 let came = self.come(later);
                 self.own_exports(&queue);
                 match came {
-                    Ok(seen) => self.done(entry, seen),
+                    Ok(seen) => {
+                        self.together_send("");
+                        self.arrives(entry, seen);
+                    }
                     Err(later) => {
                         if let Phase::Round(r) = &mut self.agent.phase {
                             r.later = Some(later);
@@ -1286,7 +1297,9 @@ impl SpliceApp {
                 // (Until then the last request's changes can still be undone from the chat.)
                 self.doc.end_joined();
             }
+            self.begins_together();
             let did = self.as_assistant(|app| tools::run(app, tool, &args));
+            self.together_send("");
             self.own_exports(&queue);
             if tool.name == "undo" {
                 let (e, before) = (&self.doc.editor, self.agent.undid.take().filter(|u| Arc::ptr_eq(&u.0, &state)));
@@ -1294,7 +1307,7 @@ impl SpliceApp {
                 self.agent.undid = Some((e.state().clone(), steps.saturating_sub(undone)));
             }
             match did {
-                Ok(Did::Said(text)) => self.done(entry, Ok(Seen { text, picture: None })),
+                Ok(Did::Said(text)) => self.arrives(entry, Ok(Seen { text, picture: None })),
                 Ok(Did::Soon(rx)) => self.wait_for(Later::Seen(rx)),
                 Ok(Did::Importing) => self.wait_for(Later::Importing),
                 Ok(Did::Measuring(what)) => self.wait_for(Later::Measuring(what)),
@@ -1338,6 +1351,16 @@ impl SpliceApp {
         for p in r.calls.iter_mut().skip(r.answers.len()) {
             p.call = Err(why.into());
         }
+    }
+
+    /// What a call came to: said at once, or, where others work in the project too, once it is known
+    /// that it stays there. (While the line is lost that is not waited for.)
+    fn arrives(&mut self, entry: usize, got: Result<Seen, String>) {
+        if self.waits_for_word() && self.together.at.as_ref().is_some_and(|at| !at.is_lost()) {
+            return self.wait_for(Later::Shared(got));
+        }
+        let got = self.kept_together(got);
+        self.done(entry, got);
     }
 
     fn wait_for(&mut self, later: Later) {
@@ -1411,6 +1434,8 @@ impl SpliceApp {
                 Ok(Ok(())) => Ok(then(self).map(|text| Seen { text, picture: None })),
             },
             Later::Converting(asked) => self.converted(asked).map_err(Later::Converting),
+            Later::Shared(got) if self.waits_for_word() => Err(Later::Shared(got)),
+            Later::Shared(got) => Ok(got),
             Later::Exporting(until) => {
                 if self.queue.unfinished() > 0 && std::time::Instant::now() < until {
                     return Err(Later::Exporting(until));

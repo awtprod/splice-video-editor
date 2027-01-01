@@ -6,7 +6,6 @@ mod common;
 use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -15,6 +14,8 @@ use splice_app::app::{SpliceApp, Startup};
 use splice_app::commands::Command;
 use splice_app::keymap::Action;
 use splice_app::mcp::{Access, alone, protocol, stdio};
+
+use common::pipe::{Client, told};
 
 const SOON: Duration = Duration::from_secs(60);
 
@@ -102,12 +103,6 @@ fn modern(method: &str, mut params: Value, version: &str) -> Value {
 fn call(a: &Access, name: &str, args: Value) -> Result<Value, String> {
     let v = earlier(a, "tools/call", json!({ "name": name, "arguments": args }));
     told(&v["result"])
-}
-
-/// What a tool said: read, if it is JSON.
-fn told(result: &Value) -> Result<Value, String> {
-    let text = result["content"][0]["text"].as_str().unwrap_or_else(|| panic!("no text in {result}")).to_string();
-    if result["isError"] == true { Err(text) } else { Ok(serde_json::from_str(&text).unwrap_or(json!(text))) }
 }
 
 #[test]
@@ -409,73 +404,6 @@ fn a_call_is_an_undo_step_of_its_own_and_pictures_need_leave() {
 
     app.run(Command::Action(Action::Undo)).expect("undo");
     assert_eq!(app.doc.project().to_project(), empty.to_project());
-}
-
-/// Its far end is a channel: what a program reads and writes.
-struct Pipe(Receiver<Vec<u8>>, Vec<u8>);
-
-impl Read for Pipe {
-    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
-        if self.1.is_empty() {
-            self.1 = self.0.recv().unwrap_or_default();
-        }
-        let n = self.1.len().min(to.len());
-        to[..n].copy_from_slice(&self.1[..n]);
-        self.1.drain(..n);
-        Ok(n)
-    }
-}
-
-struct Into(Sender<Vec<u8>>);
-
-impl Write for Into {
-    fn write(&mut self, from: &[u8]) -> std::io::Result<usize> {
-        let _ = self.0.send(from.to_vec());
-        Ok(from.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// A client at the other end of standard input and output.
-struct Client {
-    to: Into,
-    from: BufReader<Pipe>,
-    n: u64,
-}
-
-impl Client {
-    fn new() -> (Client, BufReader<Pipe>, Into) {
-        let ((a, b), (c, d)) = (channel(), channel());
-        (
-            Client { to: Into(a), from: BufReader::new(Pipe(d, Vec::new())), n: 0 },
-            BufReader::new(Pipe(b, Vec::new())),
-            Into(c),
-        )
-    }
-
-    fn say(&mut self, m: &Value) {
-        writeln!(self.to, "{m}").unwrap();
-    }
-
-    fn hear(&mut self) -> Value {
-        let mut line = String::new();
-        std::io::BufRead::read_line(&mut self.from, &mut line).expect("a line");
-        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
-    }
-
-    fn ask(&mut self, method: &str, params: Value) -> Value {
-        self.n += 1;
-        self.say(&json!({ "jsonrpc": "2.0", "id": self.n, "method": method, "params": params }));
-        let v = self.hear();
-        assert_eq!(v["id"], self.n);
-        v
-    }
-
-    fn call(&mut self, name: &str, args: Value) -> Result<Value, String> {
-        told(&self.ask("tools/call", json!({ "name": name, "arguments": args }))["result"])
-    }
 }
 
 #[test]
@@ -1189,6 +1117,27 @@ fn an_undo_reaches_into_a_nest_it_worked_in() {
     assert_eq!(both, 4);
     let e = one(&mut app, &a, "undo", json!({ "what": "undo" })).unwrap_err();
     assert!(e.contains("not yours") && inside(&app) == both, "{e}");
+}
+
+/// What it does in a nest that does not write back stays there. Where others work in the project too,
+/// it is told that they do not have it.
+#[test]
+fn it_is_told_when_the_others_do_not_get_what_it_does() {
+    use common::room::{get_stuck, open_what_can_get_stuck, together};
+    let dir = common::scratch("mcp-stuck");
+    let mut app = common::app(&dir);
+    let a = let_in(&mut app);
+    open_what_can_get_stuck(&mut app, &dir);
+    let says = |app: &mut SpliceApp| {
+        let got = one(app, &a, "list_markers_and_captions", json!({})).expect("it is said");
+        got.to_string().contains("in the open nested sequence reaches the others")
+    };
+    together(&mut app, splice_app::together::Do::Share);
+    assert!(!says(&mut app));
+    get_stuck(&mut app);
+    assert!(says(&mut app));
+    app.run(Command::Action(Action::Undo)).expect("undone");
+    assert!(!says(&mut app));
 }
 
 /// A nest it had done more in than the history holds: what is left of it there does not say any

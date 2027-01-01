@@ -4,6 +4,9 @@
 //! Undo keeps whole states, as the reference does: each is a [`ValidProject`] whose unchanged
 //! clips and media are shared with its neighbours, so fifty steps of a large timeline hold one
 //! copy of each clip. Undo then redo returns the identical state (the same `Arc`).
+//!
+//! What others do to the same project ([`Editor::absorb`]) is no step here: undo takes back only
+//! what was done in this session, and leaves theirs alone.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,8 +14,9 @@ use std::sync::Arc;
 use super::Ids;
 use super::ops::{Ctx, Outcome};
 use super::project_ops::takes_input;
+use crate::change::{Change, Clash};
 use crate::denoise::{Denoise, Noise};
-use crate::error::Result;
+use crate::error::{Code, Result, fail};
 use crate::ids::ClipId;
 use crate::input_color::{InputColor, asks, set_ask, space_name};
 use crate::schema::{Clip, Media, Project};
@@ -22,12 +26,34 @@ use crate::valid::ValidProject;
 /// The reference keeps fifty undo steps.
 pub const HISTORY_LIMIT: usize = 50;
 
+/// Where undo or redo leads.
+#[derive(Debug, Clone)]
+struct Step {
+    to: ValidProject,
+    /// The state it leads there from, once that is not the current one any more: others have
+    /// changed the project since, and only what differs between these two is taken back.
+    from: Option<ValidProject>,
+}
+
+impl Step {
+    fn to(to: ValidProject) -> Step {
+        Step { to, from: None }
+    }
+}
+
+/// `was` is no longer the state that the next step of `steps` leads from.
+fn moved_on(steps: &mut [Step], was: &ValidProject) {
+    if let Some(next) = steps.last_mut() {
+        next.from.get_or_insert_with(|| was.clone());
+    }
+}
+
 /// An editing session.
 #[derive(Debug, Clone)]
 pub struct Editor {
     project: ValidProject,
-    history: Vec<ValidProject>,
-    future: Vec<ValidProject>,
+    history: Vec<Step>,
+    future: Vec<Step>,
     /// The playhead.
     pub time: Time,
     /// The selected clip.
@@ -46,10 +72,13 @@ pub struct Editor {
     typing: Option<String>,
     /// The field last typed in, and what that left.
     typed: Option<(String, ValidProject)>,
+    /// What [`Editor::absorb`] left when a step was still being added to; and from where to where that had led
+    /// without what came then.
+    came_into: Option<[ValidProject; 3]>,
     /// What could be redone when that step began: it can again if the step is taken back.
-    undone: Vec<ValidProject>,
+    undone: Vec<Step>,
     /// The oldest step, gone for that one: it is back if the step is taken back.
-    dropped: Option<ValidProject>,
+    dropped: Option<Step>,
     /// How many of the oldest steps are gone for good.
     forgotten: usize,
     state: Arc<()>,
@@ -195,6 +224,7 @@ impl Editor {
             joined: None,
             typing: None,
             typed: None,
+            came_into: None,
             undone: Vec::new(),
             dropped: None,
             forgotten: 0,
@@ -273,12 +303,13 @@ impl Editor {
         last.is_some_and(|(_, left)| ValidProject::ptr_eq(left, &self.project))
     }
     /// Takes back joined edits made since the project was `before`, with no trace in the undo
-    /// history (a change of several edits of which one was refused).
+    /// history (a change of several edits of which one was refused). Not across an
+    /// [`Editor::absorb`]: what others did since would go with them.
     pub fn take_back(&mut self, before: &ValidProject) {
         if ValidProject::ptr_eq(before, &self.project) {
             return;
         }
-        let began = self.history.last().is_some_and(|p| ValidProject::ptr_eq(p, before));
+        let began = self.history.last().is_some_and(|s| ValidProject::ptr_eq(&s.to, before));
         if began {
             self.history.pop();
             self.future = std::mem::take(&mut self.undone);
@@ -296,7 +327,7 @@ impl Editor {
             self.future.clear();
             return;
         }
-        self.history.push(self.project.clone());
+        self.history.push(Step::to(self.project.clone()));
         self.dropped = (self.history.len() > HISTORY_LIMIT).then(|| self.history.remove(0));
         self.forgotten += usize::from(self.dropped.is_some());
         self.undone = std::mem::take(&mut self.future);
@@ -355,12 +386,13 @@ impl Editor {
     fn revise(&mut self, f: &mut dyn FnMut(&Project) -> Option<Project>) -> bool {
         let (joined, mut any) = (self.at_joined(), false);
         let typed = self.typed.take().filter(|(_, left)| ValidProject::ptr_eq(left, &self.project));
-        for state in std::iter::once(&mut self.project)
-            .chain(&mut self.history)
-            .chain(&mut self.future)
-            .chain(&mut self.undone)
-            .chain(&mut self.dropped)
-        {
+        for state in std::iter::once(&mut self.project).chain(
+            (self.history.iter_mut())
+                .chain(&mut self.future)
+                .chain(&mut self.undone)
+                .chain(&mut self.dropped)
+                .flat_map(|s| std::iter::once(&mut s.to).chain(&mut s.from)),
+        ) {
             if let Some(next) = f(state) {
                 *state = ValidProject::checked_edit(next);
                 any = true;
@@ -374,7 +406,7 @@ impl Editor {
     }
     fn unblocked(&self) -> Result<()> {
         match &self.edit_block {
-            Some(m) => crate::error::fail(crate::error::Code::Refused, m.clone()),
+            Some(m) => fail(Code::Refused, m.clone()),
             None => Ok(()),
         }
     }
@@ -382,7 +414,7 @@ impl Editor {
     /// recorded trace where the reference made an undo step and splice-model, on purpose, did not).
     #[doc(hidden)]
     pub fn push_history(&mut self, previous: ValidProject) {
-        self.history.push(previous);
+        self.history.push(Step::to(previous));
         if self.history.len() > HISTORY_LIMIT {
             self.history.remove(0);
             self.forgotten += 1;
@@ -395,30 +427,153 @@ impl Editor {
     pub fn pop_history(&mut self) {
         self.history.pop();
     }
-    /// Undo, refused while edits are blocked.
+    /// What others did to the same project, from here on in this session too. It is no step: undo
+    /// and redo leave it alone.
+    pub fn absorb(&mut self, change: &Change) -> std::result::Result<(), Clash> {
+        self.absorb_all(&[change])
+    }
+    /// [`Editor::absorb`] of several at once, each laid onto what the one before it made. (Taken in one
+    /// after the other, only the last would be known to [`Editor::forget_lost`].)
+    pub fn absorb_all(&mut self, all: &[&Change]) -> std::result::Result<(), Clash> {
+        let on = |p: &ValidProject| all.iter().try_fold(p.clone(), |p, change| change.on(&p));
+        let next = on(&self.project)?;
+        if ValidProject::ptr_eq(&next, &self.project) {
+            return Ok(());
+        }
+        // (What is made here from now on is called something else than what they made.)
+        all.iter().for_each(|change| change.names(&mut |id| self.ids.reserve(id)));
+        let was = std::mem::replace(&mut self.project, next);
+        let is_now = |p: &ValidProject| ValidProject::ptr_eq(p, &was);
+        let joined = self.joined.as_ref().is_some_and(is_now);
+        let typed = self.typed.take().filter(|(_, left)| is_now(left));
+        // A step that is still being added to goes on, begun from a state with theirs in it: as long as
+        // it is still the same that it does there. (They took away what it had made, say: then it ends.)
+        let open = (joined || typed.is_some()) && self.history.last().is_some_and(|s| s.from.is_none());
+        let begun = self.history.last().filter(|_| open).and_then(|s| {
+            let begun = on(&s.to).ok()?;
+            (Change::between(&begun, &self.project) == Change::between(&s.to, &was)).then_some(begun)
+        });
+        if let Some(begun) = begun {
+            let old = self.history.pop().map_or_else(|| was.clone(), |s| s.to);
+            for steps in [&mut self.undone, &mut self.history] {
+                moved_on(steps, &old);
+            }
+            self.came_into = Some([self.project.clone(), old, was.clone()]);
+            self.history.push(Step::to(begun));
+            self.joined = joined.then(|| self.project.clone());
+            self.typed = typed.map(|(field, _)| (field, self.project.clone()));
+        } else {
+            self.joined = None;
+            moved_on(&mut self.history, &was);
+        }
+        moved_on(&mut self.future, &was);
+        // (Not another clip in place of a selected one that they took away: the next edit would be on it.)
+        self.selected.take_if(|id| self.project.clip(id).is_none());
+        self.clamp_time();
+        Ok(())
+    }
+    /// Forgets in the steps, done or undone, what did not hold among what others did. `back` leads from
+    /// the project as it was with that to what it would have been without, and [`Editor::absorb`] has
+    /// taken it out of the open one. A step of which nothing is left is none any more.
+    pub fn forget_lost(&mut self, back: &Change) {
+        // A step that is still being added to has what they did on both of its sides, those before it do not have
+        // it: and they may have done a part of what was lost as well. So those are followed from that step as it
+        // was before. (Unless more has been added to it since.)
+        let left = |[left, _, _]: &[ValidProject; 3]| ValidProject::ptr_eq(left, &self.project);
+        let mut open = self.came_into.take().filter(left);
+        for steps in [&mut self.history, &mut self.future] {
+            // Followed from the latest state to the one before it was done: one of them, and what it would
+            // have been.
+            let mut known: Option<(ValidProject, Project)> = None;
+            let (mut i, mut after) = (steps.len(), self.project.clone());
+            while i > 0 && !back.is_empty() {
+                i -= 1;
+                let Step { to, from } = steps[i].clone();
+                let from = from.unwrap_or(after);
+                after = to.clone();
+                let without = match &known {
+                    Some((p, without)) if ValidProject::ptr_eq(p, &from) => Some(without.clone()),
+                    Some((p, without)) => Change::between(p, without).part_on(&from),
+                    None => back.part_on(&from),
+                };
+                // What is alike on both sides of the step is nothing that it does. What had been done of
+                // it before the step is looked for in the ones before it.
+                let before: Vec<&Project> = steps[..i].iter().rev().map(|s| &*s.to).collect();
+                let as_it_was = open.take().and_then(|[_, began, came_to]| {
+                    let earlier = Change::also_without(&came_to, &back.part_on(&came_to)?, &began, &before);
+                    Some((began, earlier))
+                });
+                if let Some(without) = without {
+                    let earlier = Change::also_without(&from, &without, &to, &before);
+                    moved_on(&mut steps[..i], &to);
+                    if Change::none_between(&without, &earlier) {
+                        steps.remove(i);
+                    } else {
+                        // (Only what differs between the two is looked at: neither need be a project that can be.)
+                        steps[i] = Step {
+                            to: ValidProject::checked_edit(earlier.clone()),
+                            from: Some(ValidProject::checked_edit(without)),
+                        };
+                    }
+                    known = Some((to, earlier));
+                }
+                known = as_it_was.or(known);
+                if known.as_ref().is_some_and(|(was, without)| Change::none_between(was, without)) {
+                    break;
+                }
+            }
+        }
+        // (The next edit is a step of its own.)
+        (self.joined, self.typed) = (None, None);
+    }
+    /// Undo, refused while edits are blocked, and where somebody else has changed since what the
+    /// step had changed: that step is given up, and the one before it is the next.
     pub fn try_undo(&mut self) -> Result<bool> {
         self.unblocked()?;
-        Ok(self.undo())
+        self.go(false)
     }
-    /// Redo, refused while edits are blocked.
+    /// Redo, refused as undo is.
     pub fn try_redo(&mut self) -> Result<bool> {
         self.unblocked()?;
-        Ok(self.redo())
+        self.go(true)
     }
     /// Undo; false when there is nothing to undo.
     pub fn undo(&mut self) -> bool {
-        let Some(previous) = self.history.pop() else { return false };
-        self.future.push(std::mem::replace(&mut self.project, previous));
-        self.state = Arc::default();
-        self.clamp_time();
-        true
+        self.go(false).unwrap_or(false)
     }
     /// Redo; false when there is nothing to redo.
     pub fn redo(&mut self) -> bool {
-        let Some(next) = self.future.pop() else { return false };
-        self.history.push(std::mem::replace(&mut self.project, next));
+        self.go(true).unwrap_or(false)
+    }
+    fn go(&mut self, forward: bool) -> Result<bool> {
+        let (ahead, back) =
+            if forward { (&mut self.future, &mut self.history) } else { (&mut self.history, &mut self.future) };
+        let next = loop {
+            let Some(step) = ahead.pop() else { return Ok(false) };
+            let Some(from) = &step.from else { break step.to };
+            // (The step after this one leads from where this one would have come to alone.)
+            moved_on(ahead, &step.to);
+            match Change::between(from, &step.to).on(&self.project) {
+                // (What it did has gone already: a step that did not hold among others. The next one, then.)
+                Ok(next) if next == self.project => {}
+                Ok(next) => break next,
+                Err(e) => return fail(Code::Overtaken, overtaken(&self.project, &e, forward)),
+            }
+        };
+        back.push(Step::to(std::mem::replace(&mut self.project, next)));
         self.state = Arc::default();
         self.clamp_time();
-        true
+        Ok(true)
     }
+}
+
+/// Why a step cannot be taken back (or done again) any more.
+fn overtaken(p: &Project, clash: &Clash, again: bool) -> String {
+    let what = if again { "done again" } else { "undone" };
+    let name = clash.clip().and_then(|id| p.clip(id)).and_then(|c| {
+        let title = c.title.clone().filter(|t| !t.trim().is_empty());
+        title.or_else(|| p.media_of(c).map(|m| m.name.clone()))
+    });
+    let of = name.map(|n| format!(" (\u{201c}{n}\u{201d})")).unwrap_or_default();
+    format!("Your last step cannot be {what}: somebody else has changed the same thing since{of}.")
 }

@@ -4,6 +4,8 @@
 #![allow(dead_code)]
 
 pub mod gui;
+pub mod pipe;
+pub mod room;
 pub mod speech;
 pub mod stand;
 

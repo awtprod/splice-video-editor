@@ -554,6 +554,7 @@ impl SpliceApp {
             Some(Drag::Move { delta, rows: dr, .. }) => Some((*delta, *dr)),
             _ => None,
         };
+        let marked = self.marked_by_others();
         for (r, lane) in rows.iter().enumerate() {
             let h = self.timeline.height(*lane);
             let y0 = tops[r] + 1.0;
@@ -734,6 +735,7 @@ impl SpliceApp {
                         if offline { theme::WARN } else { theme::TEXT },
                     );
                 }
+                marked.draw(&lp, &c.id, body);
                 merged_until = x1;
             }
         }
@@ -828,6 +830,7 @@ impl SpliceApp {
             }
             k += 1;
         }
+        self.draw_others(&painter, rect);
         // Playhead.
         let px = self.timeline.x_of(self.doc.editor.time) + o.x;
         if px >= rect.min.x + HEADER_W && px <= rect.max.x {

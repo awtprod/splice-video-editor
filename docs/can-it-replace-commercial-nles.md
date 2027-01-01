@@ -27,6 +27,7 @@ A realistic way to use it today: **try it on a copy of a project, cut in it, and
 - **Blackmagic RAW.** `.braw` files play and export with the library you have from DaVinci Resolve or the free Blackmagic RAW installer; Splice finds it by itself. Tried with real clips of one camera, a Blackmagic Cinema Camera 6K, on one Windows computer: 4K played at half size without a dropped frame there, and exports had every frame and the sound. [Camera RAW](camera-raw.md)
 - **RAW settings.** ISO, exposure, white balance, tint, colour space, gamma and highlight recovery of a RAW clip, as far as its decoder takes them; a white balance picker for CinemaDNG; proxies made with a clip's own settings, and the camera's own proxies. Every setting is taken by real Blackmagic RAW clips, but none has been compared with Resolve's; the other formats were tested with synthetic files only. [Camera RAW](camera-raw.md#raw-settings-in-the-native-editor)
 - **An assistant.** A chat that does what you describe, from importing to export and handover, also by what is said, on your own key or a model on your computer; Claude Code and other programs can use the same tools. [The assistant](assistant.md)
+- **Working together** (after 0.2.0-alpha.5). Several people and AI agents edit one project at the same time, each with a playhead, a selection and an undo of their own; changes to different things both count, and agents say what they take on. No server is needed, and none is offered: one Splice window shares its project, and the others need the media at the same paths. It has been tried on one computer and by tests, not yet by a team. [Working together](working-together.md)
 - **Transcripts.** Speech to text on your computer, and cutting by it: words, hesitations, repeats and pauses, quotes, captions. It is wrong now and then: 92 % of a fluent speaker's words were right in a small English test, 74 % of a halting one's, and it misses a third of the “um”s of the one and six in ten of the other's. It does not tell speakers apart. [Transcripts](transcripts.md)
 - **Exchange.** Premiere projects open and save back into the original; Resolve projects open read-only, with their grades, mixer and Text+ titles close to Resolve's but not exact, and new ones can be added to a disk library; FCPXML, Final Cut Pro 7 XML, EDL and OTIO go both ways; AAF goes to sound post. Each lists what it could not carry.
 - **Your media stays put**, and every write is refused over a file the project reads.
@@ -50,7 +51,7 @@ A realistic way to use it today: **try it on a copy of a project, cut in it, and
 - Image sequences as footage (they can be exported), DCP, IMF, Dolby Vision and embedded CEA-608/708 captions.
 - Transcripts that name who speaks.
 - Plug-ins (OpenFX, VST), output to a reference monitor, control surfaces.
-- Shared projects, Resolve network libraries, Blackmagic Cloud, writing `.drp` files.
+- A server that keeps a project shared while nobody has it open, locking of bins, Resolve network libraries, Blackmagic Cloud, writing `.drp` files.
 
 ## The reference application
 

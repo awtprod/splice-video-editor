@@ -17,6 +17,7 @@ use crate::app::{SpliceApp, Startup};
 use crate::commands::Command;
 use crate::interchange::OpenAs;
 use crate::monitor::GpuContext;
+use crate::together::tools::AsAgent;
 
 /// The fewest milliseconds from one frame to the next.
 const FRAME: Duration = Duration::from_millis(8);
@@ -105,6 +106,29 @@ pub fn run(
     input: impl BufRead + Send + 'static,
     output: impl Write + Send + 'static,
 ) -> Result<(), String> {
+    work(startup, gpu, pictures, None, input, output)
+}
+
+/// The same in a project that somebody shares, instead of one of its own.
+pub fn join(
+    startup: Startup,
+    gpu: Option<Arc<Gpu>>,
+    pictures: bool,
+    who: AsAgent,
+    input: impl BufRead + Send + 'static,
+    output: impl Write + Send + 'static,
+) -> Result<(), String> {
+    work(startup, gpu, pictures, Some(who), input, output)
+}
+
+fn work(
+    startup: Startup,
+    gpu: Option<Arc<Gpu>>,
+    pictures: bool,
+    joins: Option<AsAgent>,
+    input: impl BufRead + Send + 'static,
+    output: impl Write + Send + 'static,
+) -> Result<(), String> {
     let gpu = gpu.map(setup).transpose()?;
     let project = startup.project.clone();
     let quiet = Some(crate::sound::null_opener(48_000, 2));
@@ -122,7 +146,15 @@ pub fn run(
     let asked = next.clone();
     ctx.set_request_repaint_callback(move |info| asked.by(Instant::now() + info.delay));
 
-    let server = app.agent.outside.server(app.agent.wake());
+    let mut server = app.agent.outside.server(app.agent.wake());
+    if let Some(who) = joins {
+        let (client, wake) = (who.client.clone(), app.agent.wake());
+        server.joined = Some(Box::new(move |name| {
+            *client.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.to_string());
+            wake();
+        }));
+        app.work_as_agent(who);
+    }
     let (over, wake) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), next.clone());
     let ended = over.clone();
     std::thread::Builder::new()
@@ -182,12 +214,12 @@ fn frame(app: &mut SpliceApp, ctx: &egui::Context, began: Instant, next: &Next) 
     }
 }
 
-/// How another program starts Splice to reach the open window.
-pub fn command(config: Option<&Path>) -> (PathBuf, Vec<String>) {
+/// How another program starts Splice with `mode` (`--mcp-window`: to reach the open window).
+pub fn command(mode: &str, config: Option<&Path>) -> (PathBuf, Vec<String>) {
     // (Inside an AppImage the program itself is at a place that is gone when it closes.)
     let image = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file());
     let exe = image.or_else(|| std::env::current_exe().ok()).unwrap_or_else(|| "splice-app".into());
-    let mut args = vec!["--mcp-window".to_string()];
+    let mut args = vec![mode.to_string()];
     if let Some(c) = config {
         args.extend(["--config".into(), c.display().to_string()]);
     }

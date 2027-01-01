@@ -38,6 +38,8 @@ pub enum Then {
     OpenForeign(PathBuf, i64),
     /// Import a timeline file as a new project.
     ImportTimeline(PathBuf),
+    /// Join a project that somebody else shares.
+    Join(Box<splice_together::line::Invitation>),
 }
 
 impl Then {
@@ -49,7 +51,7 @@ impl Then {
             Then::OpenForeign(p, i) => Command::OpenForeign(p, i),
             Then::ImportTimeline(p) => Command::ImportTimeline(p),
             Then::New { name, width, height, rate } => Command::NewProject { name, width, height, rate },
-            Then::Quit | Then::OpenDialog | Then::NewProject => return None,
+            Then::Quit | Then::OpenDialog | Then::NewProject | Then::Join(_) => return None,
         })
     }
 
@@ -1005,13 +1007,17 @@ impl SpliceApp {
         if self.agent.called_off.take().is_some_and(|c| c == then) {
             return;
         }
+        // (That question may stay open for long.)
+        if then == Then::Quit && self.queue_holds_quit() {
+            return;
+        }
+        if !self.together_lets_go(&then) {
+            return self.ask_again(then);
+        }
         match then {
-            Then::Quit => {
-                if !self.queue_holds_quit() {
-                    self.close_now = true;
-                }
-            }
+            Then::Quit => self.close_now = true,
             Then::OpenDialog => self.open_file_dialog(Purpose::Open),
+            Then::Join(to) => self.start_joining(*to),
             Then::NewProject => {
                 let p = self.doc.project();
                 let rate = RATES.iter().position(|(_, n, d)| FrameRate::new(*n, *d) == Some(p.frame_rate)).unwrap_or(0);
@@ -1048,8 +1054,10 @@ impl SpliceApp {
                 // The unsaved-changes prompt was answered before this browser opened.
                 if crate::interchange::OpenAs::for_path(&p) == crate::interchange::OpenAs::Foreign {
                     self.open_settled = Some(p.clone());
+                    self.pending.push(Command::Open(p));
+                } else {
+                    self.chosen_for(Then::Open(p));
                 }
-                self.pending.push(Command::Open(p));
             }
             Purpose::SaveAs => {
                 let name = b.name.trim();
@@ -1384,6 +1392,14 @@ impl SpliceApp {
                 egui::Modal::new(Id::unique("unsaved")).show(ctx, |ui| {
                     ui.heading("Save changes?");
                     ui.label(format!("{} has changes that are not saved.", self.doc.title().trim_start_matches("• ")));
+                    let more = self.others_since_asked();
+                    if more > 0 {
+                        // (The user may have been away.)
+                        let times = if more == 1 { "once".into() } else { format!("{more} times") };
+                        ui.strong(format!(
+                            "Others have changed it {times} meanwhile. That is lost too if you do not save."
+                        ));
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("Save").clicked() {
                             keep = false;
@@ -1408,6 +1424,7 @@ impl SpliceApp {
                             if then == Then::Quit {
                                 self.discard_on_exit = true;
                             }
+                            self.together_settled();
                             self.continue_with(then.clone());
                         }
                         if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1482,7 +1499,7 @@ impl SpliceApp {
                         if ui.button("Create").clicked() {
                             let (_, n, d) = RATES[rate];
                             if let Some(r) = FrameRate::new(n, d) {
-                                self.pending.push(Command::NewProject { name: name.clone(), width, height, rate: r });
+                                self.chosen_for(Then::New { name: name.clone(), width, height, rate: r });
                             }
                             keep = false;
                         }

@@ -7,7 +7,7 @@
 //! `docs/native/architecture.md`: once each source has been probed, a source with no matrix tag
 //! and no `colorMatrix` (or one tagged SMPTE 240M or FCC) gets `colorMatrix: bt601`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -73,15 +73,21 @@ pub struct Document {
     /// Recovery files of another run whose work this document recovered: deleted only once
     /// that work has been saved.
     adopted: Vec<PathBuf>,
-    /// The state of the last save asked for, until it fails: an autosave of that same state
-    /// would only duplicate it.
-    saving: Option<ValidProject>,
+    /// The state of a save under way, and its generation: an autosave of that same state would only
+    /// duplicate it.
+    saving: Option<(u64, ValidProject)>,
     /// The Premiere or Resolve project this was opened from (read only; a Premiere project can
     /// be saved back into, see [`crate::interchange`]).
     pub foreign: Option<crate::interchange::Foreign>,
     /// The nested sequences stepped into, outermost first: the editor holds the innermost one's
     /// sequence, and each frame the sequence around it (`nested.js`'s stack).
     pub nests: Vec<NestFrame>,
+    /// It is somebody else's, who shares it ([`crate::together`]) and keeps it: nothing in it is
+    /// unsaved here.
+    shared: bool,
+    /// Where it is a copy of what somebody else shares: the names of files that saving it has
+    /// changed, each with what it is there.
+    shared_names: Option<HashMap<String, String>>,
     /// The whole project with every open nest written back, for the levels it was made from.
     root_cache: std::cell::RefCell<Option<RootCache>>,
 }
@@ -111,7 +117,7 @@ pub use splice_engine::reference::ProbedColour;
 
 impl Document {
     /// Every editor that is open: those around the open sequence, and its own.
-    fn editors(&mut self) -> impl Iterator<Item = &mut Editor> {
+    pub(crate) fn editors(&mut self) -> impl Iterator<Item = &mut Editor> {
         self.nests.iter_mut().map(|f| &mut f.parent).chain([&mut self.editor])
     }
 
@@ -164,6 +170,8 @@ impl Document {
             saving: None,
             foreign: None,
             nests: Vec::new(),
+            shared: false,
+            shared_names: None,
             root_cache: Default::default(),
         }
     }
@@ -203,8 +211,52 @@ impl Document {
         d.colour_pending = pending;
         d.source_path = Some(path.to_path_buf());
         // It has no native file yet: it counts as changed.
-        d.saved = ValidProject::check(Project::new("", 16, 16, FrameRate::whole(25).expect("25"))).expect("valid");
+        d.saved = blank();
         d
+    }
+
+    /// A project that somebody else shares. `file`: its file, if that is on this computer: media is
+    /// named from there, and a copy never goes over it.
+    pub(crate) fn joined(project: ValidProject, file: Option<PathBuf>) -> Document {
+        let mut d = Document::from_project(project, None, Origin::New, Vec::new());
+        (d.source_path, d.shared, d.shared_names) = (file, true, Some(HashMap::new()));
+        d
+    }
+
+    /// Whether somebody else shares it.
+    pub fn is_shared(&self) -> bool {
+        self.shared
+    }
+
+    /// It is a copy of the user's own from now on, which is saved nowhere.
+    pub(crate) fn no_longer_shared(&mut self) {
+        (self.shared, self.saved) = (false, blank());
+    }
+
+    /// It is shared again. If it was saved meanwhile, that is another file from now on: the names it
+    /// has there are nobody's here.
+    pub(crate) fn shared_again(&mut self) {
+        let names = self.shared_names.replace(HashMap::new()).unwrap_or_default();
+        if !names.is_empty() {
+            self.rename_files(&|v| names.get(v).cloned());
+        }
+        (self.path, self.disk, self.origin, self.shared) = (None, None, Origin::New, true);
+        self.autosave_key = autosave_key(None);
+    }
+
+    /// `root`, the whole project, with the names that files have where it is shared.
+    pub(crate) fn as_shared(&self, root: &ValidProject) -> ValidProject {
+        let names = self.shared_names.as_ref().filter(|names| !names.is_empty());
+        names.and_then(|names| renamed_files(root, &|v| names.get(v).cloned())).unwrap_or_else(|| root.clone())
+    }
+
+    /// The files by other names in every state of every open sequence ([`Editor::rename_files`]).
+    fn rename_files(&mut self, name: &dyn Fn(&str) -> Option<String>) {
+        self.editor.rename_files(name);
+        for f in &mut self.nests {
+            f.parent.rename_files(name);
+            f.entered = renamed_files(&f.entered, name).unwrap_or(f.entered.clone());
+        }
     }
 
     /// The current project.
@@ -228,11 +280,18 @@ impl Document {
         {
             return root.clone();
         }
-        let mut child = self.project().to_project();
+        // (A nest in which nothing was done is as it stands in the sequence around it, as when it is
+        // left: written back all the same, its length would be worked out anew.)
+        let mut root = Ok(self.project().clone());
         for f in self.nests.iter().rev() {
-            child = splice_model::edit::nest::with_nest(&f.parent.project().to_project(), &f.media, &child);
+            let Ok(child) = &root else { break };
+            root = if ValidProject::ptr_eq(child, &f.entered) || *child == f.entered {
+                Ok(f.parent.project().clone())
+            } else {
+                ValidProject::check(splice_model::edit::nest::with_nest(f.parent.project(), &f.media, child))
+            };
         }
-        let root = ValidProject::check(child).map_err(|e| {
+        let root = root.map_err(|e| {
             log::warn!("the open nests do not write back: {}", e.message);
             format!("The open nested sequences cannot be written back into the project: {}.", e.message)
         });
@@ -242,6 +301,9 @@ impl Document {
 
     /// Unsaved changes (in any open nest too). Work that cannot be written back is unsaved.
     pub fn dirty(&self) -> bool {
+        if self.shared {
+            return false;
+        }
         match self.root_project() {
             Ok(root) => !ValidProject::ptr_eq(&root, &self.saved) && root != self.saved,
             Err(_) => true,
@@ -251,6 +313,9 @@ impl Document {
     /// The window title's name.
     pub fn title(&self) -> String {
         let name = match &self.path {
+            None if self.shared => {
+                format!("{} (shared)", self.suggested_name().trim_end_matches(&format!(".{EXTENSION}")))
+            }
             Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             None if !self.project().name.is_empty() => self.project().name.clone(),
             None => "Untitled".into(),
@@ -278,8 +343,13 @@ impl Document {
         if let Some(source) = &self.source_path
             && same_file(source, &path)
         {
+            let what = if self.origin == Origin::New {
+                "project this is a copy of"
+            } else {
+                "reference project this was opened from"
+            };
             return Err(format!(
-                "{} is the reference project this was opened from; Splice does not write over it. Choose another name.",
+                "{} is the {what}; Splice does not write over it. Choose another name.",
                 path.display()
             ));
         }
@@ -318,7 +388,7 @@ impl Document {
         then: Option<crate::dialogs::Then>,
     ) -> Result<crate::writer::WriteJob, String> {
         let (generation, project) = self.snapshot()?;
-        self.saving = Some(project.clone());
+        self.saving = Some((generation, project.clone()));
         // Saving into another folder: the copy written has its relative media paths rewritten
         // to name the same files from there. The open document changes only once the write has
         // succeeded (`saved_as`).
@@ -371,16 +441,26 @@ impl Document {
             return;
         }
         self.saved_generation = generation;
+        self.saving.take_if(|s| s.0 <= generation);
+        if self.shared {
+            // (The line came back while a copy was written: that is a file of its own.)
+            return;
+        }
         self.disk = Some(disk);
         // Now that the copy in the new folder exists, the open document takes its folder and
         // the media paths that resolve from it: in every state that undo and redo bring back, and
         // in the sequences around an open nest. Not an undo step: it is part of the save.
         if let Some(name) = path.parent().and_then(|dir| self.names_from(dir)) {
-            self.editor.rename_files(&name);
-            for f in &mut self.nests {
-                f.parent.rename_files(&name);
-                f.entered = renamed_files(&f.entered, &name).unwrap_or(f.entered.clone());
-            }
+            // (What a file is called from now on may be what another was called until now.)
+            let before = self.shared_names.take();
+            let names = std::cell::RefCell::new(before.clone().unwrap_or_default());
+            self.rename_files(&|v| {
+                let new = name(v)?;
+                let there = before.as_ref().and_then(|b| b.get(v)).map_or(v, String::as_str);
+                names.borrow_mut().insert(new.clone(), there.into());
+                Some(new)
+            });
+            self.shared_names = before.map(|_| names.into_inner());
         }
         self.autosave_key = autosave_key(Some(path));
         // The recovered work is saved: the writer removed the other run's recovery files.
@@ -420,10 +500,12 @@ impl Document {
     fn needs_autosave_if(&self, look: bool) -> bool {
         match self.root_project() {
             Ok(root) => {
-                let same = |s: &Option<ValidProject>| s.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, &root));
+                let same = |s: Option<&ValidProject>| s.is_some_and(|a| ValidProject::ptr_eq(a, &root));
                 // (An autosave of this state counts only while its files are there: another
                 // program, or an older Splice, may have removed them since.)
-                self.dirty() && !same(&self.saving) && (!same(&self.autosaved) || look && self.recovery_gone())
+                self.dirty()
+                    && !same(self.saving.as_ref().map(|s| &s.1))
+                    && (!same(self.autosaved.as_ref()) || look && self.recovery_gone())
             }
             // The open nests do not write back: every level is kept, unless exactly these levels
             // are in their recovery files on disk now (whatever removed or replaced them since).
@@ -597,6 +679,11 @@ impl Document {
         self.saving = None;
     }
 
+    /// Whether the project is being written to its file just now.
+    pub(crate) fn is_saving(&self) -> bool {
+        self.saving.is_some()
+    }
+
     /// The recovery write for the current state when it has unsaved changes (as an autosave
     /// writes it), made without changing what the document knows of its autosaves: written at once
     /// when the Windows session ends ([`crate::session_end`]).
@@ -676,7 +763,7 @@ impl Document {
         }
         d.source_path = entry.info.protected_original.clone();
         d.disk = entry.info.base.clone();
-        d.saved = ValidProject::check(Project::new("", 16, 16, FrameRate::whole(25).expect("25"))).expect("valid");
+        d.saved = blank();
         // Autosaves go to a file of this run's own; the recovered file is kept as it is until
         // the recovered work has been saved.
         if !is_own(&entry.file) {
@@ -750,6 +837,11 @@ impl Document {
             }
         }
     }
+}
+
+/// What nobody's work is equal to: a project of which nothing is saved.
+fn blank() -> ValidProject {
+    ValidProject::check(Project::new("", 16, 16, FrameRate::whole(25).expect("25"))).expect("valid")
 }
 
 /// Serialises and writes a project to `path` through its own temporary file (tools and tests;
@@ -1015,7 +1107,7 @@ pub(crate) fn hold_open(dir: &Path, path: &Path) -> (Option<std::fs::File>, bool
 
 /// Removes the lock files of runs that are over. (Only day-old ones: a copy that starts this moment
 /// may have made its file and not hold it yet.)
-fn sweep_locks(dir: &Path) {
+pub(crate) fn sweep_locks(dir: &Path) {
     let day = std::time::Duration::from_secs(24 * 3600);
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();

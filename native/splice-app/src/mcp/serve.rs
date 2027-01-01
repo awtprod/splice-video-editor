@@ -251,12 +251,13 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 fn answered(r: &Request, message: &Value, server: &Server, s: &TcpStream, shut: &AtomicBool) -> Option<Reply> {
+    let came = Instant::now();
     // (Several at once: only version 2025-03-26 has them.)
     if let Value::Array(all) = message {
         if all.is_empty() || all.len() > 100 {
             return Some(Reply(400, Some(protocol::refuse(&Value::Null, -32600, "Give 1 to 100 messages at once."))));
         }
-        let taken: Vec<Reaction> = all.iter().map(|m| server.take(m)).collect();
+        let taken: Vec<Reaction> = all.iter().map(|m| server.take(m, came)).collect();
         let mut said = Vec::new();
         for t in taken {
             match t {
@@ -271,7 +272,7 @@ fn answered(r: &Request, message: &Value, server: &Server, s: &TcpStream, shut: 
         return Some(Reply(400, Some(e)));
     }
     let modern = protocol::version_of(message).is_some();
-    Some(match server.take(message) {
+    Some(match server.take(message, came) {
         Reaction::Nothing => Reply(202, None),
         Reaction::Later(p) => Reply(200, Some(wait(&p, s, shut)?)),
         Reaction::Say(v) => {

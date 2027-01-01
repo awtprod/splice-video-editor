@@ -704,6 +704,31 @@ fn what_it_brings_in_and_places_is_one_step() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A long list of markers comes in pages, as captions do, and says so.
+#[test]
+fn many_markers_are_all_listed() {
+    use splice_model::Time;
+    use splice_model::edit::ops::{self, Ctx};
+    let dir = common::scratch("assistant-markers");
+    let mut app = with_clips(&dir);
+    app.edit(|p, c, ids| {
+        let mut p = p.clone();
+        for i in 0..230 {
+            let ctx = Ctx { time: Time::from_secs(i), ..c };
+            p = ops::add_marker(&p, ctx, ids)?.expect("made");
+        }
+        Ok(Some(p))
+    })
+    .expect("done");
+    let mut look = |args: Value| {
+        let v = call(&mut app, "list_markers_and_captions", args);
+        (v["markers"].as_array().unwrap().len(), v["goOnWith"].clone())
+    };
+    assert_eq!(look(json!({})), (200, json!({ "skip": 200 })));
+    assert_eq!(look(json!({ "skip": 200 })), (30, Value::Null));
+    assert_eq!(look(json!({ "from": 9.5, "to": 19.5 })), (10, Value::Null));
+}
+
 /// Every tool that changes something does it, checked against the project's own rules, and one
 /// undo takes it back.
 #[test]

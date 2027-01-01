@@ -106,6 +106,7 @@ pub mod title_fonts;
 pub mod title_lines;
 pub mod title_looks;
 pub mod title_ui;
+pub mod together;
 pub mod tracking;
 pub mod transition_gallery;
 mod transition_look;

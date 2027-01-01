@@ -14,6 +14,7 @@
 //! splice stabilize --analysis ID [--store DIR]       analyse the range a reference analysis names
 //! splice mcp [project] [--pictures] | mcp --window   lets another program edit, over MCP on stdin and
 //!                                                   stdout: a project, or in the open window
+//! splice mcp --join [INVITATION|NAME] [--as NAME]    the same, as one of those who work in a shared project
 //! splice raw probe|develop|decoders|bench ...       camera RAW without a project (see `raw.rs`)
 //! splice --version                                  the version (the workspace's) and build
 //! ```
@@ -59,6 +60,7 @@ const USAGE: &str = "usage:
   splice stabilize <media> --in SECONDS --out SECONDS [--store DIR]
   splice stabilize --analysis ID [--store DIR]
   splice mcp [project] [--pictures] [--config DIR] | mcp --window [--config DIR]
+  splice mcp --join [INVITATION|NAME] [--as NAME] [--pictures] [--config DIR]
   splice raw probe <file> | raw decoders
   splice raw check <braw> [--report FILE]
   splice raw develop <dng> <out.rgb48> [--settings JSON] [--defaults JSON] [--format ID] [--scale 1|2|4|8] [--cpu] [--json]
@@ -939,6 +941,7 @@ fn mcp(args: &[String]) -> Result<ExitCode, Fail> {
         match a.as_str() {
             "--window" => {}
             "--pictures" => _ = c.arg("--mcp-pictures"),
+            "--join" => _ = c.arg("--mcp-join"),
             a => _ = c.arg(a),
         }
     }

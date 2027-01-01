@@ -130,7 +130,7 @@ impl SpliceApp {
     }
 
     /// The editor shows another sequence: what belonged to the last one goes.
-    fn sequence_swapped(&mut self) {
+    pub(crate) fn sequence_swapped(&mut self) {
         self.trim = None;
         self.colour.preview = None;
         self.colour.balance = Default::default();
