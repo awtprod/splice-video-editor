@@ -664,6 +664,7 @@ fn looking_at_the_other_panels_numbers_edits_nothing() {
     // The mixer: a fader and a pan between their steps.
     let more = json!({"trackMix": {"-1": {"gain": 66.666_666, "pan": -12.345_6}}});
     let Some(mut h) = opened_with(&dir, media, json!([c]), more) else { return };
+    assert!(!h.state().measuring_noise(&"c".into()));
     let before = h.state().doc.project().clone();
     for (tab, least) in [(Tab::Colour, 40), (Tab::Effects, 10), (Tab::Inspector, 8), (Tab::SoundFx, 6), (Tab::Mixer, 3)]
     {
@@ -679,7 +680,8 @@ fn looking_at_the_other_panels_numbers_edits_nothing() {
         let names = into_every_number(&mut h, &format!("{tab:?}"));
         assert!(names.len() >= least, "{tab:?}: {names:#?}");
     }
-    assert!(ValidProject::ptr_eq(&before, h.state().doc.project()));
+    let now = h.state().doc.project();
+    assert!(ValidProject::ptr_eq(&before, now), "{:#?}\n{:#?}", now.clips, now.media);
     // Dragged, also finely, they go in the steps they show.
     for label in ["%", "A1 pan", "Boost"] {
         h.state_mut().run(Command::OpenSoundFx(Some(FxTarget::Clip("c".into())))).unwrap();
