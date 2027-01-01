@@ -3,7 +3,7 @@ resolver = "3"
 members = ["splice-media", "splice-render", "splice-player", "splice-testmedia", "splice-model", "splice-audio", "splice-engine", "splice-cli", "splice-nleprojects", "splice-aaf", "splice-app", "splice-interchange", "splice-raw", "splice-braw", "splice-braw-standin", "splice-speech", "splice-models"]
 
 [workspace.package]
-version = "0.2.0-alpha.4"
+version = "0.2.0-alpha.5"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
