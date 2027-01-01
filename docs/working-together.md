@@ -1,6 +1,6 @@
 # Working together
 
-*In the native editor, after 0.2.0-alpha.4.*
+*In the native editor, after 0.2.0-alpha.5.*
 
 Several people and AI agents can edit one project at the same time. Everybody sees a change as soon as it is made, and each has a playhead, a selection, an open sequence and an undo history of their own.
 
