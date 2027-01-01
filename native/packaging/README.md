@@ -16,12 +16,17 @@ sorts before `0.2.0`.
 2. Wait until the Native workflow (`native.yml`) is green on that `dev` commit. A push to `dev`
    cancels the run of the push before it, so a commit that was followed quickly may have no
    finished run, and a commit that changes nothing under `native/` has none at all.
-3. Push the tag `v<version>` on that commit. The release job refuses, before it makes anything,
+3. Run this workflow by hand on that commit (Actions > Native release > Run workflow, `dev`) and wait
+   until it is green; it can run beside step 2. It does everything but the release. Above all it
+   looks for new security notices about the libraries (cargo-deny), and one can turn up on any day
+   without a change here. A version tag is never moved, so a tag whose run fails there costs the
+   version number, as 0.2.0-alpha.4 did.
+4. Push the tag `v<version>` on that commit. The release job refuses, before it makes anything,
    unless `native.yml` has a finished, successful run for exactly that commit (it does not wait:
    a tag pushed while `dev`'s run is still going is refused, which costs nothing but a re-run).
    If it refuses, run Native by hand for the commit (Actions > Native > Run workflow, with the tag
    as the branch or tag), and when that run is green, re-run the release job.
-4. A pre-release version is published at once; any other version stays a draft for a person.
+5. A pre-release version is published at once; any other version stays a draft for a person.
 
 ## What ships
 

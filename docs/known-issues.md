@@ -1,17 +1,17 @@
 # Known issues
 
 Problems that are known and not fixed yet, and what to do meanwhile. The native editor
-(0.2.0-alpha.4, and the older alphas) comes first, then the older [reference application](#the-reference-application).
+(0.2.0-alpha.5, and the older alphas) comes first, then the older [reference application](#the-reference-application).
 What is not built at all is listed under [What it lacks](../README.md#what-it-lacks).
 
 ## The native editor
 
-### In 0.2.0-alpha.3 and older (fixed in 0.2.0-alpha.4)
+### In 0.2.0-alpha.3 and older (fixed in 0.2.0-alpha.5)
 
 - **Two windows with the same project overwrite each other's saves**: the last one to save wins, and nothing is said.
-  Meanwhile, keep a project open in one window only. 0.2.0-alpha.4 asks first.
+  Meanwhile, keep a project open in one window only. 0.2.0-alpha.5 asks first.
 - **Phone films and photos stored on their side or upside down are shown that way.** Meanwhile, turn and scale the clip. In
-  0.2.0-alpha.4 they stand, and it marks the clips of older projects for you to look at.
+  0.2.0-alpha.5 they stand, and it marks the clips of older projects for you to look at.
 - **A title's start cannot be dragged to an earlier time.** Meanwhile, move the title and drag its end.
 - **Every digit typed into a number field is an undo step of its own.** Meanwhile, undo as often as you typed.
 - **Escape does not close the small windows** (Models, Proxies and others); it takes the selection away. Meanwhile, use their
@@ -19,7 +19,7 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
 - **The status line can go on naming something the assistant has put right.** Meanwhile, go by the clip's own row.
 - **Resolve projects open without their Color page grades, Fairlight mixer and Fusion titles**, and when a clip is cut in
   Splice, only its first piece has the grade and the Fusion composition in a project saved to a Resolve library. Projects
-  opened from Resolve in an older version stay that way: open the Resolve project again in 0.2.0-alpha.4.
+  opened from Resolve in an older version stay that way: open the Resolve project again in 0.2.0-alpha.5.
 
 ### In 0.2.0-alpha.2 and older (fixed in 0.2.0-alpha.3)
 
@@ -63,20 +63,20 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
   Meanwhile, use "Make keyframes" before you hand the project over.
 - From 0.2.0-alpha.3 on, a project that Splice cannot read because a newer one made it says so, with both versions.
 
-### Going back from 0.2.0-alpha.4 to 0.2.0-alpha.3 or older
+### Going back from 0.2.0-alpha.5 to 0.2.0-alpha.3 or older
 
 - **Phone films and photos lie on their side or upside down in 0.2.0-alpha.3**, and what was placed or drawn on them, also what hides a
   part of the picture, sits somewhere else. The project opens and nothing is said. Meanwhile, hand over a rendered movie
-  instead. A project saved there is marked again when 0.2.0-alpha.4 opens it.
+  instead. A project saved there is marked again when 0.2.0-alpha.5 opens it.
 - **Depth and magic masks have to be worked out again there**, and the clicks of a magic mask on such a film are in the
   wrong places.
-- **0.2.0-alpha.3 saves over what a window of 0.2.0-alpha.4 has saved**, without asking. The other way round it asks.
-- **Exports waiting in the render queue of 0.2.0-alpha.4 are not made there.** They stay for the newer Splice.
+- **0.2.0-alpha.3 saves over what a window of 0.2.0-alpha.5 has saved**, without asking. The other way round it asks.
+- **Exports waiting in the render queue of 0.2.0-alpha.5 are not made there.** They stay for the newer Splice.
 - **A project opened from Resolve with its grades and titles, saved to a Resolve library from there**, keeps Resolve's
   originals, but later pieces of a cut clip have no grade, and a trimmed Fusion title keeps its old length. The report
-  names both as not written. Meanwhile, save it to the library from 0.2.0-alpha.4.
+  names both as not written. Meanwhile, save it to the library from 0.2.0-alpha.5.
 
-### In 0.2.0-alpha.4 (some in older ones too)
+### In 0.2.0-alpha.5 (some in older ones too)
 
 - **Two windows that save the same project in the same instant can still replace each other's work**: Splice looks at the
   file right before it replaces it, but those are two steps. Meanwhile, keep a project open in one window.
