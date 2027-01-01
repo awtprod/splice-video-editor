@@ -1,3 +1,3 @@
-## New since Splice 0.2.0-alpha.4
+## New since Splice 0.2.0-alpha.5
 
 - **Several people and AI agents can work in one project at the same time.** Window, **Work together…** shares the open project; other windows, other computers and programs such as Claude Code join it, and everybody sees a change as soon as it is made. Each has a playhead, a selection and an undo of their own. Agents say which clips or stretch they take on, and leave each other's alone. Nothing can be reached from outside your computer unless you tick **People on other computers may join**. [How it works](https://github.com/awtprod/splice-video-editor/blob/main/docs/working-together.md)

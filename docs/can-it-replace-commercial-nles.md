@@ -1,10 +1,10 @@
 # Can Splice replace Premiere, Resolve or Final Cut Pro?
 
-A short, candid answer for independent filmmakers, based on what has been built and tested so far. It is about the **native editor**, whose newest public version is [0.2.0-alpha.4](https://github.com/awtprod/splice-video-editor/releases/tag/v0.2.0-alpha.4). The older Electron and Python application has [its own section](#the-reference-application) below.
+A short, candid answer for independent filmmakers, based on what has been built and tested so far. It is about the **native editor**, whose newest public version is [0.2.0-alpha.5](https://github.com/awtprod/splice-video-editor/releases/tag/v0.2.0-alpha.5). The older Electron and Python application has [its own section](#the-reference-application) below.
 
 ## The short answer
 
-**Not yet as your only tool, and not on a deadline.** The native editor is an alpha. With 0.2.0-alpha.4 you can take a short film from camera files to a master: cut it, bring log footage into the sequence's colours, grade it with primaries and with corrections that follow a face or a window, balance and clean up the sound, set titles and a credit roll, and deliver ProRes, DNxHR, H.264 or HEVC. Heavy 4K has a reduced playback resolution and proxies.
+**Not yet as your only tool, and not on a deadline.** The native editor is an alpha. With 0.2.0-alpha.5 you can take a short film from camera files to a master: cut it, bring log footage into the sequence's colours, grade it with primaries and with corrections that follow a face or a window, balance and clean up the sound, set titles and a credit roll, and deliver ProRes, DNxHR, H.264 or HEVC. Heavy 4K has a reduced playback resolution and proxies.
 
 What keeps it from being the one tool you rely on is mostly **proof**: it has been tried on one real Windows desktop, and hardly by anyone but its tests otherwise, nobody has judged its sound by ear, and few of its files have been opened in the programs they are made for. Then there are things you would miss, plug-ins above all.
 
