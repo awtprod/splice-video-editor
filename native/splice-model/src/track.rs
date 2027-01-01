@@ -819,14 +819,16 @@ pub fn footage(p: &Project, c: &Clip) -> Option<String> {
 pub(crate) fn footage_in(media: &[Arc<Media>], c: &Clip) -> Option<String> {
     let find = |id: &str| media.iter().find(|m| m.id == *id);
     let mut m = find(c.media_id.as_deref()?)?;
-    for _ in 0..media.len() {
+    // (An angle can be a subclip of the multicam clip itself.)
+    let mut seen = vec![&m.id];
+    loop {
         let angle = |m: &Media| {
             Some(m.multicam.as_ref()?.angles.get(c.multicam_angle.map_or(0, usize::from))?.media_id.clone())
         };
-        match m.parent_media_id.clone().filter(|p| !p.is_empty()).or_else(|| angle(m)) {
-            Some(next) => m = find(&next)?,
-            None => break,
-        }
+        let next = m.parent_media_id.clone().filter(|p| !p.is_empty()).or_else(|| angle(m));
+        let Some(next) = next.filter(|id| !seen.contains(&id)) else { break };
+        m = find(&next)?;
+        seen.push(&m.id);
     }
     let names = [m.original_src.as_deref(), m.path.as_deref(), Some(m.src.as_str())];
     names.into_iter().flatten().find(|n| !n.is_empty()).map(Into::into)

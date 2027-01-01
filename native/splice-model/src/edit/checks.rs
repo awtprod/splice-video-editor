@@ -17,22 +17,28 @@
 //! Debug builds (every test) also run the full `validateProject` after each commit and require
 //! the same outcome, so the incremental checks are proven equivalent on every traced edit.
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
+use serde_json::Value;
+
 use super::{curves, requested_transition_length, transition_before};
 use crate::error::{Code, ModelError, Result, fail};
 use crate::ids::ClipId;
-use crate::schema::{Clip, ClipKind, Lane, Project, TrackRef, Transition};
+use crate::schema::{Clip, ClipKind, Lane, Media, Project, TrackRef, Transition};
 use crate::time::Time;
 use crate::valid::ValidProject;
 
 /// `.001` s, the reference's overlap tolerance.
 pub const OVERLAP_EPS: Time = Time::MILLISECOND;
 
-/// A small, fast, non-cryptographic hasher for pointers and ids (FxHash's mixing step). The
-/// keys are the program's own pointers and clip ids, not attacker-chosen.
+/// A small, fast, non-cryptographic hasher for pointers and numbers (FxHash's mixing step), which
+/// are the program's own. Text goes through SipHash first: ids may be somebody else's, made to have
+/// one hash and so to be looked through one by one. (With a key that is always the same: what an
+/// edit says must not change from run to run.)
 #[derive(Default, Clone, Copy)]
 pub struct FastHasher(u64);
 impl Hasher for FastHasher {
@@ -40,11 +46,19 @@ impl Hasher for FastHasher {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
-            let mut word = [0u8; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            self.write_u64(u64::from_le_bytes(word));
-        }
+        let mut text = std::hash::DefaultHasher::new();
+        text.write(bytes);
+        self.write_u64(text.finish());
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(u64::from(n));
+    }
+    // (A clip's lane, which is asked about for every clip.)
+    fn write_u16(&mut self, n: u16) {
+        self.write_u64(u64::from(n));
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
     }
     fn write_u64(&mut self, n: u64) {
         self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
@@ -161,13 +175,23 @@ fn validate_delta(before: &Project, after: &Project, delta: &Delta) -> Result<()
             *counts.entry(c.id.as_str()).or_default() += 1;
         }
     }
-    let has_media = |id: &str| after.media_by_id(id).is_some();
-    let media_value =
-        |id: &str| after.media_by_id(id).map(|m| std::borrow::Cow::Owned(crate::migrate::media_json(m, after)));
+    // (Found, and written out for the checks that ask what is in it, once for all clips of an item.)
+    let of: HashSet<&str, Fast> = delta.changed.iter().filter_map(|c| c.media_id.as_deref()).collect();
+    let items: HashMap<&str, (&Arc<Media>, OnceCell<Value>), Fast> = after
+        .media
+        .iter()
+        .filter(|m| of.contains(m.id.as_str()))
+        .map(|m| (m.id.as_str(), (m, OnceCell::new())))
+        .collect();
+    let has_media = |id: &str| items.contains_key(id) || after.media_by_id(id).is_some();
+    let media_value = |id: &str| match items.get(id) {
+        Some((m, v)) => Some(Cow::Borrowed(v.get_or_init(|| crate::migrate::media_json(m, after)))),
+        None => after.media_by_id(id).map(|m| Cow::Owned(crate::migrate::media_json(m, after))),
+    };
     let mut luts = crate::luts::Valid::default();
     for clip in &delta.changed {
         let taken = if many { counts[clip.id.as_str()] > 1 } else { after.clips.count_id(&clip.id) > 1 };
-        let mut shown = std::borrow::Cow::Borrowed(&**clip);
+        let mut shown = Cow::Borrowed(&**clip);
         if let Some(l) = clip.color.as_ref().and_then(|c| c.lut.as_ref()).and_then(|l| luts.stand_in(l))
             && let Some(color) = &mut std::sync::Arc::make_mut(shown.to_mut()).color
         {
@@ -232,6 +256,34 @@ pub fn commit(before: &ValidProject, mut after: Project, ctx: super::ops::Ctx) -
     crate::follow::settle(before, &mut after);
     after.duration = Some(after.timeline_end());
     Ok(Some(ValidProject::checked_edit(after)))
+}
+
+/// `after`, made from `before` by laying somebody else's edits onto it, as a project that is known
+/// to be valid. Those passed the gate where they were made: locks, links and handles are not asked
+/// about again, only whether the two together are a project that can be.
+pub(crate) fn settled(before: &ValidProject, mut after: Project) -> Result<ValidProject> {
+    after.duration = Some(after.timeline_end());
+    if media_same(before, &after) && settings_eq(before, &after) {
+        let delta = Delta::compute(before, &after);
+        validate_delta(before, &after, &delta)?;
+        no_new_overlaps(&after, &delta)?;
+    } else {
+        crate::migrate::validate_native(&after)?;
+        if far_down(&after) && !far_down(before) {
+            return fail(Code::Refused, "There are too many subclips of one another.");
+        }
+    }
+    Ok(ValidProject::checked_edit(after))
+}
+
+/// Whether somewhere a subclip is of a subclip, and so on, more often than anybody makes them (here they
+/// are all of the file itself): for each of its clips all of them are looked for, again and again.
+fn far_down(p: &Project) -> bool {
+    const MOST: usize = 16;
+    let of = |m: &Media| m.parent_media_id.as_deref().filter(|id| !id.is_empty()).map(str::to_owned);
+    let parents: HashMap<&str, String, Fast> = p.media.iter().filter_map(|m| Some((m.id.as_str(), of(m)?))).collect();
+    let up = |id: &&str| std::iter::successors(parents.get(id), |id| parents.get(id.as_str())).nth(MOST).is_some();
+    parents.keys().any(up) || p.media.iter().filter_map(|m| m.nested_project.as_deref()).any(far_down)
 }
 
 fn locked_refusal<T>(clip: &Clip) -> Result<T> {

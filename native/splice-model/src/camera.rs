@@ -584,6 +584,14 @@ pub(crate) fn untangled(before: &Project, after: &Project) -> crate::error::Resu
     if !after.clips.iter().any(|c| c.camera.is_some() && bent(c)) {
         return Ok(());
     }
+    let made = |f: &Clip| before.clip(&f.id).is_some_and(|b| !bent(b));
+    // (Most edits bend no footage: then only what they put into a scene is looked at.)
+    let bends: Vec<&str> = after
+        .clips
+        .iter()
+        .filter(|f| f.camera.is_some() && bent(f) && made(f))
+        .filter_map(|f| Some(f.camera.as_ref()?.id.as_str()))
+        .collect();
     let of = |c: &Arc<Clip>| {
         c.placed.as_ref()?;
         let was = before.clip(&c.id);
@@ -594,7 +602,9 @@ pub(crate) fn untangled(before: &Project, after: &Project) -> crate::error::Resu
         }
         let put =
             was.is_some_and(|b| b.placed.is_none() || b.placed != c.placed && on_bent(before, b).next().is_none());
-        let made = |f: &Clip| before.clip(&f.id).is_some_and(|b| !bent(b));
+        if !put && !c.placed.as_ref().is_some_and(|s| bends.contains(&s.camera.as_str())) {
+            return None;
+        }
         let on = on_bent(after, c).find(|f| put || made(f))?;
         Some(match on.placed.is_some() {
             true => "A scene cannot stand in another scene.",
@@ -608,10 +618,23 @@ pub(crate) fn untangled(before: &Project, after: &Project) -> crate::error::Resu
 }
 
 /// The [`bent`] clips that clip `c` stands in the scene of, at one time or another.
-fn on_bent<'a>(p: &'a Project, c: &Clip) -> impl Iterator<Item = &'a Arc<Clip>> {
-    let pieces = c.placed.as_ref().map(|s| pieces(p, &s.camera)).unwrap_or_default();
-    let all: Vec<_> = moments(p, c, &pieces).into_iter().filter_map(|t| footage_of(p, &pieces, Some(c), t)).collect();
-    all.into_iter().filter(|f| bent(f))
+fn on_bent<'a>(p: &'a Project, c: &'a Clip) -> impl Iterator<Item = &'a Arc<Clip>> {
+    let mut pieces = c.placed.as_ref().map(|s| pieces(p, &s.camera)).unwrap_or_default();
+    pieces.sort_by_key(|f| f.start);
+    let (mut near, mut next) = (Vec::new(), 0);
+    let shown = moments(p, c, &pieces).into_iter().filter_map(move |t| {
+        // (There can be thousands of them. Of those that have ended only the last count from here on, and of
+        // those that are still to come the first.)
+        let begun = next + pieces[next..].partition_point(|f| f.start <= t);
+        near.extend_from_slice(&pieces[next..begun]);
+        next = begun;
+        let last = near.iter().map(|f: &&Arc<Clip>| f.end()).max();
+        near.retain(|f| f.end() > t || Some(f.end()) == last);
+        let coming = pieces[next..].iter().take_while(|f| f.start == pieces[next].start);
+        let all: Vec<_> = near.iter().chain(coming).copied().collect();
+        footage_of(p, &all, Some(c), t)
+    });
+    shown.filter(|f| bent(f))
 }
 
 /// Makes the plane through `picks` (points of clip `id`'s camera) its floor, with `origin`, one of its
@@ -787,4 +810,56 @@ pub(crate) fn validate_placed(placed: &Value) -> Result<(), String> {
         return bad("size is 0.0001 to 1000000");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What something stands in at each time is what it is when all of the scene's pieces are looked at
+    /// each time.
+    #[test]
+    fn a_scene_is_gone_through_once() {
+        let mut seed = 7u64;
+        let mut below = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let shot = |i: i64| Shot { time: i, turn: crate::space::turn([0.0; 3]), at: [0.0; 3], focal: 0.9 };
+        let (path, points) = (Path::new(&[shot(0), shot(9)]).unwrap(), Points::new(&[]).unwrap());
+        let camera = serde_json::json!({"id": "cafe", "file": "f", "aspect": 1.5, "bend": 0, "error": 0, "fits": 0,
+            "path": path, "points": points});
+        let placed = serde_json::json!({"camera": "cafe", "position": [0, 0, 5], "rotation": [0, 0, 0], "size": 1,
+            "anchor": [0.5, 0.5]});
+        let clip = |id: String, track: u64, start: u64, long: u64| {
+            serde_json::json!({"id": id, "mediaId": null, "type": "video", "track": track + 1, "in": "0",
+                "start": Time::from_secs(start as i64), "duration": Time::from_secs(long as i64 + 1)})
+        };
+        let mut seen = 0;
+        for _ in 0..500 {
+            let mut clips = Vec::new();
+            for i in 0..1 + below(12) {
+                let mut c = clip(format!("p{i}"), below(6), below(40), below(12));
+                c["camera"] = camera.clone();
+                if below(2) == 0 {
+                    c["cornerPin"] = serde_json::json!({"x1": 5});
+                }
+                clips.push(c);
+            }
+            let mut c = clip("on".into(), below(6), below(40), below(30));
+            c["placed"] = placed.clone();
+            clips.push(c);
+            let p = serde_json::json!({"schemaVersion": 2, "name": "P", "width": 16, "height": 9, "frameRate": "25", "media": [],
+                "clips": clips});
+            let p: Project = serde_json::from_value(p).unwrap();
+            let on = p.clip("on").unwrap();
+            let pieces = pieces(&p, "cafe");
+            let each = moments(&p, on, &pieces).into_iter().filter_map(|t| footage_of(&p, &pieces, Some(on), t));
+            // (Two at one place on one track are alike here.)
+            let each: Vec<_> = each.filter(|f| bent(f)).map(|f| f.track).collect();
+            assert_eq!(on_bent(&p, on).map(|f| f.track).collect::<Vec<_>>(), each);
+            seen += each.len();
+        }
+        assert!(seen > 500, "{seen}");
+    }
 }

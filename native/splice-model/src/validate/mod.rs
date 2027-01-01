@@ -9,6 +9,8 @@
 
 pub mod features;
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use crate::error::{Code, ModelError, Result, fail};
@@ -373,21 +375,27 @@ fn validate_at(value: &Value, depth: usize, seen: &[NestKey]) -> Result<()> {
         }
         by_id.insert(id, item);
     }
+    // Those whose parents have been followed to the end.
+    let mut led: HashSet<&str> = HashSet::new();
     for item in media {
         if truthy(get(item, "parentMediaId")) {
             let mut current = item;
-            let mut chain: Vec<&str> = Vec::new();
+            let mut chain: HashSet<&str> = HashSet::new();
             while let Some(parent) = string(get(current, "parentMediaId")).filter(|p| !p.is_empty()) {
                 let id = string(get(current, "id")).unwrap_or_default();
                 if chain.contains(&id) {
                     return fail(Code::CircularSubclip, "Circular subclip reference.");
                 }
-                chain.push(id);
+                if led.contains(&id) {
+                    break;
+                }
+                chain.insert(id);
                 let Some(next) = by_id.get(parent) else {
                     return fail(Code::SubclipMissingParent, "Subclip references missing parent media.");
                 };
                 current = next;
             }
+            led.extend(chain);
         }
         if truthy(get(item, "multicam")) {
             for angle in array(get(get(item, "multicam").expect("checked"), "angles")).expect("checked") {
